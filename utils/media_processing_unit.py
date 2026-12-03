@@ -30,6 +30,20 @@ else:
     FFPROBE = shutil.which("ffprobe") or "ffprobe"
 
 
+def _safe_float(value: str | None) -> float | None:
+    """把 ffprobe 输出解析成 float；空串、'N/A' 等非数值返回 None 而不是抛异常。
+
+    ffprobe 对部分输入（如扩展名是 .mov 但实为单帧 JPEG 的 jpeg_pipe、部分流式源）
+    会把 format/stream 的 duration 输出成 'N/A'，直接 float() 会崩掉整条媒体处理链。
+    """
+    if not value:
+        return None
+    try:
+        return float(value.strip())
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass
 class MediaProcessResult:
     """统一处理结果"""
@@ -80,6 +94,17 @@ class MediaProcessingUnit:
 
     async def process(self, file_path: str | Path) -> MediaProcessResult:
         media_type = await self.get_media_type_by_mime(file_path)
+        # 扩展名是视频（如 .mov）但内容其实是单帧 JPEG 的情况：微博实况照片的静态部分
+        # 经常被下载成 .mov，ffprobe 报 format_name=jpeg_pipe / codec=mjpeg / 无时长。
+        # 按视频走转码只会得到一帧伪视频，且取时长时因 'N/A' 崩溃，故改判为图片。
+        if media_type == "video":
+            try:
+                container = await self.get_container(file_path)
+            except Exception:
+                container = ""
+            if container == "jpeg_pipe":
+                self.logger(f"扩展名判为视频但实为静态图片(jpeg_pipe)，按图片处理: {file_path}")
+                media_type = "image"
         self.logger(f"开始处理媒体: path={file_path}, type={media_type}")
         if media_type == "image":
             return await self.process_image(Path(file_path))
@@ -543,6 +568,7 @@ class MediaProcessingUnit:
 
     @staticmethod
     async def get_duration(file_path: Path) -> float:
+        # 优先取容器 format 级时长
         out = await run_cmd(
             FFPROBE,
             "-v",
@@ -553,7 +579,24 @@ class MediaProcessingUnit:
             "default=noprint_wrappers=1:nokey=1",
             str(file_path),
         )
-        return float(out.strip()) if out else 0.0
+        duration = _safe_float(out)
+        if duration is not None:
+            return duration
+        # 容器未提供时长（jpeg_pipe 单帧图 / 部分流式源会输出 'N/A'）→ 回退到视频流时长
+        out = await run_cmd(
+            FFPROBE,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(file_path),
+        )
+        duration = _safe_float(out)
+        return duration if duration is not None else 0.0
 
     async def remux_to_mp4(self, file_path: Path) -> Path:
         """重封装到 faststart mp4（视频 -c:v copy 零重编码）。
