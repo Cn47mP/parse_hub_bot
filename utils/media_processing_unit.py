@@ -105,6 +105,17 @@ class MediaProcessingUnit:
             if container == "jpeg_pipe":
                 self.logger(f"扩展名判为视频但实为静态图片(jpeg_pipe)，按图片处理: {file_path}")
                 media_type = "image"
+                # 这类文件常被命名为 .mov/.mp4（内容其实是 JPEG）。Telegram 发送照片时
+                # 会因后缀非法报 400 PHOTO_EXT_INVALID，故复制成 .jpg 再按图片处理。
+                src = Path(file_path)
+                if src.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
+                    dst = self.output_dir / (src.stem + ".jpg")
+                    try:
+                        shutil.copyfile(src, dst)
+                        self.logger(f"规范图片扩展名: {src.name} -> {dst.name}")
+                        file_path = dst
+                    except Exception as e:
+                        self.logger(f"复制图片为 .jpg 失败(忽略): {e}")
         self.logger(f"开始处理媒体: path={file_path}, type={media_type}")
         if media_type == "image":
             return await self.process_image(Path(file_path))

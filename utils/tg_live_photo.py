@@ -27,6 +27,13 @@ from log import logger
 logger = logger.bind(name="LivePhoto")
 
 
+def _batched(seq: Sequence, n: int):
+    """把序列按 n 个一组切分（SendMultiMedia 单次最多 10 条）。"""
+    for i in range(0, len(seq), n):
+        yield seq[i : i + n]
+
+
+
 async def _upload_photo(client: Client, peer: raw.base.InputPeer, path: str | Path) -> raw.types.InputPhoto:
     uploaded = await client.invoke(
         raw.functions.messages.UploadMedia(
@@ -128,7 +135,7 @@ async def send_live_photos(
     text = parsed["message"]
     entities = parsed["entities"]
 
-    if len(items) == 1:
+    if len(items) == 1 and items[0][1]:
         photo, video, width, height, duration = items[0]
         media = await _build_media(
             client, peer, photo, video, width=width, height=height, duration=_duration_seconds(duration)
@@ -142,28 +149,37 @@ async def send_live_photos(
                 random_id=client.rnd_id(),
             )
         )
+        ids: list[int] = []
+        for update in result.updates:
+            message = getattr(update, "message", None)
+            if message is not None and getattr(message, "id", None):
+                ids.append(message.id)
     else:
-        multi: list[raw.types.InputSingleMedia] = []
-        for index, (photo, video, width, height, duration) in enumerate(items):
-            media = await _build_album_media(
-                client, peer, photo, video, width=width, height=height, duration=_duration_seconds(duration)
-            )
-            multi.append(
-                raw.types.InputSingleMedia(
-                    media=media,
-                    random_id=client.rnd_id(),
-                    message=text if index == 0 else "",
-                    entities=entities if index == 0 else None,
+        # 相册模式：可混合「普通照片」与「实况照片」；SendMultiMedia 单次最多 10 条，按批发送
+        ids = []
+        first = True
+        for batch in _batched(items, 10):
+            multi: list[raw.types.InputSingleMedia] = []
+            for photo, video, width, height, duration in batch:
+                media = await _build_album_media(
+                    client, peer, photo, video, width=width, height=height, duration=_duration_seconds(duration)
                 )
+                multi.append(
+                    raw.types.InputSingleMedia(
+                        media=media,
+                        random_id=client.rnd_id(),
+                        message=text if first else "",
+                        entities=entities if first else None,
+                    )
+                )
+                first = False
+            result = await client.invoke(
+                raw.functions.messages.SendMultiMedia(peer=peer, multi_media=multi)
             )
-        result = await client.invoke(
-            raw.functions.messages.SendMultiMedia(peer=peer, multi_media=multi)
-        )
+            for update in result.updates:
+                message = getattr(update, "message", None)
+                if message is not None and getattr(message, "id", None):
+                    ids.append(message.id)
 
-    ids: list[int] = []
-    for update in result.updates:
-        message = getattr(update, "message", None)
-        if message is not None and getattr(message, "id", None):
-            ids.append(message.id)
     logger.info(f"实况照片发送完成: {len(ids)} 条")
     return ids
