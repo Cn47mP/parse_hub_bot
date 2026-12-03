@@ -123,7 +123,7 @@ async def parse(cli: Client, msg: Message) -> None:
     else:
         text = msg.text or msg.caption or ""
 
-    lines = text.strip().split()
+    lines = re.sub(r"[^!-~]+|(https?://)", lambda m: f" {m.group(1)}" if m.group(1) else " ", text).split()
     urls = list({i for i in lines if ParseService().parser.get_platform(i)})
 
     if not urls:
