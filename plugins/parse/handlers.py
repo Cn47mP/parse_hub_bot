@@ -39,6 +39,24 @@ from utils.rate_limit import ParseRateLimitExceeded, parse_rate_limit
 
 logger = logger.bind(name="Parse")
 
+_SHORT_LINK_RE = re.compile(r"^https?://(?P<host>v\.douyin\.com|b23\.tv)/(?P<code>[A-Za-z0-9_-]+)", re.I)
+
+
+def _canonicalize_short_link(url: str) -> str:
+    """只保留短链首段 code, 裁掉后面粘连的 ASCII 数字等噪声。
+
+    分享文案常形如 https://v.douyin.com/AbCdEf/2.87万次播放, 剥离非 ASCII 后
+    会残留 /2.87; 抖音把该路径视为无效短链并 302 到首页, 解析层随即报
+    未在响应的地址中找到 aweme_id。
+    """
+    m = _SHORT_LINK_RE.match(url)
+    if not m:
+        return url
+    host = m.group("host").lower()
+    base = f"https://{host}/{m.group('code')}"
+    return f"{base}/" if host == "v.douyin.com" else base
+
+
 
 @Client.on_message(
     filters.command(["pause", "resume", "stopqueue", "queuestatus"])
@@ -124,6 +142,7 @@ async def parse(cli: Client, msg: Message) -> None:
         text = msg.text or msg.caption or ""
 
     lines = re.sub(r"[^!-~]+|(https?://)", lambda m: f" {m.group(1)}" if m.group(1) else " ", text).split()
+    lines = [_canonicalize_short_link(i) for i in lines]
     urls = list({i for i in lines if ParseService().parser.get_platform(i)})
 
     if not urls:
