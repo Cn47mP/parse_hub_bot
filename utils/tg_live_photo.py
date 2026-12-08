@@ -17,6 +17,11 @@ InputDocument），服务器回 400 FILE_REFERENCE_COVER_EXPIRED。
 
 from __future__ import annotations
 
+import asyncio
+import os
+import shutil
+import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -25,6 +30,114 @@ from pyrogram import Client, raw, utils
 from log import logger
 
 logger = logger.bind(name="LivePhoto")
+
+# ffmpeg/ffprobe 可执行文件路径（与 utils/media_processing_unit.py 同款逻辑：
+# Windows 必须给完整路径，Linux 用 shutil.which 解析成绝对路径）。
+if sys.platform == "win32":
+    _FFMPEG = r"C:\ffmpeg\bin\ffmpeg.exe"
+    _FFPROBE = r"C:\ffmpeg\bin\ffprobe.exe"
+else:
+    _FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
+    _FFPROBE = shutil.which("ffprobe") or "ffprobe"
+
+
+async def _has_audio_stream(path: str | Path) -> bool:
+    """ffprobe 探测文件是否有音频流。
+
+    探测失败（ffprobe 非 0 退出、超时、文件缺失/损坏等）时 fail-open 返回 True，
+    避免把带真实音频的视频误判成无音轨。
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            _FFPROBE,
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+            str(path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return True
+    except OSError:
+        return True
+    if proc.returncode != 0:
+        return True
+    return bool(stdout.decode(errors="ignore").strip())
+
+
+async def _mux_silent_audio(src: str | Path, dst: str | Path) -> bool:
+    """给无音轨视频混一条静音 AAC 音轨；视频流原样 copy，不重编码。
+
+    成功返回 True；失败返回 False（调用方原样返回源文件，绝不阻断发送）。
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            _FFMPEG,
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(src),
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-shortest",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+            str(dst),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return False
+    except OSError:
+        return False
+    if proc.returncode != 0:
+        logger.warning(f"补静音音轨失败(原样发送): src={src}, error={stderr.decode(errors='ignore').strip()}")
+        return False
+    return Path(dst).exists()
+
+
+async def _ensure_audio_track(path: str | Path) -> Path:
+    """保证实况视频段带音轨（Telegram 实况照片的硬性要求，无音轨会报 400 VIDEO_INVALID）。
+
+    有音轨 / 探测失败 / 合成失败都原样返回源文件；仅无音轨且合成成功时返回临时文件。
+    调用方用完后必须删除与原路径不同的返回文件。
+    """
+    src = Path(path)
+    if await _has_audio_stream(src):
+        return src
+    fd, tmp_name = tempfile.mkstemp(prefix="livephoto_audio_", suffix=".mp4")
+    os.close(fd)
+    tmp = Path(tmp_name)
+    if await _mux_silent_audio(src, tmp):
+        logger.info(f"实况视频无音轨，已补静音 AAC: src={src}")
+        return tmp
+    tmp.unlink(missing_ok=True)
+    return src
 
 
 def _batched(seq: Sequence, n: int):
@@ -58,23 +171,30 @@ async def _upload_video(
     height: int = 0,
     duration: int = 3,
 ) -> raw.types.InputDocument:
-    uploaded = await client.invoke(
-        raw.functions.messages.UploadMedia(
-            peer=peer,
-            media=raw.types.InputMediaUploadedDocument(
-                mime_type="video/mp4",
-                file=await client.save_file(str(path)),
-                attributes=[
-                    raw.types.DocumentAttributeVideo(
-                        duration=max(1, min(10, int(duration or 3))),
-                        w=int(width or 0),
-                        h=int(height or 0),
-                        supports_streaming=True,
-                    )
-                ],
-            ),
+    # 实况视频段必须带音轨（B 站 dyn_video 等无音轨源会报 400 VIDEO_INVALID）：
+    # 上传前统一在这里补静音音轨，所有平台的实况都走这一个入口，不再按平台单打。
+    upload_path = await _ensure_audio_track(path)
+    try:
+        uploaded = await client.invoke(
+            raw.functions.messages.UploadMedia(
+                peer=peer,
+                media=raw.types.InputMediaUploadedDocument(
+                    mime_type="video/mp4",
+                    file=await client.save_file(str(upload_path)),
+                    attributes=[
+                        raw.types.DocumentAttributeVideo(
+                            duration=max(1, min(10, int(duration or 3))),
+                            w=int(width or 0),
+                            h=int(height or 0),
+                            supports_streaming=True,
+                        )
+                    ],
+                ),
+            )
         )
-    )
+    finally:
+        if upload_path != Path(path):
+            upload_path.unlink(missing_ok=True)
     doc = uploaded.document
     return raw.types.InputDocument(id=doc.id, access_hash=doc.access_hash, file_reference=doc.file_reference)
 
