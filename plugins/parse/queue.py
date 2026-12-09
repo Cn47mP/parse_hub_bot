@@ -135,6 +135,9 @@ class ParseQueue:
         bulk = len(requests) > 1
         # msg_key -> 无需在本批执行即视为已完成的链接
         msg_presettled: dict[str, list[str]] = {}
+        # msg_key -> 本批有任务入队的消息；没有的（整条消息全部被跳过）稍后直接结算
+        enqueued_keys: set[str] = set()
+        first_req_by_key: dict[str, ParseRequest] = {}
         for req in requests:
             key = message_batch_key(req.msg)
             # 去重键按用户隔离：A 完成/排队过的链接不再影响 B。
@@ -142,6 +145,7 @@ class ParseQueue:
             if key:
                 self._message_urls.setdefault(key, set()).add(req.url)
                 self._message_seen.add(key)
+                first_req_by_key.setdefault(key, req)
             if bulk and not req.bypass_cache and dedupe_key in self._done_urls:
                 skipped += 1
                 msg_presettled.setdefault(key, []).append(req.url)
@@ -156,9 +160,17 @@ class ParseQueue:
             presettled = msg_presettled.get(key)
             if key and presettled:
                 self._message_done.setdefault(key, set()).update(presettled)
+            if key:
+                enqueued_keys.add(key)
             self._register_message_stage(key, req.url)
             self._queue.put_nowait(req)
             enqueued += 1
+        # 循环内只在“后面还有入队请求”时才并入已跳过的链接；排在最后一个入队请求
+        # 之后的跳过链接会漏掉，_settle_message 会把它们算成失败（msg 8213 的
+        # “失败数=2”就是这么来的）。循环结束后再统一并入，与顺序无关。
+        for key, urls in msg_presettled.items():
+            if key:
+                self._message_done.setdefault(key, set()).update(urls)
         self._batch_total = enqueued
         self._batch_active = enqueued > 0
         if enqueued:
@@ -172,6 +184,13 @@ class ParseQueue:
             logger.info(
                 f"解析批次为空: 跳过已完成 {skipped} 条, 跳过排队中重复 {skipped_dup} 条"
             )
+        # 整条消息全部被跳过时没有任何任务会触发 _settle_message，原消息永远
+        # 不会自动删除；这里直接结算一次（全部跳过即全部已完成，会删消息）。
+        for key in msg_presettled:
+            if key and key not in enqueued_keys:
+                req0 = first_req_by_key.get(key)
+                if req0 is not None:
+                    await self._settle_message(req0, succeeded=True)
         return enqueued
 
     def _register_message_stage(self, msg_key: str, url: str) -> None:
