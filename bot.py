@@ -26,6 +26,12 @@ setup_logging(debug=bs.debug)
 if bs.debug:
     logger.enable("parsehub")
 
+# B 站/抖音/微博的 parsehub 缺陷修正(buvid 指纹、实况照片清晰度、非媒体卡片容忍):
+# 能在项目流程里修的已搬进 services.ParseService(入口清洗分享文案、
+# 返回后修正实况照片 ext); 必须在上游 parse 内部生效的留在 fork 解析器子类,
+# 由 ParseService 经 parsers.hub.ForkParseHub 优先选用。fork 优先:
+# 这些都是对上游 bug 的修复, 冲突时以修好的行为为准, 不再以运行时
+# monkey-patch 形式存在。
 setup_optimized_event_loop()
 
 

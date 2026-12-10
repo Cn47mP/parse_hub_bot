@@ -1,3 +1,28 @@
+"""项目访问 ParseHub 的唯一入口（网关）。
+
+fork 优先：这里的每一处修正都是对上游 parsehub 缺陷的修复，
+上游行为有问题的地方，最终生效的必须是修好的行为。
+修正分三层，各自的生效位置写在函数 docstring 里：
+
+1. 入口清洗（本文件）：用户发来的分享文案可能把中文/全角文案
+   粘在短链后面，上游 match_url 会把后缀中文当成链接路径，
+   导致 b23.tv 返回 -404。ParseService 的每个入口方法先把输入
+   清洗成纯 ASCII 链接再交给上游——上游永远看不到脏输入，
+   fork 的行为不可能被上游默认行为盖掉。项目里任何地方都不要
+   直接碰 self.parser / ForkParseHub，统一走 ParseService 的方法。
+2. 结果修正（本文件 normalize_parse_result）：上游返回结果后，
+   在项目自己的流程里修正有问题的字段（目前只有微博实况照片
+   ext 写死 "mov"）。修正发生在上游返回之后、下游下载/缓存之前，
+   所以 fork 修好的值一定是最终生效的值。
+3. 解析器层（parsers/，项目永久自有的平台解析器）：只有在上游 parse
+   内部、结果返回前就必须生效的修正才留在项目自有的解析器子类里
+   （B 站 buvid、抖音实况原图、微博 API 层字典清洗与实况 largest）。
+   那一层的 fork 优先靠 ForkParseHub 优先选用 + _guard.py 版本钉死保证；
+   _guard.py 不再做“上游修好”检查——上游不会修了，版本变化时报错只是
+   提醒检查 fork 解析器要不要跟着改。
+"""
+
+import re
 from typing import Self
 
 from parsehub import Platform
@@ -6,15 +31,82 @@ from parsehub.types import (
     AnyParseResult,
     ContentUnavailableError,
     FallbackAttempt,
+    LivePhotoRef,
 )
+from urlextract import URLExtract
 
 from core import pl_cfg
 from log import logger
 from parsers.hub import ForkParseHub
+from utils.helpers import to_list
 
 from .cookie_health import cookie_health
 
 logger = logger.bind(name="ParseService")
+
+_url_extractor = URLExtract()
+
+_NON_ASCII_URL_CHARS = re.compile(r"[^!-~]+")
+_HTTP_PROTO = re.compile(r"(https?://)")
+
+
+def extract_ascii_url(text: str) -> str:
+    """从文本中提取纯 ASCII URL，自动剥离粘连的中文/全角标点。"""
+    if not text:
+        return ""
+    cleaned = _NON_ASCII_URL_CHARS.sub(" ", text)
+    cleaned = _HTTP_PROTO.sub(r" \g<1>", cleaned)
+    urls = _url_extractor.find_urls(cleaned, only_unique=True)
+    return urls[0] if urls else ""
+
+
+def sanitize_share_text(text: str) -> str:
+    """把分享文案清洗成 parsehub 能直接用的输入。
+
+    能提取出链接就只留链接（剥离粘连文案）；提取不到就原样返回，
+    比如裸 BV 号（"BV1xx..."）要原样交给 BiliParse 处理，不能清空。
+    """
+    return extract_ascii_url(text) or text
+
+
+_IMAGE_EXTS = ("jpg", "jpeg", "png", "webp")
+
+
+def live_photo_ext(static_url: str | None) -> str:
+    """按静态图 url 的真实后缀定 ext；不是图片后缀时保持上游默认的 "mov"。
+
+    上游 WeiboParser._do_parse 把实况照片静态图的 ext 写死为 "mov"，
+    但静态图其实是 .jpg，下载后按 ext 取名得到内容为 JPEG 的 .mov，
+    Telegram 报 400 PHOTO_EXT_INVALID。
+    """
+    url = (static_url or "").lower().split("?", 1)[0]
+    for suffix in _IMAGE_EXTS:
+        if url.endswith("." + suffix):
+            return suffix
+    return "mov"
+
+
+def normalize_parse_result(pr: AnyParseResult) -> AnyParseResult:
+    """修正上游解析结果中有问题的字段（fork 优先）。
+
+    目前只修一处：微博实况照片的 ext。上游 WeiboParser._do_parse
+    把静态图 ext 写死为 "mov"，但静态图是 JPEG。修正只动 ext == "mov"
+    且静态图 url 确实是图片后缀的 LivePhotoRef：
+
+    - ext 已是 "jpg" 等正确值的一律不动（例如抖音实况照片默认就是 "jpg"）；
+    - url 没有图片后缀的也不动，保留上游的 "mov"（宁可不修，不修错）。
+
+    调用点在 ParseService.parse 成功返回之前——即上游返回之后、
+    下游下载/缓存之前，所以修好的值一定是最终生效的值。
+    如果上游以后自己修好了 ext，这里就是空操作（ext 已正确，不会再改）。
+    """
+    media = getattr(pr, "media", None)
+    refs = to_list(media) if media is not None else []
+    for ref in refs:
+        if isinstance(ref, LivePhotoRef) and ref.ext == "mov":
+            if (suffix := live_photo_ext(ref.url)) != "mov":
+                ref.ext = suffix
+    return pr
 
 
 def _used_cookie(e: BaseException) -> bool:
@@ -37,12 +129,26 @@ class ParseService:
         self.parser = ForkParseHub()
 
     def get_platform(self, url: str) -> Platform:
+        url = sanitize_share_text(url)
         p = self.parser.get_platform(url)
         if not p:
             raise ValueError("不支持的平台")
         return p
 
+    def get_platform_or_none(self, url: str | None) -> Platform | None:
+        """不抛异常的平台识别：入口清洗后查平台，不支持返回 None。
+
+        供 filters / guest / handlers 等只需要“是不是支持的链接”的
+        调用方使用；不要直接调 self.parser.get_platform，那会绕过
+        入口清洗，让粘连中文的分享文案直接落到上游的 match_url，
+        fork 的清洗行为就被悄悄盖掉了。
+        """
+        if not url:
+            return None
+        return self.parser.get_platform(sanitize_share_text(url))
+
     async def parse(self, url: str) -> AnyParseResult:
+        url = sanitize_share_text(url)
         logger.debug(f"开始解析 {url}")
         p = self.get_platform(url)
 
@@ -64,7 +170,7 @@ class ParseService:
                         cookie_health.record_failure(p.id, cookie_value, failed.error, url)
                     else:
                         cookie_health.record_success(cookie_value)
-                return pr
+                return normalize_parse_result(pr)
             except Exception as e:
                 logger.warning(f"解析失败, attempt={attempt}/{max_retries}, err={e}")
                 if isinstance(e, ContentUnavailableError):
@@ -77,6 +183,7 @@ class ParseService:
 
     async def test_cookie(self, url: str, cookie: str) -> None:
         """用指定 cookie 解析一次, 结果计入该 cookie 的统计"""
+        url = sanitize_share_text(url)
         p = self.get_platform(url)
         try:
             pr = await self.parser.parse(url, cookie=cookie, proxy=pl_cfg.roll_parser_proxy(p.id))
@@ -90,6 +197,7 @@ class ParseService:
         cookie_health.record_success(cookie)
 
     async def get_raw_url(self, url: str, clean_all: bool = True) -> str:
+        url = sanitize_share_text(url)
         p = self.get_platform(url)
 
         max_retries = 3

@@ -160,12 +160,12 @@ def _has_link(message: Message | None) -> bool:
 
 def _resolve_query(cli: Client, message: Message) -> str | None:
     query = message.text or message.caption or ""
-    if ParseService().parser.get_platform(query) is not None:
+    if ParseService().get_platform_or_none(query) is not None:
         return query
     if _mentions_me(cli, message):
         reply = message.reply_to_message
         query = (reply.text or reply.caption or "") if reply else ""
-        if ParseService().parser.get_platform(query) is not None:
+        if ParseService().get_platform_or_none(query) is not None:
             return query
     return None
 

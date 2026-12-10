@@ -204,7 +204,7 @@ class ParsePipeline:
 
         # ── 2. 下载 ──
         await self._reporter.report(self._t("下 载 中..."))
-        p = ps.parser.get_platform(self._url)
+        p = ps.get_platform_or_none(self._url)
         progress_cb = PipelineProgressCallback(self._reporter, _t=self._t)
 
         async def fn() -> DownloadResult:

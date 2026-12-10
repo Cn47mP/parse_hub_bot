@@ -147,7 +147,7 @@ async def parse(cli: Client, msg: Message) -> None:
 
     lines = re.sub(r"[^!-~]+|(https?://)", lambda m: f" {m.group(1)}" if m.group(1) else " ", text).split()
     lines = [_canonicalize_short_link(i) for i in lines]
-    urls = list({i for i in lines if ParseService().parser.get_platform(i)})
+    urls = list({i for i in lines if ParseService().get_platform_or_none(i)})
 
     if not urls:
         await MessageSender(cli, msg, config).text(format_label(_t("不支持的平台")))
