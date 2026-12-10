@@ -11,6 +11,7 @@ from functools import partial
 from typing import Any, BinaryIO, cast
 
 from pyrogram import Client, enums
+from pyrogram.errors import FloodWait, Forbidden, SlowmodeWait, WebpageCurlFailed, WebpageMediaEmpty
 from pyrogram.types import (
     InlineKeyboardMarkup as Ikm,
 )
