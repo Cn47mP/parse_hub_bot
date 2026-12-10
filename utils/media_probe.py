@@ -1,9 +1,10 @@
 """媒体探测 — ffprobe 封装：容器 / 编解码 / 时长 / 尺寸 / 硬件编码器。
 
 从 utils/media_processing_unit.py 纯搬移而来，行为不变。
-注意：同一文件会被多次探测（见 process_video/ensure_h264/remux_to_mp4），
-目前每次调用都是一次独立的 ffprobe 子进程；若要合并成一次探测，
-见本模块末尾的 TODO（后续步骤做探测结果缓存）。
+同一文件在一次视频处理里会被多次探测（process_video/ensure_h264/remux_to_mp4），
+因此探测结果按文件 memo 化：probe_file() 一次 `-show_format -show_streams`
+拿回全部字段，get_* 访问器都读这份结果，不再每次各起一个 ffprobe 子进程。
+memo 的 key 是（解析后路径，mtime_ns，size），文件被覆写后 key 变化，旧结果失效。
 """
 
 import asyncio
@@ -12,6 +13,7 @@ import mimetypes
 import os
 import shutil
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from loguru import logger
@@ -43,37 +45,121 @@ def _safe_float(value: str | None) -> float | None:
         return None
 
 
-async def get_video_codec(file_path: Path) -> str:
+def _safe_int(value: object) -> int:
+    """把 ffprobe 输出解析成 int；缺失/非数值返回 0（与旧的 isdigit 判断一致）。"""
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+@dataclass
+class ProbeResult:
+    """一次 `-show_format -show_streams` 探测的全部结果。
+
+    字段含义与原来各次单独探测一致：format_name 对应 get_container，
+    duration（容器时长，取不到时回退到视频流时长）对应 get_duration，
+    video_codec/video_height 对应 get_video_codec/_get_video_height，
+    audio_codec 对应 get_audio_codec（无音轨为空字符串）。
+    """
+
+    format_name: str = ""
+    duration: float | None = None
+    video_codec: str = ""
+    video_height: int = 0
+    audio_codec: str = ""
+    has_video: bool = False
+    raw: str = ""
+
+
+# 探测结果 memo：key =（解析后路径，mtime_ns，size）。
+# 文件被覆写后 mtime/size 变化，key 失效，不会读到旧结果。
+# 上限 512 条，超了整表清空（粗粒度淘汰；bot 处理的文件都是临时文件，
+# 长期驻留的条目没有意义）。
+_PROBE_CACHE_MAX = 512
+_probe_cache: dict[tuple[str, int, int], ProbeResult] = {}
+
+
+def _probe_cache_key(file_path: Path) -> tuple[str, int, int] | None:
+    """memo key；文件不存在或 stat 失败返回 None（调用方不缓存，本次直接探测）。"""
+    try:
+        resolved = Path(file_path).resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    return (str(resolved), st.st_mtime_ns, st.st_size)
+
+
+def clear_probe_cache() -> None:
+    """清掉探测结果 memo（测试用；生产不调）。"""
+    _probe_cache.clear()
+
+
+def probe_cache_size() -> int:
+    """当前 memo 条目数（测试/排障用）。"""
+    return len(_probe_cache)
+
+
+def _parse_probe_json(raw: str) -> ProbeResult:
+    """解析一次 combined ffprobe 的 JSON 输出；解析失败返回空结果（不抛异常）。
+
+    空结果的语义与原来一致：get_video_codec/get_audio_codec 返回 ""，
+    get_duration 回退到 0.0，get_container 由调用方按 format_name 缺失抛错。
+    """
+    result = ProbeResult(raw=raw)
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return result
+    if not isinstance(data, dict):
+        return result
+    fmt = data.get("format") or {}
+    if isinstance(fmt, dict):
+        result.format_name = str(fmt.get("format_name") or "")
+        result.duration = _safe_float(fmt.get("duration"))
+    streams = data.get("streams") or []
+    for stream in streams:
+        if not isinstance(stream, dict):
+            continue
+        if stream.get("codec_type") == "video" and not result.has_video:
+            result.has_video = True
+            result.video_codec = str(stream.get("codec_name") or "").lower()
+            result.video_height = _safe_int(stream.get("height"))
+            if result.duration is None:
+                result.duration = _safe_float(stream.get("duration"))
+        elif stream.get("codec_type") == "audio" and not result.audio_codec:
+            result.audio_codec = str(stream.get("codec_name") or "").lower()
+    return result
+
+
+async def probe_file(file_path: Path) -> ProbeResult:
+    """一次 ffprobe 拿回容器的全部探测信息（memo 化）。
+
+    同一文件在一次视频处理里会被 get_container/get_video_codec/
+    get_audio_codec/get_duration/get_video_height 各探测一次（实测 7 次），
+    这里合并成一次 `-show_format -show_streams`，后续调用读 memo。
+    """
+    key = _probe_cache_key(file_path)
+    if key is not None and key in _probe_cache:
+        return _probe_cache[key]
     out = await run_cmd(
-        FFPROBE,
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=codec_name",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        str(file_path),
+        FFPROBE, "-v", "error", "-show_format", "-show_streams", "-of", "json", str(file_path)
     )
-    return out.strip().lower() if out else ""
+    result = _parse_probe_json(out)
+    if key is not None:
+        if len(_probe_cache) >= _PROBE_CACHE_MAX:
+            _probe_cache.clear()
+        _probe_cache[key] = result
+    return result
+
+
+async def get_video_codec(file_path: Path) -> str:
+    return (await probe_file(file_path)).video_codec
 
 
 async def get_audio_codec(file_path: Path) -> str:
     """探测音频编码名；无音轨返回空字符串"""
-    out = await run_cmd(
-        FFPROBE,
-        "-v",
-        "error",
-        "-select_streams",
-        "a:0",
-        "-show_entries",
-        "stream=codec_name",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        str(file_path),
-    )
-    return out.strip().lower() if out else ""
+    return (await probe_file(file_path)).audio_codec
 
 
 def is_faststart(file_path: Path) -> bool:
@@ -111,61 +197,22 @@ def is_faststart(file_path: Path) -> bool:
 
 
 async def get_container(file_path: Path) -> str:
-    result = await run_cmd(
-        FFPROBE, "-v", "error", "-show_entries", "format=format_name", "-of", "json", str(file_path)
-    )
-    r: dict[str, dict[str, str]] = json.loads(result)
-    if not (f := r.get("format", {})):
-        raise ValueError(f"ffprobe failed to get container: {result}")
-    return f["format_name"]
+    result = await probe_file(file_path)
+    if not result.format_name:
+        raise ValueError(f"ffprobe failed to get container: {result.raw}")
+    return result.format_name
 
 
 async def get_duration(file_path: Path) -> float:
-    # 优先取容器 format 级时长
-    out = await run_cmd(
-        FFPROBE,
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        str(file_path),
-    )
-    duration = _safe_float(out)
-    if duration is not None:
-        return duration
-    # 容器未提供时长（jpeg_pipe 单帧图 / 部分流式源会输出 'N/A'）→ 回退到视频流时长
-    out = await run_cmd(
-        FFPROBE,
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        str(file_path),
-    )
-    duration = _safe_float(out)
-    return duration if duration is not None else 0.0
+    # 优先取容器 format 级时长；容器未提供（jpeg_pipe 单帧图 / 部分流式源
+    # 会输出 'N/A'）→ 回退到视频流时长；都没有 → 0.0。
+    # 以前是两次独立 ffprobe，现在同一份 combined 探测结果里都有。
+    result = await probe_file(file_path)
+    return result.duration if result.duration is not None else 0.0
 
 
 async def get_video_height(file_path: Path) -> int:
-    out = await run_cmd(
-        FFPROBE,
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=height",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        str(file_path),
-    )
-    return int(out.strip()) if out and out.strip().isdigit() else 0
+    return (await probe_file(file_path)).video_height
 
 
 async def get_media_type_by_mime(file_path: str | Path) -> str:
@@ -177,21 +224,10 @@ async def get_media_type_by_mime(file_path: str | Path) -> str:
             return "video"
         if mime.startswith("audio/"):
             return "audio"
-    # 扩展名未知（如 B 站 .unknown_video），用 ffprobe 内容嗅探兜底
+    # 扩展名未知（如 B 站 .unknown_video），用 ffprobe 内容嗅探兜底。
+    # 以前是单独一次 codec_type 探测，现在读同一份 combined 探测结果。
     try:
-        out = await run_cmd(
-            FFPROBE,
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=codec_type",
-            "-of",
-            "csv=p=0",
-            str(file_path),
-        )
-        if "video" in (out or ""):
+        if (await probe_file(Path(file_path))).has_video:
             return "video"
     except Exception:
         pass
@@ -232,6 +268,15 @@ async def _encoder_really_works(encoder: str) -> bool:
         )
         _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
     except Exception:
+        # 超时也要杀掉试跑子进程再返回：否则超时的 ffmpeg 会在后台继续占 CPU。
+        # proc 可能还没建出来（create_subprocess_exec 本身抛错），先取一下。
+        proc = locals().get("proc")
+        if proc is not None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
         return False
     if proc.returncode != 0:
         logger.debug(
@@ -242,12 +287,41 @@ async def _encoder_really_works(encoder: str) -> bool:
     return True
 
 
+# 硬件编码器探测结果的进程级缓存：VideoProcessor 每次请求新建实例，
+# 挂在实例上的缓存等于没缓存（每次请求都要重跑 ffmpeg -encoders +
+# 最多 3 次 trial 编码）。这里只缓存探测结果本身，不改探测逻辑与回退。
+_hw_encoder_cache: str | None = None
+_hw_encoder_detected = False
+_hw_encoder_lock = asyncio.Lock()
+
+
+def reset_hw_encoder_cache() -> None:
+    """清掉进程级硬件编码器缓存（测试用；生产不调）。"""
+    global _hw_encoder_cache, _hw_encoder_detected
+    _hw_encoder_cache = None
+    _hw_encoder_detected = False
+
+
 async def detect_hw_encoder() -> str | None:
     """探测本机**实际可用**的硬件 H.264 编码器，返回编码器名或 None。
 
-    先确认 ffmpeg 编进了该编码器，再实际试跑一次确认硬件真的可用。
+    进程内只探测一次（首次调用），之后直接返回缓存结果。
     优先级：nvenc > qsv > videotoolbox。
     """
+    global _hw_encoder_cache, _hw_encoder_detected
+    if _hw_encoder_detected:
+        return _hw_encoder_cache
+    async with _hw_encoder_lock:
+        if _hw_encoder_detected:
+            return _hw_encoder_cache
+        result = await _detect_hw_encoder_uncached()
+        _hw_encoder_cache = result
+        _hw_encoder_detected = True
+        return result
+
+
+async def _detect_hw_encoder_uncached() -> str | None:
+    """真正跑一次探测：先确认 ffmpeg 编进了该编码器，再实际试跑一次确认硬件真的可用。"""
     try:
         out = await run_cmd(FFMPEG, "-hide_banner", "-encoders", timeout=15)
     except Exception:

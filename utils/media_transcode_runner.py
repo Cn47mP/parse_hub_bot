@@ -47,6 +47,11 @@ async def _default_executor(cmd: list[str], timeout: float) -> tuple[int, str]:
     try:
         _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except TimeoutError:
+        # 超时后必须杀掉子进程再返回：否则超时的 ffmpeg 会在后台继续占 CPU，
+        # 直到它自己跑完（长转码可达数十分钟），且无人回收。
+        # 与 utils.helpers.run_cmd 的超时处理一致：kill + wait。
+        proc.kill()
+        await proc.wait()
         return -1, ""
     if proc.returncode != 0:
         return proc.returncode, stderr.decode(errors="replace")[-200:]
@@ -207,7 +212,14 @@ async def remux_to_mp4(file_path: Path, output_dir: Path, *, logger) -> Path:
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
     )
-    _, stderr = await asyncio.wait_for(proc.communicate(), timeout=600)
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=600)
+    except TimeoutError:
+        # 超时也要先杀掉 remux 子进程再往上抛：否则超时的 ffmpeg 会在后台继续占 CPU。
+        # 异常本身照常往上抛（调用方行为不变），只是不留一个没人管的子进程。
+        proc.kill()
+        await proc.wait()
+        raise
     if proc.returncode != 0 or not out.exists() or out.stat().st_size == 0:
         logger(f"remux 失败(rc={proc.returncode}): {stderr.decode(errors='replace')[-300:]}")
         raise RuntimeError(f"remux to mp4 failed: {file_path}")

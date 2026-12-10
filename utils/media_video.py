@@ -164,10 +164,12 @@ class VideoProcessor:
         return MediaProcessResult(output_paths=[source])
 
     async def get_hw_encoder(self) -> str | None:
-        """可用的硬件 H.264 编码器名, None 表示只能用软件编码(惰性缓存)"""
-        if not hasattr(self, "_hw_encoder"):
-            self._hw_encoder = await detect_hw_encoder()
-        return self._hw_encoder
+        """可用的硬件 H.264 编码器名, None 表示只能用软件编码。
+
+        探测结果由 utils.media_probe 进程级缓存（首次调用探测一次，之后复用），
+        这里不再挂实例级缓存——VideoProcessor 每次请求新建实例，实例级缓存等于没缓存。
+        """
+        return await detect_hw_encoder()
 
     async def has_hw_encoder(self) -> bool:
         """是否可用硬件 H.264 编码器(惰性缓存)"""
