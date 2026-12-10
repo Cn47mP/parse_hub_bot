@@ -1,4 +1,4 @@
-# B 站 DASH 登录解析的测试：登录态拿 1080p、分P 标注、50MB 选流、音视频合并。
+# B 站 DASH 登录解析的测试：登录态拿 1080p、分P 标注、不限大小选流、音视频合并。
 # .m4s 分片必须带 Range 请求（不带直接 567），探大小和下载都按 Range 来。
 #
 # 行为来源：simonsmh/telegram-bili-feed-helper 的 B 站解析器（GPLv3），
@@ -27,7 +27,6 @@ from parsehub.types.media_file import VideoFile
 
 from parsers.fork_bilibili import (
     DASH_MAX_QN,
-    DASH_MAX_SIZE,
     DashVideoRef,
     ForkBiliAPI,
     ForkBiliParse,
@@ -223,7 +222,7 @@ def _patch_bili_api(monkeypatch, *, n_pages=3, dash=None, dash_raises=False):
     monkeypatch.setattr(ForkBiliAPI, "probe_stream_size", fake_probe)
 
 
-# --- 纯选流：AVC、≤1080p、合计 < 50MB ---------------------------------------
+# --- 纯选流：AVC、≤1080p、不设大小上限 ---------------------------------------
 
 
 def test_select_dash_pair_picks_highest_fitting_avc():
@@ -238,9 +237,8 @@ def test_select_dash_pair_picks_highest_fitting_avc():
     assert audio["baseUrl"] == "https://example.com/a192.m4a"
 
 
-def test_select_dash_pair_falls_back_to_lower_quality_over_cap():
-    # 1080p AVC 48MB + 音频 3MB = 51MB 超上限，HEVC 虽合身但不许用，
-    # 应落到 720p AVC（18MB + 3MB）。
+def test_select_dash_pair_picks_highest_regardless_of_size():
+    # 不设上限：1080p AVC 48MB + 音频 3MB 照样选 1080p，不再落到 720p。
     pair = select_dash_pair(
         _dash_playurl()["data"]["dash"]["video"],
         _dash_playurl()["data"]["dash"]["audio"],
@@ -248,20 +246,16 @@ def test_select_dash_pair_falls_back_to_lower_quality_over_cap():
     )
     assert pair is not None
     video, audio = pair
-    assert video["baseUrl"] == "https://example.com/v720.m4s"
+    assert video["baseUrl"] == "https://example.com/v1080.m4s"
     assert audio["baseUrl"] == "https://example.com/a192.m4a"
 
 
-def test_select_dash_pair_returns_none_when_nothing_fits():
+def test_select_dash_pair_returns_none_when_nothing_reachable():
+    # 所有流都探不到大小（0）才挑不到；大小本身不再是淘汰理由。
     pair = select_dash_pair(
         _dash_playurl()["data"]["dash"]["video"],
         _dash_playurl()["data"]["dash"]["audio"],
-        _dash_sizes(
-            **{
-                "https://example.com/v1080.m4s": 60 * 1024 * 1024,
-                "https://example.com/v720.m4s": 60 * 1024 * 1024,
-            }
-        ),
+        {url: 0 for url in _dash_sizes()},
     )
     assert pair is None
 
@@ -680,7 +674,3 @@ def test_bili_sessdata_none_when_unset(monkeypatch):
 def test_bili_sessdata_blank_counts_as_unset(monkeypatch):
     monkeypatch.setattr("core.bs.bili_sessdata", SecretStr("   "))
     assert _bili_sessdata() is None
-
-
-def test_dash_max_size_is_50mb():
-    assert DASH_MAX_SIZE == 50 * 1024 * 1024

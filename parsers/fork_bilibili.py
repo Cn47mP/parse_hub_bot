@@ -25,8 +25,8 @@ fork 优先：这是上游的 bug（请求不带 buvid 指纹就 412），fork �
 B 站视频的画质与分P行为参考 simonsmh/telegram-bili-feed-helper
 （GPLv3）的 B 站解析器，按本项目结构重新实现，未直接复制其代码：
 - 配了 BILI_SESSDATA（.env）时走登录态 DASH：playurl fnval=4048，
-  qn=80（非大会员上限 1080p），只取 AVC 视频轨；音视频合计 < 50MB
-  才用，从高画质往低挑，挑不到或任何一步失败都回退匿名 mp4；
+  qn=80（非大会员上限 1080p），只取 AVC 视频轨；不设大小上限，
+  取探到的最高画质 AVC + 最高音质音频，挑不到或任何一步失败都回退匿名 mp4；
 - B 站 CDN 对 .m4s 分片不接受整文件 GET/HEAD（回 567/403），探大小
   和下载都必须带 Range：探大小用 Range: bytes=0-0 从 Content-Range
   取总量，下载按 Range 分片拿（见 probe_stream_size /
@@ -74,8 +74,6 @@ logger = logger.bind(name="ForkBili")
 
 check_parsehub_version()
 
-# DASH 选流上限：音视频合计不得超过 50MB（参考项目的默认值）。
-DASH_MAX_SIZE = 50 * 1024 * 1024
 # 非大会员登录态能拿到的最高画质：1080p（qn=80）。大会员档
 #（1080p 高码率/60 帧、4K、HDR 等）不在目标内，不请求。
 DASH_MAX_QN = 80
@@ -227,14 +225,14 @@ def select_dash_pair(
     video_streams: list[dict[str, Any]],
     audio_streams: list[dict[str, Any]],
     sizes: dict[str, int],
-    max_size: int = DASH_MAX_SIZE,
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """从 DASH 清单里挑一对音视频流：AVC、画质 ≤1080p、合计 < 上限。
+    """从 DASH 清单里挑一对音视频流：AVC、画质 ≤1080p，不设大小上限。
 
     video_streams/audio_streams 是 playurl 返回的 dash.video/audio 原样；
     sizes 是 {baseUrl: 实际字节数}（调用方先探过，探不到记 0 当不可用）。
     返回 (视频流, 音频流)，挑不到返回 None（调用方回退匿名 mp4）。
-    规则与参考项目一致：视频从高画质往低挑，音频取探到的最高音质。
+    视频取探到的最高画质 AVC，音频取探到的最高音质；大小只用来判断
+    流是否可达（>0 才算可用），不设上限——2026-12-11 起用户决定不要上限。
     """
     videos = [
         s
@@ -252,17 +250,15 @@ def select_dash_pair(
         if (s.get("mimeType") or "").startswith("audio/") and s.get("baseUrl")
     ]
     audios.sort(key=lambda s: s.get("id") or 0, reverse=True)
-    audio_stream, audio_size = None, 0
+    audio_stream = None
     for a in audios:
-        size = sizes.get(a["baseUrl"]) or 0
-        if size > 0:
-            audio_stream, audio_size = a, size
+        if (sizes.get(a["baseUrl"]) or 0) > 0:
+            audio_stream = a
             break
     if audio_stream is None:
         return None
     for v in videos:
-        video_size = sizes.get(v["baseUrl"]) or 0
-        if video_size > 0 and audio_size + video_size < max_size:
+        if (sizes.get(v["baseUrl"]) or 0) > 0:
             return v, audio_stream
     return None
 
@@ -292,7 +288,7 @@ class ForkBiliAPI(BiliAPI):
         """登录态 DASH 播放地址：qn=80（非大会员上限 1080p），fnval=4048。
 
         只取 DASH 流（音视频分离）；返回的 dash.video/audio 列表由
-        select_dash_pair 再按 50MB 上限选流。SESSDATA 为空时 B 站只给
+        select_dash_pair 再挑一对。SESSDATA 为空时 B 站只给
         匿名档（最高 480p），所以无登录不走这条路。
         """
         bvid = self.get_bvid(url)
@@ -347,7 +343,7 @@ class ForkBiliAPI(BiliAPI):
 async def _try_dash_select(
     bili: ForkBiliAPI, url: str, cid: int, sessdata: str, b3: str, b4: str
 ) -> tuple[str, str, list[str], int, int] | None:
-    """登录态 DASH 选流：请求清单 → 探大小 → 按 50MB 上限挑一对。
+    """登录态 DASH 选流：请求清单 → 探大小 → 挑一对。
 
     返回 (视频轨 url, 音频轨 url, 视频轨备用 url, 视频宽, 视频高)；
     任何一步失败返回 None（调用方回退匿名 mp4，不抛错）。
@@ -370,7 +366,7 @@ async def _try_dash_select(
             sizes[stream_url] = await bili.probe_stream_size(stream_url, sessdata, b3, b4)
     pair = select_dash_pair(videos, audios, sizes)
     if pair is None:
-        logger.info("DASH 无可用流组合（合计超 50MB 或无 AVC/音频），回退匿名 mp4")
+        logger.info("DASH 无可用流组合（无可用 AVC/音频），回退匿名 mp4")
         return None
     video_stream, audio_stream = pair
     width = int(video_stream.get("width") or 0)
