@@ -3,7 +3,7 @@ import os
 from typing import Annotated, Any
 
 from dotenv import load_dotenv
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy import make_url
 
@@ -22,6 +22,12 @@ class BotSettings(BaseSettings):
     api_hash: str = Field(...)
     bot_proxy: str | None = Field(default=None)
     bot_ipv6: bool = Field(default=False, description="使用 IPv6 连接 Telegram (IPv6-only 服务器需开启)")
+
+    # ---- B 站登录（DASH 1080p）----
+    # B 站登录凭证 SESSDATA（只来自 .env 的 BILI_SESSDATA）：配了之后 B 站视频
+    # 走登录态 DASH，非大会员可到 1080p（上限），音视频合并后发送；
+    # 不配则保持匿名 720p 行为不变。值绝不写进代码、日志或 commit。
+    bili_sessdata: SecretStr | None = Field(default=None, description="B 站登录 SESSDATA（.env），用于 DASH 1080p")
     data_path: Path = Field(default=Path("data"))
     language: str = Field(default="zh-hans")
     admin_ids: Annotated[list[int], NoDecode] = Field(default=[], description="Bot 管理员 ID, 逗号分隔")

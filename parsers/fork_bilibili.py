@@ -20,23 +20,121 @@ fork 优先：这是上游的 bug（请求不带 buvid 指纹就 412），fork �
 
 短链后粘连中文的问题不在解析器里修，而是在 bot 的调用入口清洗文案，
 见 services/parser.py（ParseService 入口清洗）。
+
+登录态 DASH（2026-12-10 接入）：
+B 站视频的画质与分P行为参考 simonsmh/telegram-bili-feed-helper
+（GPLv3）的 B 站解析器，按本项目结构重新实现，未直接复制其代码：
+- 配了 BILI_SESSDATA（.env）时走登录态 DASH：playurl fnval=4048，
+  qn=80（非大会员上限 1080p），只取 AVC 视频轨；音视频合计 < 50MB
+  才用，从高画质往低挑，挑不到或任何一步失败都回退匿名 mp4；
+- DASH 音视频是分离的两轨，下载阶段用 ffmpeg -c copy 合并成一个 mp4
+  再往下走（见 ForkBiliVideoParseResult._do_download 与
+  utils.media_transcode_runner.merge_av_tracks）；
+- 多分P 时解析结果 content 开头标“第xP/共yP”，越界的 p 回退 P1；
+- 未配置 BILI_SESSDATA 时保持原有匿名 720p 行为不变。
+原项目作者信息见所参考项目本身（simonsmh/telegram-bili-feed-helper，
+GPLv3）；本模块只注明行为来源。
 """
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from parsehub.errors import DownloadError
 from parsehub.parsers.parser.bilibili import BiliParse, BiliVideoParseResult
 from parsehub.provider_api.bilibili import BiliAPI
-from parsehub.types import ImageParseResult, ParseError, VideoRef
+from parsehub.types import (
+    DownloadResult,
+    ImageParseResult,
+    ParseError,
+    ProgressCallback,
+    VideoRef,
+)
+from parsehub.types.media_file import VideoFile
+from parsehub.utils.downloader import download as _download_file
+from parsehub.utils.helpers import UA
 
 from log import logger
 from ._guard import check_parsehub_version
+from utils.helpers import to_list
+from utils.media_transcode_runner import merge_av_tracks
 
 logger = logger.bind(name="ForkBili")
 
 check_parsehub_version()
+
+# DASH 选流上限：音视频合计不得超过 50MB（参考项目的默认值）。
+DASH_MAX_SIZE = 50 * 1024 * 1024
+# 非大会员登录态能拿到的最高画质：1080p（qn=80）。大会员档
+#（1080p 高码率/60 帧、4K、HDR 等）不在目标内，不请求。
+DASH_MAX_QN = 80
+# 只用 AVC 视频轨：Telegram 不二压，HEV/AV1 在部分老设备上直接不展示。
+_DASH_VIDEO_CODEC_PREFIX = "avc1"
+_BILI_REFERER = "https://www.bilibili.com"
+
+
+def _bili_sessdata() -> str | None:
+    """B 站登录 SESSDATA（只来自 .env 的 BILI_SESSDATA），未配置返回 None。
+
+    懒加载 core.bs：解析器模块本身不依赖 bot 配置就能 import，
+    登录只在解析 B 站视频时才读一次。返回值只在内存里用，
+    绝不写进日志、代码或 commit。
+    """
+    from core import bs
+
+    value = bs.bili_sessdata
+    if value is None:
+        return None
+    sessdata = value.get_secret_value().strip()
+    return sessdata or None
+
+
+def select_dash_pair(
+    video_streams: list[dict[str, Any]],
+    audio_streams: list[dict[str, Any]],
+    sizes: dict[str, int],
+    max_size: int = DASH_MAX_SIZE,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """从 DASH 清单里挑一对音视频流：AVC、画质 ≤1080p、合计 < 上限。
+
+    video_streams/audio_streams 是 playurl 返回的 dash.video/audio 原样；
+    sizes 是 {baseUrl: 实际字节数}（调用方先探过，探不到记 0 当不可用）。
+    返回 (视频流, 音频流)，挑不到返回 None（调用方回退匿名 mp4）。
+    规则与参考项目一致：视频从高画质往低挑，音频取探到的最高音质。
+    """
+    videos = [
+        s
+        for s in video_streams
+        if (s.get("mimeType") or "").startswith("video/")
+        and (s.get("codecs") or "").startswith(_DASH_VIDEO_CODEC_PREFIX)
+        and isinstance(s.get("id"), int)
+        and s["id"] <= DASH_MAX_QN
+        and s.get("baseUrl")
+    ]
+    videos.sort(key=lambda s: s["id"], reverse=True)
+    audios = [
+        s
+        for s in audio_streams
+        if (s.get("mimeType") or "").startswith("audio/") and s.get("baseUrl")
+    ]
+    audios.sort(key=lambda s: s.get("id") or 0, reverse=True)
+    audio_stream, audio_size = None, 0
+    for a in audios:
+        size = sizes.get(a["baseUrl"]) or 0
+        if size > 0:
+            audio_stream, audio_size = a, size
+            break
+    if audio_stream is None:
+        return None
+    for v in videos:
+        video_size = sizes.get(v["baseUrl"]) or 0
+        if video_size > 0 and audio_size + video_size < max_size:
+            return v, audio_stream
+    return None
 
 
 class ForkBiliAPI(BiliAPI):
@@ -58,6 +156,164 @@ class ForkBiliAPI(BiliAPI):
         response.raise_for_status()
         return response.json()
 
+    async def get_video_playurl_dash(
+        self, url: str, cid: int, sessdata: str, b3: str, b4: str
+    ) -> dict[str, Any]:
+        """登录态 DASH 播放地址：qn=80（非大会员上限 1080p），fnval=4048。
+
+        只取 DASH 流（音视频分离）；返回的 dash.video/audio 列表由
+        select_dash_pair 再按 50MB 上限选流。SESSDATA 为空时 B 站只给
+        匿名档（最高 480p），所以无登录不走这条路。
+        """
+        bvid = self.get_bvid(url)
+        if not bvid:
+            raise ValueError(f"Invalid url: {url}")
+        response = await self._get_client().get(
+            "https://api.bilibili.com/x/player/playurl",
+            params={
+                "bvid": bvid,
+                "cid": cid,
+                "qn": DASH_MAX_QN,
+                "fnver": 0,
+                "fnval": 4048,
+                "fourk": 1,
+                "voice_balance": 1,
+            },
+            cookies={
+                "SESSDATA": sessdata,
+                "buvid3": b3,
+                "buvid4": b4,
+                "bili_jct": "",
+                "ac_time_value": "",
+                "opus-goback": "1",
+            },
+        )
+        if response.status_code == 412:
+            raise Exception("由于触发哔哩哔哩安全风控策略，该次访问请求被拒绝。")
+        response.raise_for_status()
+        return response.json()
+
+    async def probe_stream_size(self, url: str) -> int:
+        """探一条 DASH 流的实际大小：GET 流只读响应头 Content-Length，不读 body。
+
+        清单里的 bandwidth 只是码率估算，选流要用真实大小才准；
+        探不到（非 200 / 无 Content-Length / 异常）返回 0，调用方按不可用处理。
+        """
+        probe_url = re.sub(r"&buvid=[^&]*", "&buvid=", url)
+        try:
+            async with self._get_client().stream(
+                "GET", probe_url, headers={"Referer": _BILI_REFERER}
+            ) as response:
+                if response.status_code != 200:
+                    return 0
+                return int(response.headers.get("Content-Length") or 0)
+        except Exception:
+            return 0
+
+
+async def _try_dash_select(
+    bili: ForkBiliAPI, url: str, cid: int, sessdata: str, b3: str, b4: str
+) -> tuple[str, str, list[str], int, int] | None:
+    """登录态 DASH 选流：请求清单 → 探大小 → 按 50MB 上限挑一对。
+
+    返回 (视频轨 url, 音频轨 url, 视频轨备用 url, 视频宽, 视频高)；
+    任何一步失败返回 None（调用方回退匿名 mp4，不抛错）。
+    """
+    try:
+        playurl = await bili.get_video_playurl_dash(url, cid, sessdata, b3, b4)
+    except Exception as e:
+        logger.warning(f"DASH 播放地址获取失败，回退匿名 mp4: {e}")
+        return None
+    dash = (playurl.get("data") or {}).get("dash") or {}
+    videos = dash.get("video") or []
+    audios = dash.get("audio") or []
+    if not videos or not audios:
+        logger.info("DASH 清单无音视频流，回退匿名 mp4")
+        return None
+    sizes: dict[str, int] = {}
+    for s in [*videos, *audios]:
+        stream_url = s.get("baseUrl")
+        if stream_url and stream_url not in sizes:
+            sizes[stream_url] = await bili.probe_stream_size(stream_url)
+    pair = select_dash_pair(videos, audios, sizes)
+    if pair is None:
+        logger.info("DASH 无可用流组合（合计超 50MB 或无 AVC/音频），回退匿名 mp4")
+        return None
+    video_stream, audio_stream = pair
+    width = int(video_stream.get("width") or 0)
+    height = int(video_stream.get("height") or 0)
+    backup_urls = [u for u in (video_stream.get("backupUrl") or []) if isinstance(u, str)]
+    return video_stream["baseUrl"], audio_stream["baseUrl"], backup_urls, width, height
+
+
+@dataclass(kw_only=True)
+class DashVideoRef(VideoRef):
+    """带 DASH 音频轨的视频引用：url 是视频轨，dash_audio_url 是音频轨。
+
+    下载阶段（ForkBiliVideoParseResult._do_download）把两轨都下载下来
+    再合并；没走 DASH 的视频不用这个类。
+    """
+
+    dash_audio_url: str = ""
+
+
+class ForkBiliVideoParseResult(BiliVideoParseResult):
+    """B 站视频解析结果（项目自有）：DASH 两轨在下载阶段合并。
+
+    上游 BiliVideoParseResult._do_download 只下 url 这一轨；
+    这里在它之后检查 media 里有没有 DashVideoRef，有就把音频轨也
+    下载下来，用 ffmpeg -c copy 合并成一个 mp4，再把 VideoFile.path
+    换成合并后的文件——下游转码/发送看到的就是正常单文件视频。
+    合并失败抛 DownloadError，不静默发无声视频；pipeline 的下载步骤
+    会重试。
+    """
+
+    async def _do_download(
+        self,
+        *,
+        output_dir: Path,
+        callback: ProgressCallback | None = None,
+        callback_args: tuple = (),
+        callback_kwargs: dict | None = None,
+        proxy: str | None = None,
+        headers: dict | None = None,
+        connections: int = 4,
+        concurrency: int = 4,
+    ) -> DownloadResult:
+        result = await super()._do_download(
+            output_dir=output_dir,
+            callback=callback,
+            callback_args=callback_args,
+            callback_kwargs=callback_kwargs,
+            proxy=proxy,
+            headers=headers,
+            connections=connections,
+            concurrency=concurrency,
+        )
+        refs = to_list(self.media)
+        files = to_list(result.media)
+        for ref, mf in zip(refs, files):
+            audio_url = getattr(ref, "dash_audio_url", "") or ""
+            if not audio_url or not isinstance(mf, VideoFile):
+                continue
+            video_path = Path(mf.path)
+            audio_path = output_dir / f"{video_path.stem}_audio.m4a"
+            await _download_file(
+                audio_url,
+                audio_path,
+                headers={"referer": _BILI_REFERER, "User-Agent": UA},
+                proxy=proxy,
+                connections=connections,
+            )
+            try:
+                merged = await merge_av_tracks(video_path, audio_path, output_dir, logger=logger.info)
+            except Exception as e:
+                raise DownloadError(f"DASH 音视频合并失败: {e}") from e
+            finally:
+                audio_path.unlink(missing_ok=True)
+            mf.path = merged
+        return result
+
 
 class ForkBiliParse(BiliParse, register=False):
     """项目自有的 B 站解析器，用项目自有的 BiliAPI 解析视频，其余行为与上游一致。
@@ -77,13 +333,15 @@ class ForkBiliParse(BiliParse, register=False):
             if not (data := video_info.get("data")):
                 raise ParseError("获取视频信息失败")
 
-            p = int(parse_qs(urlparse(url).query).get("p", ["1"])[0])
+            raw_p = parse_qs(urlparse(url).query).get("p", ["1"])[0]
+            p = int(raw_p) if raw_p.isdigit() else 1  # 非数字 p 当 P1，不抛错
             view = data["View"]
 
             pages = view.get("pages") or []
             page_info = next((i for i in pages if i["page"] == p), None)
             if page_info is None and pages:
                 page_info = pages[0]  # p 越界时回退默认P
+            effective_page = page_info["page"] if page_info else 1
 
             cid = page_info["cid"] if page_info else view["cid"]
             duration = page_info["duration"] if page_info else view["duration"]
@@ -91,13 +349,31 @@ class ForkBiliParse(BiliParse, register=False):
             desc = view["desc"]
 
             b3, b4 = await bili.get_buvid()
+            dash = None
+            if sessdata := _bili_sessdata():
+                dash = await _try_dash_select(bili, url, cid, sessdata, b3, b4)
+            if dash is not None:
+                video_url, audio_url, backup_urls, width, height = dash
+                content = self._part_content(desc, effective_page, len(pages))
+                return ForkBiliVideoParseResult(
+                    title=data["View"]["title"],
+                    content=content,
+                    video=DashVideoRef(
+                        url=video_url,
+                        thumb_url=data["View"]["pic"],
+                        width=width or dimension.get("width", 0),
+                        height=height or dimension.get("height", 0),
+                        backup_urls=backup_urls,
+                        duration=duration,
+                        dash_audio_url=audio_url,
+                    ),
+                )
+
             video_playurl = await bili.get_video_playurl(url, cid, b3, b4)
 
         durl = video_playurl["data"]["durl"][0]
         video_url, backup_urls = self._video_urls(durl)
-        content = desc.strip()
-        if content == "-":
-            content = ""
+        content = self._part_content(desc, effective_page, len(pages))
         return BiliVideoParseResult(
             title=data["View"]["title"],
             content=content,
@@ -110,3 +386,14 @@ class ForkBiliParse(BiliParse, register=False):
                 duration=duration,
             ),
         )
+
+    @staticmethod
+    def _part_content(desc: str, page: int, total_pages: int) -> str:
+        """多分P 时在内容开头标“第xP/共yP”，单分P 不标。"""
+        content = desc.strip()
+        if content == "-":
+            content = ""
+        if total_pages > 1:
+            label = f"第{page}P/共{total_pages}P"
+            content = f"{label}\n{content}" if content else label
+        return content

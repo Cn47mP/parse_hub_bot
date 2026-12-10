@@ -224,3 +224,45 @@ async def remux_to_mp4(file_path: Path, output_dir: Path, *, logger) -> Path:
         logger(f"remux 失败(rc={proc.returncode}): {stderr.decode(errors='replace')[-300:]}")
         raise RuntimeError(f"remux to mp4 failed: {file_path}")
     return out
+
+
+async def merge_av_tracks(video_path: Path, audio_path: Path, output_dir: Path, *, logger) -> Path:
+    """DASH 音视频合并：视频轨 + 音频轨 -c copy 零重编码 + faststart，输出 mp4。
+
+    给 B 站登录态 DASH 用：playurl 的 DASH 流音视频是分离的（视频轨无声），
+    下游转码/发送只认单文件视频，所以这里先合成一个文件再往下走。
+    与 remux_to_mp4 同一模式：600 秒超时，超时先杀子进程再往上抛；
+    失败（返回码非 0 或产物为空）抛异常，不静默产出坏文件。
+    copy 合并很快，不占转码槽位。
+    """
+    out = output_dir / (video_path.stem + "_merged.mp4")
+    cmd = [
+        FFMPEG,
+        "-y",
+        "-i",
+        str(video_path),
+        "-i",
+        str(audio_path),
+        "-c:v",
+        "copy",
+        "-c:a",
+        "copy",
+        "-movflags",
+        "+faststart",
+        str(out),
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=600)
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise
+    if proc.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        logger(f"音视频合并失败(rc={proc.returncode}): {stderr.decode(errors='replace')[-300:]}")
+        raise RuntimeError(f"merge av tracks failed: {video_path} + {audio_path}")
+    return out
