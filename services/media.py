@@ -96,10 +96,18 @@ async def fetch_thumb(
 
 
 def resolve_media_info(processed: ProcessedMedia, file_path: str) -> tuple[int, int, int]:
-    """获取媒体的宽、高、时长。若经过转码则从文件读取，否则使用源信息。"""
+    """获取媒体的宽、高、时长。若经过转码则从文件读取，否则使用源信息。
+
+    上游 MediaInfoReader 用 cv2 打开文件，个别文件（如 2026-12-10 抖音
+    实测的 8.7MB h264 视频，ffprobe 正常）cv2 打不开会直接抛错，
+    导致整个上传 abort；此时回退到解析结果里的源信息，不影响发送。
+    """
     if processed.output_paths:
-        info = MediaInfoReader.read(file_path)
-        return info.width, info.height, info.duration
+        try:
+            info = MediaInfoReader.read(file_path)
+            return info.width, info.height, info.duration
+        except Exception as e:
+            logger.warning(f"MediaInfoReader 读取失败，回退源信息({file_path}): {e}")
     return processed.source.width, processed.source.height, getattr(processed.source, "duration", 0)
 
 
