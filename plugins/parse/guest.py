@@ -15,7 +15,7 @@ from pyrogram.types import (
     Message,
 )
 
-from core import ALLOWED_PARSE_USERS, bs
+from core import bs, is_allowed_user
 from db import get_session
 from i18n import t_
 from log import logger
@@ -64,8 +64,9 @@ async def call_guest_parse(cli: Client, message: Message) -> None:
     if not message.guest_query_id:
         return
     from_user = message.from_user.id if message.from_user else 0
-    # 白名单：非白名单用户直接忽略
-    if ALLOWED_PARSE_USERS and from_user not in ALLOWED_PARSE_USERS:
+    # 白名单：非白名单用户直接忽略（统一入口 core.auth.is_allowed_user；
+    # 空名单默认无人可用，见 core/auth.py）
+    if not is_allowed_user(from_user):
         logger.info(f"guest 非白名单用户忽略: from_user={from_user}")
         return
     async with get_session() as session:

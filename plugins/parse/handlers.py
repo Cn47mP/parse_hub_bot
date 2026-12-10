@@ -4,7 +4,7 @@ from dataclasses import replace
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
-from core import ALLOWED_PARSE_USERS, bs
+from core import admin_filter, allowed_users_filter
 from db import get_session
 from i18n import t_
 from log import logger
@@ -109,7 +109,7 @@ async def queue_control(cli: Client, msg: Message) -> None:
             & allow_channel_auto_forward_parse_filter
         )
     )
-    & filters.user(ALLOWED_PARSE_USERS)
+    & allowed_users_filter
 )
 async def parse(cli: Client, msg: Message) -> None:
     bypass_cache = False
