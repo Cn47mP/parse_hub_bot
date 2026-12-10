@@ -113,6 +113,23 @@ def _used_cookie(e: BaseException) -> bool:
     return isinstance(e, ParseHubError) and bool(e.cookie)
 
 
+# 不再响应的链接黑名单：命中后静默丢弃，不解析、不回复。
+# 按 host+path 前缀匹配，忽略 scheme、大小写与尾部参数。
+# 2026-12-10：m.weibo.cn/client/version 是微博客户端版本检测地址，
+# 出现在分享文案里时不应当作微博作品解析。
+URL_BLACKLIST: frozenset[str] = frozenset({"m.weibo.cn/client/version"})
+
+
+def is_blacklisted_url(url: str | None) -> bool:
+    """链接是否在黑名单里。"""
+    if not url:
+        return False
+    text = url.strip().lower()
+    text = re.sub(r"^https?://", "", text)
+    text = text.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    return any(text == blocked or text.startswith(blocked + "/") for blocked in URL_BLACKLIST)
+
+
 def _cookie_failure(pr: AnyParseResult) -> FallbackAttempt | None:
     return next((a for a in pr.fallback_errors if _used_cookie(a.error)), None)
 

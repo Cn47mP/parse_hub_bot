@@ -30,6 +30,7 @@ from plugins.parse.sender import MessageSender
 from repo.settings import ParseMode
 from services import ParseService, SettingsService, UserService
 from services.cache import parse_cache
+from services.parser import is_blacklisted_url
 from utils.helpers import with_request_id
 from utils.rate_limit import ParseRateLimitExceeded, parse_rate_limit
 
@@ -52,6 +53,18 @@ def _canonicalize_short_link(url: str) -> str:
     base = f"https://{host}/{m.group('code')}"
     return f"{base}/" if host == "v.douyin.com" else base
 
+
+def _extract_parse_urls(text: str) -> tuple[list[str], bool]:
+    """从消息文本里挑出要解析的链接。返回 (urls, 仅黑名单)。
+
+    仅黑名单为 True 表示文本里有平台链接、但全是黑名单，调用方应静默跳过，
+    不回“不支持的平台”，不进队列。
+    """
+    lines = re.sub(r"[^!-~]+|(https?://)", lambda m: f" {m.group(1)}" if m.group(1) else " ", text).split()
+    lines = [_canonicalize_short_link(i) for i in lines]
+    platform_urls = list({i for i in lines if ParseService().get_platform_or_none(i)})
+    urls = [u for u in platform_urls if not is_blacklisted_url(u)]
+    return urls, bool(platform_urls) and not urls
 
 
 @Client.on_message(
@@ -145,11 +158,12 @@ async def parse(cli: Client, msg: Message) -> None:
     else:
         text = msg.text or msg.caption or ""
 
-    lines = re.sub(r"[^!-~]+|(https?://)", lambda m: f" {m.group(1)}" if m.group(1) else " ", text).split()
-    lines = [_canonicalize_short_link(i) for i in lines]
-    urls = list({i for i in lines if ParseService().get_platform_or_none(i)})
-
+    urls, only_blacklisted = _extract_parse_urls(text)
     if not urls:
+        if only_blacklisted:
+            # 全是黑名单链接：不响应，不回“不支持的平台”，不进队列
+            logger.debug(f"黑名单链接, 静默跳过: {text[:80]}")
+            return
         await MessageSender(cli, msg, config).text(format_label(_t("不支持的平台")))
         return
 
