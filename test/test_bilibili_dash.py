@@ -1,4 +1,5 @@
 # B 站 DASH 登录解析的测试：登录态拿 1080p、分P 标注、50MB 选流、音视频合并。
+# .m4s 分片必须带 Range 请求（不带直接 567），探大小和下载都按 Range 来。
 #
 # 行为来源：simonsmh/telegram-bili-feed-helper 的 B 站解析器（GPLv3），
 # 按本项目结构重新实现——只测行为，不跑真实 B 站请求、不碰真实登录。
@@ -187,8 +188,8 @@ class _FakeClient:
         self.get_calls.append({"url": url, "params": params, "cookies": cookies})
         return self.get_resp
 
-    def stream(self, method, url, headers=None):
-        self.stream_calls.append({"method": method, "url": url, "headers": headers})
+    def stream(self, method, url, headers=None, cookies=None):
+        self.stream_calls.append({"method": method, "url": url, "headers": headers, "cookies": cookies})
         return _FakeStreamCtx(self.stream_resp)
 
     async def aclose(self):
@@ -212,7 +213,7 @@ def _patch_bili_api(monkeypatch, *, n_pages=3, dash=None, dash_raises=False):
             raise RuntimeError("dash 接口炸了")
         return dash
 
-    async def fake_probe(self, url):
+    async def fake_probe(self, url, *args, **kwargs):
         return _dash_sizes().get(url, 0)
 
     monkeypatch.setattr(ForkBiliAPI, "get_video_info", fake_info)
@@ -303,25 +304,138 @@ def test_dash_request_params_and_cookie(monkeypatch):
     assert call["cookies"]["buvid3"] == "b3-test"
 
 
-def test_probe_stream_size_reads_content_length(monkeypatch):
+def test_probe_stream_size_uses_range_and_reads_content_range(monkeypatch):
+    # .m4s 不带 Range 直接 567；带 Range: bytes=0-0 回 206，从 Content-Range 取总量。
     client = _FakeClient()
+    client.stream_resp = _FakeResp(status_code=206, headers={"Content-Range": "bytes 0-0/9073844"})
     api = ForkBiliAPI()
     monkeypatch.setattr(api, "_get_client", lambda: client)
 
     size = asyncio.run(api.probe_stream_size("https://example.com/v.m4s?x=1&buvid=abcdef"))
 
-    assert size == 12345
-    assert client.stream_calls[0]["url"] == "https://example.com/v.m4s?x=1&buvid="
-    assert client.stream_calls[0]["headers"]["Referer"] == "https://www.bilibili.com"
+    assert size == 9073844
+    call = client.stream_calls[0]
+    assert call["url"] == "https://example.com/v.m4s?x=1&buvid=abcdef"  # 不再动 buvid
+    assert call["headers"]["Range"] == "bytes=0-0"
+    assert call["headers"]["Referer"] == "https://www.bilibili.com"
+
+
+def test_probe_stream_size_falls_back_to_content_length_on_200(monkeypatch):
+    client = _FakeClient()
+    client.stream_resp = _FakeResp(status_code=200, headers={"Content-Length": "12345"})
+    api = ForkBiliAPI()
+    monkeypatch.setattr(api, "_get_client", lambda: client)
+
+    assert asyncio.run(api.probe_stream_size("https://example.com/v.m4s")) == 12345
 
 
 def test_probe_stream_size_returns_zero_on_failure(monkeypatch):
     client = _FakeClient()
-    client.stream_resp = _FakeResp(status_code=404, headers={})
+    client.stream_resp = _FakeResp(status_code=567, headers={})
     api = ForkBiliAPI()
     monkeypatch.setattr(api, "_get_client", lambda: client)
 
     assert asyncio.run(api.probe_stream_size("https://example.com/v.m4s")) == 0
+
+
+# --- Range 分片下载：按 Range 一段段拿，拼起来校验总字节数 -------------------
+
+import re as _re
+
+
+class _FakeRangeResp:
+    def __init__(self, status_code, headers, body=b""):
+        self.status_code = status_code
+        self.headers = headers
+        self._body = body
+
+    async def aread(self):
+        return self._body
+
+
+class _FakeRangeStreamCtx:
+    def __init__(self, resp):
+        self._resp = resp
+
+    async def __aenter__(self):
+        return self._resp
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class _FakeRangeClient:
+    """按 Range 头切片返回固定 blob 的 httpx 替身；Range 0-0 只回 1 字节 + Content-Range。"""
+
+    def __init__(self, blob: bytes, *, fail_probe: bool = False, short_chunk: bool = False):
+        self.blob = blob
+        self.fail_probe = fail_probe
+        self.short_chunk = short_chunk
+        self.calls: list[dict] = []
+
+    def stream(self, method, url, headers=None, cookies=None):
+        range_h = (headers or {}).get("Range", "")
+        self.calls.append({"method": method, "url": url, "range": range_h})
+        if self.fail_probe:
+            return _FakeRangeStreamCtx(_FakeRangeResp(567, {}))
+        m = _re.fullmatch(r"bytes=(\d+)-(\d+)", range_h)
+        if not m:
+            return _FakeRangeStreamCtx(_FakeRangeResp(567, {}))
+        start, end = int(m.group(1)), int(m.group(2))
+        body = self.blob[start : end + 1]
+        if self.short_chunk and start > 0:
+            body = body[:1]  # 第二片起短一截，触发大小不匹配
+        return _FakeRangeStreamCtx(
+            _FakeRangeResp(206, {"Content-Range": f"bytes {start}-{end}/{len(self.blob)}"}, body)
+        )
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+
+def _patch_range_client(monkeypatch, fake):
+    monkeypatch.setattr("httpx.AsyncClient", lambda *a, **k: fake)
+
+
+def test_download_range_file_assembles_chunks(monkeypatch, tmp_path):
+    from parsers.fork_bilibili import _download_range_file
+
+    blob = bytes(range(256)) * 4  # 1024 字节
+    fake = _FakeRangeClient(blob)
+    _patch_range_client(monkeypatch, fake)
+
+    dest = tmp_path / "v.m4s"
+    out = asyncio.run(_download_range_file("https://example.com/v.m4s", dest, chunk_size=300))
+
+    assert out == dest
+    assert dest.read_bytes() == blob
+    assert len(fake.calls) == 5  # 1 次探总量 + 4 片
+    assert all(c["range"].startswith("bytes=") for c in fake.calls)
+
+
+def test_download_range_file_fails_when_probe_fails(monkeypatch, tmp_path):
+    from parsehub.errors import DownloadError
+    from parsers.fork_bilibili import _download_range_file
+
+    fake = _FakeRangeClient(b"x" * 100, fail_probe=True)
+    _patch_range_client(monkeypatch, fake)
+
+    with pytest.raises(DownloadError, match="大小探测失败"):
+        asyncio.run(_download_range_file("https://example.com/v.m4s", tmp_path / "v.m4s"))
+
+
+def test_download_range_file_fails_on_short_chunk(monkeypatch, tmp_path):
+    from parsehub.errors import DownloadError
+    from parsers.fork_bilibili import _download_range_file
+
+    fake = _FakeRangeClient(bytes(range(256)) * 4, short_chunk=True)
+    _patch_range_client(monkeypatch, fake)
+
+    with pytest.raises(DownloadError, match="分片大小不匹配"):
+        asyncio.run(_download_range_file("https://example.com/v.m4s", tmp_path / "v.m4s", chunk_size=300))
 
 
 # --- 分P 标注：解析结果/消息里标“第xP/共yP”，越界回退 P1 ------------------
@@ -425,13 +539,10 @@ def _fake_download_result(tmp_path: Path) -> DownloadResult:
 def test_do_download_merges_dash_tracks(monkeypatch, tmp_path):
     calls = {}
 
-    async def fake_parent_download(self, *, output_dir, callback=None, callback_args=(), callback_kwargs=None, proxy=None, headers=None, connections=4, concurrency=4):
-        return _fake_download_result(tmp_path)
-
-    async def fake_download_file(url, save_path, **kwargs):
-        calls["audio_url"] = url
-        Path(save_path).touch()
-        return str(save_path)
+    async def fake_range_download(url, dest, **kwargs):
+        calls.setdefault("urls", []).append(url)
+        Path(dest).write_bytes(b"fake-track")
+        return Path(dest)
 
     async def fake_merge(video_path, audio_path, output_dir, *, logger):
         calls["merge"] = (video_path, audio_path)
@@ -439,10 +550,13 @@ def test_do_download_merges_dash_tracks(monkeypatch, tmp_path):
         merged.touch()
         return merged
 
+    async def boom_super(*args, **kwargs):
+        raise AssertionError("全是 DASH 轨时不该走上游下载")
+
     from parsehub.parsers.parser.bilibili import BiliVideoParseResult
 
-    monkeypatch.setattr(BiliVideoParseResult, "_do_download", fake_parent_download)
-    monkeypatch.setattr("parsers.fork_bilibili._download_file", fake_download_file)
+    monkeypatch.setattr(BiliVideoParseResult, "_do_download", boom_super)
+    monkeypatch.setattr("parsers.fork_bilibili._download_range_file", fake_range_download)
     monkeypatch.setattr("parsers.fork_bilibili.merge_av_tracks", fake_merge)
 
     ref = DashVideoRef(
@@ -457,10 +571,11 @@ def test_do_download_merges_dash_tracks(monkeypatch, tmp_path):
 
     out = asyncio.run(result._do_download(output_dir=tmp_path))
 
-    assert calls["audio_url"] == "https://example.com/a192.m4a"
-    assert calls["merge"][0] == tmp_path / "video.mp4"
-    assert str(calls["merge"][1]).endswith("_audio.m4a")
-    assert out.media.path == tmp_path / "video_merged.mp4"
+    assert calls["urls"] == ["https://example.com/v1080.m4s", "https://example.com/a192.m4a"]
+    assert calls["merge"][0].name.endswith("_video.m4s")
+    assert calls["merge"][1].name.endswith("_audio.m4a")
+    assert out.media.path.name.endswith("_merged.mp4")
+    assert (out.media.width, out.media.height, out.media.duration) == (1920, 1080, 142)
 
 
 def test_do_download_skips_merge_without_dash(monkeypatch, tmp_path):
@@ -473,7 +588,7 @@ def test_do_download_skips_merge_without_dash(monkeypatch, tmp_path):
     from parsehub.parsers.parser.bilibili import BiliVideoParseResult
 
     monkeypatch.setattr(BiliVideoParseResult, "_do_download", fake_parent_download)
-    monkeypatch.setattr("parsers.fork_bilibili._download_file", boom)
+    monkeypatch.setattr("parsers.fork_bilibili._download_range_file", boom)
     monkeypatch.setattr("parsers.fork_bilibili.merge_av_tracks", boom)
 
     ref = VideoRef(url="https://example.com/video720.mp4", thumb_url=None, width=320, height=240, duration=2)
@@ -485,21 +600,21 @@ def test_do_download_skips_merge_without_dash(monkeypatch, tmp_path):
 
 
 def test_do_download_merge_failure_raises(monkeypatch, tmp_path):
-    async def fake_parent_download(self, *, output_dir, callback=None, callback_args=(), callback_kwargs=None, proxy=None, headers=None, connections=4, concurrency=4):
-        return _fake_download_result(tmp_path)
-
-    async def fake_download_file(url, save_path, **kwargs):
-        Path(save_path).touch()
-        return str(save_path)
+    async def fake_range_download(url, dest, **kwargs):
+        Path(dest).touch()
+        return Path(dest)
 
     async def failing_merge(video_path, audio_path, output_dir, *, logger):
         raise RuntimeError("ffmpeg 炸了")
 
+    async def boom_super(*args, **kwargs):
+        raise AssertionError("全是 DASH 轨时不该走上游下载")
+
     from parsehub.parsers.parser.bilibili import BiliVideoParseResult
     from parsehub.errors import DownloadError
 
-    monkeypatch.setattr(BiliVideoParseResult, "_do_download", fake_parent_download)
-    monkeypatch.setattr("parsers.fork_bilibili._download_file", fake_download_file)
+    monkeypatch.setattr(BiliVideoParseResult, "_do_download", boom_super)
+    monkeypatch.setattr("parsers.fork_bilibili._download_range_file", fake_range_download)
     monkeypatch.setattr("parsers.fork_bilibili.merge_av_tracks", failing_merge)
 
     ref = DashVideoRef(

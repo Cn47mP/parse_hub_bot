@@ -21,12 +21,17 @@ fork 优先：这是上游的 bug（请求不带 buvid 指纹就 412），fork �
 短链后粘连中文的问题不在解析器里修，而是在 bot 的调用入口清洗文案，
 见 services/parser.py（ParseService 入口清洗）。
 
-登录态 DASH（2026-12-10 接入）：
+登录态 DASH（2026-12-10 接入，2026-12-11 修 Range）：
 B 站视频的画质与分P行为参考 simonsmh/telegram-bili-feed-helper
 （GPLv3）的 B 站解析器，按本项目结构重新实现，未直接复制其代码：
 - 配了 BILI_SESSDATA（.env）时走登录态 DASH：playurl fnval=4048，
   qn=80（非大会员上限 1080p），只取 AVC 视频轨；音视频合计 < 50MB
   才用，从高画质往低挑，挑不到或任何一步失败都回退匿名 mp4；
+- B 站 CDN 对 .m4s 分片不接受整文件 GET/HEAD（回 567/403），探大小
+  和下载都必须带 Range：探大小用 Range: bytes=0-0 从 Content-Range
+  取总量，下载按 Range 分片拿（见 probe_stream_size /
+  _download_range_file）。不带 Range 时探到的大小全是 0，选流永远
+  挑不到，DASH 等于没接——2026-12-11 在生产机实测确认；
 - DASH 音视频是分离的两轨，下载阶段用 ffmpeg -c copy 合并成一个 mp4
   再往下走（见 ForkBiliVideoParseResult._do_download 与
   utils.media_transcode_runner.merge_av_tracks）；
@@ -38,12 +43,14 @@ GPLv3）；本模块只注明行为来源。
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+import httpx
 from parsehub.errors import DownloadError
 from parsehub.parsers.parser.bilibili import BiliParse, BiliVideoParseResult
 from parsehub.provider_api.bilibili import BiliAPI
@@ -75,6 +82,129 @@ DASH_MAX_QN = 80
 # 只用 AVC 视频轨：Telegram 不二压，HEV/AV1 在部分老设备上直接不展示。
 _DASH_VIDEO_CODEC_PREFIX = "avc1"
 _BILI_REFERER = "https://www.bilibili.com"
+# Range 分片下载：一片 4MB，一片最多重试 3 次。
+_DASH_RANGE_CHUNK = 4 * 1024 * 1024
+_DASH_RANGE_RETRIES = 3
+
+
+class _RetryableFetch(Exception):
+    """Range 分片下载里可重试的失败（网络抖动、429、5xx）。"""
+
+
+def _parse_content_range_total(header: str | None) -> int | None:
+    """从 Content-Range: bytes 0-0/9073844 取总量；格式不对返回 None。"""
+    if not header:
+        return None
+    match = re.fullmatch(r"bytes\s+\d+-\d+/(\d+)", header.strip(), re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def _dash_range_headers() -> dict[str, str]:
+    """DASH 流请求头：Referer + 浏览器 UA 是 CDN 放行的最小集
+    （2026-12-11 实测：只带 Referer 的 Range 请求回 403，加上 UA 回 206）。"""
+    return {
+        "Referer": _BILI_REFERER,
+        "User-Agent": UA,
+        "Accept-Encoding": "identity",
+    }
+
+
+async def _probe_range_total(
+    client: httpx.AsyncClient, url: str, cookies: dict[str, str] | None = None
+) -> int | None:
+    """对一个 httpx 客户端发 Range: bytes=0-0 探一条流的总量。
+
+    只读 1 字节：206 时从 Content-Range 取总量；200 时退到
+    Content-Length；其他状态或网络异常返回 None。
+    """
+    try:
+        async with client.stream(
+            "GET",
+            url,
+            headers={**_dash_range_headers(), "Range": "bytes=0-0"},
+            cookies=cookies,
+        ) as response:
+            if response.status_code == 206:
+                return _parse_content_range_total(response.headers.get("Content-Range"))
+            if response.status_code == 200:
+                length = response.headers.get("Content-Length")
+                return int(length) if length and length.isdigit() else None
+            return None
+    except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, httpx.ReadError):
+        return None
+
+
+async def _fetch_range(
+    client: httpx.AsyncClient,
+    url: str,
+    start: int,
+    end: int,
+    *,
+    max_retries: int = _DASH_RANGE_RETRIES,
+) -> bytes:
+    """拿一段 Range 字节；只重试网络抖动/429/5xx，4xx 等系统性失败直接抛。"""
+    expected = end - start + 1
+    last_error: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            async with client.stream(
+                "GET",
+                url,
+                headers={**_dash_range_headers(), "Range": f"bytes={start}-{end}"},
+            ) as response:
+                status = response.status_code
+                if status == 429 or 500 <= status < 600:
+                    raise _RetryableFetch(f"HTTP {status}")
+                if status != 206:
+                    raise DownloadError(f"分片下载失败: HTTP {status}")
+                data = await response.aread()
+            if len(data) != expected:
+                raise DownloadError(f"分片大小不匹配: 期望 {expected} 字节, 实际 {len(data)} 字节")
+            return data
+        except _RetryableFetch as e:
+            last_error = e
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, httpx.ReadError) as e:
+            last_error = e
+        if attempt < max_retries:
+            await asyncio.sleep(2**attempt)
+    raise DownloadError(f"分片下载失败（重试 {max_retries} 次）: {last_error}")
+
+
+async def _download_range_file(
+    url: str,
+    dest: Path,
+    *,
+    proxy: str | None = None,
+    progress: ProgressCallback | None = None,
+    chunk_size: int = _DASH_RANGE_CHUNK,
+) -> Path:
+    """用 Range 分片下载一条 DASH 流（.m4s），写到 dest。
+
+    B 站 CDN 对 .m4s 不接受整文件 GET（回 567），必须按 Range 一段段拿；
+    先 Range 0-0 探总量，再按 chunk_size 分段拿，拿完校验总字节数。
+    任何一步系统性失败都抛 DownloadError，不静默产出坏文件。
+    """
+    async with httpx.AsyncClient(
+        proxy=proxy, timeout=httpx.Timeout(120.0, connect=15.0)
+    ) as client:
+        total = await _probe_range_total(client, url)
+        if not total:
+            raise DownloadError(f"DASH 流大小探测失败: {url}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        downloaded = 0
+        with open(dest, "wb") as f:
+            while downloaded < total:
+                end = min(downloaded + chunk_size - 1, total - 1)
+                data = await _fetch_range(client, url, downloaded, end)
+                f.write(data)
+                downloaded += len(data)
+                if progress is not None:
+                    await progress(downloaded, total)
+        if dest.stat().st_size != total:
+            raise DownloadError(
+                f"DASH 流下载不完整: 期望 {total} 字节, 实际 {dest.stat().st_size} 字节"
+            )
+    return dest
 
 
 def _bili_sessdata() -> str | None:
@@ -193,22 +323,25 @@ class ForkBiliAPI(BiliAPI):
         response.raise_for_status()
         return response.json()
 
-    async def probe_stream_size(self, url: str) -> int:
-        """探一条 DASH 流的实际大小：GET 流只读响应头 Content-Length，不读 body。
+    async def probe_stream_size(
+        self, url: str, sessdata: str | None = None, b3: str = "", b4: str = ""
+    ) -> int:
+        """探一条 DASH 流的实际大小：Range: bytes=0-0 只读 1 字节，从
+        Content-Range 取总量。
 
-        清单里的 bandwidth 只是码率估算，选流要用真实大小才准；
-        探不到（非 200 / 无 Content-Length / 异常）返回 0，调用方按不可用处理。
+        B 站 CDN 对 .m4s 分片不接受整文件 GET（回 567），不带 Range 探到
+        的全是 0，选流就永远挑不到；带 Range 才能拿到 206 + Content-Range。
+        206 时从 Content-Range 取总量；200 时退到 Content-Length；
+        其他状态或异常返回 0，调用方按不可用处理。
         """
-        probe_url = re.sub(r"&buvid=[^&]*", "&buvid=", url)
+        cookies = (
+            {"SESSDATA": sessdata, "buvid3": b3, "buvid4": b4} if sessdata else None
+        )
         try:
-            async with self._get_client().stream(
-                "GET", probe_url, headers={"Referer": _BILI_REFERER}
-            ) as response:
-                if response.status_code != 200:
-                    return 0
-                return int(response.headers.get("Content-Length") or 0)
+            total = await _probe_range_total(self._get_client(), url, cookies=cookies)
         except Exception:
             return 0
+        return total or 0
 
 
 async def _try_dash_select(
@@ -234,7 +367,7 @@ async def _try_dash_select(
     for s in [*videos, *audios]:
         stream_url = s.get("baseUrl")
         if stream_url and stream_url not in sizes:
-            sizes[stream_url] = await bili.probe_stream_size(stream_url)
+            sizes[stream_url] = await bili.probe_stream_size(stream_url, sessdata, b3, b4)
     pair = select_dash_pair(videos, audios, sizes)
     if pair is None:
         logger.info("DASH 无可用流组合（合计超 50MB 或无 AVC/音频），回退匿名 mp4")
@@ -280,6 +413,24 @@ class ForkBiliVideoParseResult(BiliVideoParseResult):
         connections: int = 4,
         concurrency: int = 4,
     ) -> DownloadResult:
+        refs = to_list(self.media)
+        dash_refs = [
+            r
+            for r in refs
+            if isinstance(r, DashVideoRef) and (getattr(r, "dash_audio_url", "") or "")
+        ]
+        if dash_refs and len(dash_refs) == len(refs):
+            # 全是 DASH 轨：上游下载器对 .m4s 整文件 GET 会 567（且 <10MB
+            # 的轨走单连接整文件下载，同样会 567），必须用 Range 分片下载
+            # 两轨再合并；这里不走 super。
+            return await self._do_download_dash(
+                output_dir=output_dir,
+                callback=callback,
+                callback_args=callback_args,
+                callback_kwargs=callback_kwargs,
+                proxy=proxy,
+                refs=dash_refs,
+            )
         result = await super()._do_download(
             output_dir=output_dir,
             callback=callback,
@@ -290,7 +441,6 @@ class ForkBiliVideoParseResult(BiliVideoParseResult):
             connections=connections,
             concurrency=concurrency,
         )
-        refs = to_list(self.media)
         files = to_list(result.media)
         for ref, mf in zip(refs, files):
             audio_url = getattr(ref, "dash_audio_url", "") or ""
@@ -313,6 +463,50 @@ class ForkBiliVideoParseResult(BiliVideoParseResult):
                 audio_path.unlink(missing_ok=True)
             mf.path = merged
         return result
+
+    async def _do_download_dash(
+        self,
+        *,
+        output_dir: Path,
+        callback: ProgressCallback | None = None,
+        callback_args: tuple = (),
+        callback_kwargs: dict | None = None,
+        proxy: str | None = None,
+        refs: list[DashVideoRef],
+    ) -> DownloadResult:
+        """DASH 轨下载：视频轨、音频轨各用 Range 分片下载，再 ffmpeg 合并。
+
+        B 站视频解析永远是单个视频，这里按多 ref 也能走（逐个处理，
+        文件名按 super 的规则加序号前缀）。合并失败抛 DownloadError，
+        不静默发无声视频；pipeline 的下载步骤会重试。
+        """
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        dl_progress = None
+        if callback:
+
+            async def dl_progress(current: int, total: int, *args: Any, **kwargs: Any) -> None:
+                await callback(current, total, "bytes", *callback_args, **(callback_kwargs or {}))
+
+        files: list[VideoFile] = []
+        for i, ref in enumerate(refs):
+            stem = self.name if len(refs) == 1 else f"{i + 1:03d}_{self.name}"
+            video_path = output_dir / f"{stem}_video.m4s"
+            audio_path = output_dir / f"{stem}_audio.m4a"
+            await _download_range_file(ref.url, video_path, proxy=proxy, progress=dl_progress)
+            await _download_range_file(ref.dash_audio_url, audio_path, proxy=proxy)
+            try:
+                merged = await merge_av_tracks(video_path, audio_path, output_dir, logger=logger.info)
+            except Exception as e:
+                raise DownloadError(f"DASH 音视频合并失败: {e}") from e
+            finally:
+                audio_path.unlink(missing_ok=True)
+            files.append(
+                VideoFile(path=merged, width=ref.width, height=ref.height, duration=ref.duration)
+            )
+        if len(files) == 1 and not isinstance(self.media, (list, tuple)):
+            return DownloadResult(files[0], output_dir, [])
+        return DownloadResult(files, output_dir, [])
 
 
 class ForkBiliParse(BiliParse, register=False):
