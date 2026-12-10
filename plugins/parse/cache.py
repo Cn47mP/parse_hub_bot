@@ -41,25 +41,31 @@ def _cover_file_id(v) -> str | None:
     return None
 
 
-def cache_media_from_message(m: Message) -> CacheMedia | None:
-    """从已发送的 Telegram Message 提取 CacheMedia。"""
-    if m.photo:
-        return CacheMedia(type=CacheMediaType.PHOTO, file_id=m.photo.file_id)
-    if m.video:
+def cache_media_from_message(m: Message, *, include_audio: bool = True) -> CacheMedia | None:
+    """从已发送的 Telegram Message 提取 CacheMedia。
+
+    用 getattr 读媒体属性, 因此也接受富文本块等鸭子类型对象
+    （cache_media_from_rich_message 复用本函数, 不再另写一份分支）。
+    include_audio=False 时忽略 audio: 富文本没有音频块, 旧逻辑也不收音频,
+    保持与旧 walk 一致, 避免多计一条翻转上层的数量校验。
+    """
+    if photo := getattr(m, "photo", None):
+        return CacheMedia(type=CacheMediaType.PHOTO, file_id=photo.file_id)
+    if video := getattr(m, "video", None):
         return CacheMedia(
             type=CacheMediaType.VIDEO,
-            file_id=m.video.file_id,
-            cover_file_id=_cover_file_id(m.video),
-            width=m.video.width or 0,
-            height=m.video.height or 0,
-            duration=int(m.video.duration or 0),
+            file_id=video.file_id,
+            cover_file_id=_cover_file_id(video),
+            width=video.width or 0,
+            height=video.height or 0,
+            duration=int(video.duration or 0),
         )
-    if m.animation:
-        return CacheMedia(type=CacheMediaType.ANIMATION, file_id=m.animation.file_id)
-    if m.audio:
-        return CacheMedia(type=CacheMediaType.AUDIO, file_id=m.audio.file_id)
-    if m.document:
-        return CacheMedia(type=CacheMediaType.DOCUMENT, file_id=m.document.file_id)
+    if animation := getattr(m, "animation", None):
+        return CacheMedia(type=CacheMediaType.ANIMATION, file_id=animation.file_id)
+    if include_audio and (audio := getattr(m, "audio", None)):
+        return CacheMedia(type=CacheMediaType.AUDIO, file_id=audio.file_id)
+    if document := getattr(m, "document", None):
+        return CacheMedia(type=CacheMediaType.DOCUMENT, file_id=document.file_id)
     return None
 
 
@@ -69,23 +75,8 @@ def cache_media_from_rich_message(m: Message) -> list[CacheMedia]:
 
     def walk(blocks: list) -> None:
         for b in blocks or []:
-            if getattr(b, "photo", None):
-                media.append(CacheMedia(type=CacheMediaType.PHOTO, file_id=b.photo.file_id))
-            elif getattr(b, "video", None):
-                media.append(
-                    CacheMedia(
-                        type=CacheMediaType.VIDEO,
-                        file_id=b.video.file_id,
-                        cover_file_id=_cover_file_id(b.video),
-                        width=b.video.width or 0,
-                        height=b.video.height or 0,
-                        duration=int(b.video.duration or 0),
-                    )
-                )
-            elif getattr(b, "animation", None):
-                media.append(CacheMedia(type=CacheMediaType.ANIMATION, file_id=b.animation.file_id))
-            elif getattr(b, "document", None):
-                media.append(CacheMedia(type=CacheMediaType.DOCUMENT, file_id=b.document.file_id))
+            if (cm := cache_media_from_message(b, include_audio=False)) is not None:
+                media.append(cm)
             if getattr(b, "blocks", None):
                 walk(b.blocks)
 

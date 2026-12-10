@@ -6,8 +6,7 @@ from pyrogram.types import CallbackQuery, Message
 from db.models.settings import SettingsScope
 from plugins.helpers import format_label, get_thread_id, parse_channel_ref
 from plugins.settings.models import CfgAction, CfgCQData, CfgScopeCode, CfgTargetOption
-from repo.settings import SettingsConfig
-from repo.settings.schema import ConfigMetadata
+from repo.settings.schema import fields_for_scope
 from services.settings import (
     AnySettingsTarget,
     ChannelSettingsTarget,
@@ -172,13 +171,8 @@ def cfg_callback_data(
 
 
 def get_allowed_fields(scope: SettingsScope) -> frozenset[str]:
-    fields = []
-    for field_name, field in SettingsConfig.model_fields.items():
-        for metadata in field.metadata:
-            if isinstance(metadata, ConfigMetadata) and scope in metadata.scopes:
-                fields.append(field_name)
-                break
-    return frozenset(fields)
+    """该 scope 下可写的配置字段名集合（单一来源: repo.settings.schema.fields_for_scope）。"""
+    return fields_for_scope(scope)
 
 
 async def ensure_cfg_field(

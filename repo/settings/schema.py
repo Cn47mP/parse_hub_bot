@@ -1,5 +1,5 @@
 from enum import Enum, StrEnum
-from typing import Annotated
+from typing import Annotated, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -146,3 +146,48 @@ class SettingsConfig(BaseModel):
 
 
 DEFAULT_SETTINGS_CONFIG = SettingsConfig()
+
+
+class ConfigPatch(TypedDict, total=False):
+    """SettingsConfig 的 patch 形态: 字段集必须与 SettingsConfig 保持一致。
+
+    定义放在 schema 旁, 与模型同处一处, 避免在 service 层另列一份字段表
+    （见 test/test_step4_unification.py 的字段集一致性测试）。
+    """
+
+    default_mode: ParseMode
+    auto_delete_url: bool
+    disabled_platforms: list[str]
+    enable_inline_raw_url: bool
+    keep_error_log: bool
+    hide_source: bool
+    noprogress: bool
+    video_cover: bool
+    reply_msg: bool
+    custom_content: bool
+    hide_desc: bool
+    hide_title: bool
+    rich_mode: bool
+    rich_media_mode: bool
+    rich_slideshow: bool
+    hide_error: bool
+
+
+def get_config_metadata(field_name: str) -> ConfigMetadata:
+    """取 SettingsConfig 某字段的 ConfigMetadata, 缺失则报错。"""
+    field = SettingsConfig.model_fields[field_name]
+    for metadata in field.metadata:
+        if isinstance(metadata, ConfigMetadata):
+            return metadata
+    raise RuntimeError(f"配置字段 {field_name} 缺少 ConfigMetadata")
+
+
+def fields_for_scope(scope: SettingsScope) -> frozenset[str]:
+    """该 scope 下可写的配置字段名集合。"""
+    fields = []
+    for field_name, field in SettingsConfig.model_fields.items():
+        for metadata in field.metadata:
+            if isinstance(metadata, ConfigMetadata) and scope in metadata.scopes:
+                fields.append(field_name)
+                break
+    return frozenset(fields)

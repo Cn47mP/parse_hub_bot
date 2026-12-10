@@ -32,6 +32,7 @@ from plugins.settings.models import (
     EXPAND_MODE,
     EXPAND_PLATFORM,
     MODE_DESC,
+    PARSE_MODE_COMMANDS,
     PLATFORM_DESC,
     SWITCH_GROUPS,
     CfgAction,
@@ -39,7 +40,6 @@ from plugins.settings.models import (
     SettingsViewModel,
 )
 from plugins.settings.target import cfg_callback_data
-from repo.settings import ParseMode
 
 
 def _button(text: str, callback_data: str, style: ButtonStyle = ButtonStyle.DEFAULT) -> RichMessageButton:
@@ -218,11 +218,7 @@ def _split_table(
 
 def _right_cell(_t: PreLocaleSelector, vm: SettingsViewModel, code: str, expanded: str | None) -> RichText:
     if code == EXPAND_MODE:
-        mode_labels = {
-            ParseMode.PREVIEW: "/jx",
-            ParseMode.RAW: "/raw",
-            ParseMode.ZIP: "/zip",
-        }
+        mode_labels = PARSE_MODE_COMMANDS
         content: list[RichText] = []
         for mode, label in mode_labels.items():
             if content:

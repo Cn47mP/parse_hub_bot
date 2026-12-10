@@ -7,11 +7,18 @@ from typing import Self
 from easy_ai18n import LocaleContent
 
 from i18n import t_
-from repo.settings import SettingsConfig
+from repo.settings import ParseMode, SettingsConfig
 from services import SettingsService
 from services.settings import AnySettingsTarget
 
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets"
+
+# 解析模式 → 对应命令（render.py 与 render_legacy.py 共用，单一来源）。
+PARSE_MODE_COMMANDS: dict[ParseMode, str] = {
+    ParseMode.PREVIEW: "/jx",
+    ParseMode.RAW: "/raw",
+    ParseMode.ZIP: "/zip",
+}
 
 
 class CfgAction(StrEnum):

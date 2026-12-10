@@ -6,10 +6,13 @@ from pyrogram.enums import ButtonStyle
 from pyrogram.types import InlineKeyboardButton as Ikb
 from pyrogram.types import InlineKeyboardMarkup as Ikm
 
-from plugins.settings.models import BOOL_SWITCHES, CfgAction, CfgCQData, CfgPage, SettingsViewModel
+from plugins.settings.models import BOOL_SWITCHES, CfgAction, CfgCQData, CfgPage, PARSE_MODE_COMMANDS, SettingsViewModel
+from plugins.settings.render import cfg_page_label, reply_bool_style
 from plugins.settings.target import cfg_callback_data
-from repo.settings import ParseMode
 from services import ChannelSettingsTarget
+
+# cfg_page_label / reply_bool_style 的单一来源在 plugins.settings.render,
+# 此处 import 即 re-export, 保持原 import 路径可用。
 
 
 def build_cfg_markup(_t: PreLocaleSelector, vm: SettingsViewModel, page: CfgPage = CfgPage.MAIN) -> Ikm:
@@ -43,11 +46,7 @@ def build_cfg_target_markup(vm: SettingsViewModel) -> Ikm:
 
 def build_cfg_main_markup(_t: PreLocaleSelector, vm: SettingsViewModel) -> Ikm:
     rows: list[list[Ikb]] = []
-    mode_map = {
-        ParseMode.PREVIEW: "/jx",
-        ParseMode.RAW: "/raw",
-        ParseMode.ZIP: "/zip",
-    }
+    mode_map = PARSE_MODE_COMMANDS
     if "default_mode" in vm.allowed_fields:
         rows.append([Ikb(_t("默认解析模式"), callback_data="placeholder", style=ButtonStyle.PRIMARY)])
         rows.append(
@@ -106,22 +105,9 @@ def build_cfg_platform_markup(_t: PreLocaleSelector, vm: SettingsViewModel) -> I
     return Ikm(rows)
 
 
-def cfg_page_label(_t: PreLocaleSelector, page: CfgPage) -> str:
-    match page:
-        case CfgPage.PLATFORM:
-            label = _t("平台管理")
-        case CfgPage.MAIN:
-            label = ""
-    return str(label)
-
-
 def build_done_button(_t: PreLocaleSelector, vm: SettingsViewModel) -> Ikb:
     return Ikb(
         _t("完成"),
         callback_data=cfg_callback_data(CfgAction.DONE, CfgPage.MAIN.value, vm.target),
         style=ButtonStyle.PRIMARY,
     )
-
-
-def reply_bool_style(v: bool) -> ButtonStyle:
-    return ButtonStyle.SUCCESS if v else ButtonStyle.DANGER
