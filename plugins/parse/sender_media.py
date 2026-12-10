@@ -1,0 +1,306 @@
+"""媒体发送：send_media 入口、InputMedia 构建、单/多媒体、音乐、GIF 按钮。
+
+从 plugins/parse/sender.py 拆出（步骤 2），只搬移不改行为。
+"""
+
+import tempfile
+from collections.abc import Sequence
+from itertools import batched
+from pathlib import Path
+from typing import BinaryIO, cast
+
+from easy_ai18n import PreLocaleSelector
+from parsehub.types import (
+    AniFile,
+    AniRef,
+    AnyMediaRef,
+    AnyParseResult,
+    ImageFile,
+    LivePhotoFile,
+    MusicFile,
+    VideoFile,
+)
+from pyrogram.types import (
+    InlineKeyboardButton as Ikb,
+)
+from pyrogram.types import (
+    InlineKeyboardMarkup as Ikm,
+)
+from pyrogram.types import (
+    InputMediaAnimation,
+    InputMediaDocument,
+    InputMediaPhoto,
+    InputMediaVideo,
+    Message,
+)
+
+from log import logger
+from plugins.helpers import format_label
+from plugins.parse.cache import cache_media_from_message
+from plugins.parse.context import GIF_ONLY_SKIP_DOWNLOAD_COUNT_THRESHOLD
+from plugins.parse.rich import is_rich_media_result
+from plugins.parse.sender_core import MessageSender, PathType
+from plugins.parse.sender_cover import _prefetch_covers
+from plugins.parse.sender_live import build_live_photo_items, send_as_live_photos
+from services import CacheEntry, CacheMedia, CacheMediaType, CacheParseResult
+from services.media import ProcessedMedia, fetch_thumb, resolve_media_info
+from utils.helpers import to_list
+
+logger = logger.bind(name="ParseSender")
+
+
+async def send_media(
+    sender: MessageSender,
+    parse_result: AnyParseResult,
+    processed_list: list[ProcessedMedia],
+    caption: str,
+    *,
+    _t: PreLocaleSelector,
+) -> CacheEntry | None:
+    """构建、发送媒体，并返回缓存条目。"""
+    media_refs = to_list(parse_result.media)
+
+    if len(processed_list) == 1 and isinstance(processed_list[0].source, MusicFile):
+        media_list = await send_music(sender, media_refs[0], processed_list[0], caption, title=parse_result.title)
+    else:
+        live_items = build_live_photo_items(processed_list)
+        if live_items:
+            try:
+                await send_as_live_photos(sender, live_items, caption)
+            except Exception as e:
+                logger.warning(f"实况照片发送失败 {e}, 回退为视频")
+            else:
+                # 实况照片不写缓存: 缓存里只有静态 file_id, 复述会丢动态
+                return None
+        with tempfile.TemporaryDirectory(prefix="tgcover_") as _cover_dir:
+            covers = (
+                await _prefetch_covers(media_refs, processed_list, Path(_cover_dir))
+                if sender.config.video_cover
+                else {}
+            )
+            photos_videos, animations = build_input_media(
+                media_refs, processed_list, video_cover=sender.config.video_cover, cover_map=covers
+            )
+            all_count = len(photos_videos) + len(animations)
+            logger.debug(f"媒体分类完成: animations={len(animations)}, photos_videos={len(photos_videos)}")
+            # 发送必须在 with 内: 临时封面目录一旦退出就被删, 上传时会 FileNotFoundError 而退回文件模式
+            if all_count == 1:
+                logger.debug("单媒体模式发送")
+                media_list = await send_single(sender, photos_videos, animations, caption)
+            else:
+                logger.debug(f"多媒体模式发送: total={all_count}")
+                media_list = await send_multi(sender, photos_videos, animations, caption, media_refs, _t=_t)
+
+    if media_list is None:
+        return None
+    return CacheEntry(
+        parse_result=CacheParseResult(title=parse_result.title, content=parse_result.content),
+        media=media_list,
+        rich_media=is_rich_media_result(parse_result),
+    )
+
+
+def media_input(media: PathType | BinaryIO | None) -> PathType | BinaryIO:
+    return cast(PathType | BinaryIO, media)
+
+
+def build_input_media(
+    media_refs: Sequence[AnyMediaRef],
+    processed_list: list[ProcessedMedia],
+    *,
+    video_cover: bool,
+    cover_map: dict[str, str] | None = None,
+) -> tuple[list[InputMediaPhoto | InputMediaVideo], list[InputMediaAnimation]]:
+    """根据处理结果和媒体引用构建 Telegram InputMedia 列表。"""
+    photos_videos: list[InputMediaPhoto | InputMediaVideo] = []
+    animations: list[InputMediaAnimation] = []
+
+    for media_ref, processed in zip(media_refs, processed_list, strict=False):
+        file_paths = processed.output_paths or [processed.source.path]
+        for file_path in file_paths:
+            file_path_str = str(file_path)
+            width, height, duration = resolve_media_info(processed, file_path_str)
+
+            match processed.source:
+                case ImageFile():
+                    photos_videos.append(InputMediaPhoto(media=file_path_str))
+                case AniFile():
+                    animations.append(InputMediaAnimation(media=file_path_str))
+                case VideoFile():
+                    photos_videos.append(
+                        InputMediaVideo(
+                            media=file_path_str,
+                            thumb=(
+                                (cover_map or {}).get(str(media_ref.thumb_url))
+                                if video_cover and media_ref.thumb_url
+                                else None
+                            ),
+                            duration=duration,
+                            width=width,
+                            height=height,
+                            supports_streaming=True,
+                        )
+                    )
+                case LivePhotoFile():
+                    photos_videos.append(
+                        InputMediaVideo(
+                            media=processed.source.video_path,
+                            thumb=file_path_str if video_cover else None,
+                            duration=duration,
+                            width=width,
+                            height=height,
+                            supports_streaming=True,
+                        )
+                    )
+
+    return photos_videos, animations
+
+
+async def send_single(
+    sender: MessageSender,
+    photos_videos: list[InputMediaPhoto | InputMediaVideo],
+    animations: list[InputMediaAnimation],
+    caption: str,
+) -> list[CacheMedia] | None:
+    """发送单个媒体，返回 CacheMedia 列表。上传失败时降级为 document。"""
+    media_list: list[CacheMedia] = []
+    all_media = animations + photos_videos
+
+    try:
+        sent: Message | None = None
+        if animations:
+            await sender.upload_photo()
+            sent = await sender.animation(media_input(animations[0].media), caption=caption)
+        else:
+            single = photos_videos[0]
+            match single:
+                case InputMediaPhoto():
+                    await sender.upload_photo()
+                    sent = await sender.photo(media_input(single.media), caption=caption)
+                case InputMediaVideo():
+                    await sender.upload_video()
+                    sent = await sender.streaming_video_with_cover_fallback(
+                        media_input(single.media),
+                        caption=caption,
+                        thumb=single.thumb,
+                        duration=single.duration,
+                        width=single.width,
+                        height=single.height,
+                    )
+
+        if sent and (cm := cache_media_from_message(sent)):
+            media_list.append(cm)
+    except Exception as e:
+        logger.warning(f"上传失败 {e}, 使用兼容模式上传")
+        await sender.upload_document()
+        await sender.force_document(media_input(all_media[0].media), caption=caption)
+        return None
+
+    return media_list
+
+
+async def send_music(
+    sender: MessageSender,
+    media_ref: AnyMediaRef,
+    processed: ProcessedMedia,
+    caption: str,
+    *,
+    title: str,
+) -> list[CacheMedia] | None:
+    """发送音乐文件, 返回 CacheMedia 列表。上传失败时降级为 document。"""
+    file_path = (processed.output_paths or [processed.source.path])[0]
+    thumb = (
+        await fetch_thumb(media_ref.thumb_url, Path(file_path).with_name("_thumb_audio.jpg"))
+        if media_ref.thumb_url
+        else None
+    )
+
+    try:
+        await sender.upload_audio()
+        sent = await sender.audio(
+            file_path,
+            caption=caption,
+            duration=getattr(processed.source, "duration", 0),
+            title=title or None,
+            thumb=thumb,
+        )
+    except Exception as e:
+        logger.warning(f"上传失败 {e}, 使用兼容模式上传")
+        await sender.upload_document()
+        await sender.force_document(file_path, caption=caption)
+        return None
+
+    if sent and (cm := cache_media_from_message(sent)):
+        return [cm]
+    return []
+
+
+def build_gif_button(media_refs: Sequence[AnyMediaRef]) -> Ikm:
+    buttons = []
+    n = 5
+    for i, v in enumerate(media_refs):
+        if isinstance(v, AniRef):
+            buttons.append(Ikb(f"{i + 1}", url=v.url))
+    ikbs = [list(i) for i in batched(buttons, n)]
+    return Ikm(ikbs)
+
+
+async def send_multi(
+    sender: MessageSender,
+    photos_videos: list[InputMediaPhoto | InputMediaVideo],
+    animations: list[InputMediaAnimation],
+    caption: str,
+    media_refs: Sequence[AnyMediaRef],
+    *,
+    _t: PreLocaleSelector,
+) -> list[CacheMedia] | None:
+    """发送多个媒体（动图逐条、图片视频分批），返回 CacheMedia 列表。"""
+    media_list: list[CacheMedia] = []
+    not_cache = False
+    if len([i for i in media_refs if isinstance(i, AniRef)]) > GIF_ONLY_SKIP_DOWNLOAD_COUNT_THRESHOLD:
+        not_cache = True
+        await sender.text(
+            format_label(_t("GIF 过多跳过上传, 请自行下载")),
+            reply_markup=build_gif_button(media_refs),
+        )
+    else:
+        for ani in animations:
+            await sender.upload_photo()
+            caption_ = caption if ani == animations[-1] and not photos_videos else ""
+            try:
+                sent = await sender.animation(media_input(ani.media), caption=caption_)
+            except Exception as e:
+                logger.warning(f"上传失败 {e}, 使用兼容模式上传")
+                not_cache = True
+                await sender.upload_document()
+                await sender.force_document(media_input(ani.media), caption=caption_)
+            else:
+                if sent and sent.document:
+                    media_list.append(CacheMedia(type=CacheMediaType.DOCUMENT, file_id=sent.document.file_id))
+                elif sent and sent.animation:
+                    media_list.append(CacheMedia(type=CacheMediaType.ANIMATION, file_id=sent.animation.file_id))
+
+    try:
+        for batch in batched(photos_videos, 10):
+            if batch[-1] == photos_videos[-1]:
+                batch[0].caption = caption
+
+            await sender.upload_photo()
+            sent_msgs = await sender.media_group(list(batch))
+            for m in sent_msgs:
+                if cm := cache_media_from_message(m):
+                    media_list.append(cm)
+    except Exception as e:
+        logger.warning(f"上传失败 {e}, 使用兼容模式上传")
+        input_documents: list[InputMediaDocument] = [
+            InputMediaDocument(media=media_input(item.media)) for item in photos_videos
+        ]
+        for document_batch in batched(input_documents, 10):
+            if document_batch[-1] == input_documents[-1]:
+                document_batch[-1].caption = caption
+
+            await sender.upload_document()
+            await sender.media_group(list(document_batch))
+        return None
+
+    return None if not_cache else media_list

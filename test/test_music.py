@@ -75,7 +75,7 @@ def test_send_media_music(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     async def fake_fetch_thumb(url: str, out_path: Any) -> str:
         return "thumb.jpg"
 
-    monkeypatch.setattr("plugins.parse.sender.fetch_thumb", fake_fetch_thumb)
+    monkeypatch.setattr("plugins.parse.sender_media.fetch_thumb", fake_fetch_thumb)
     msg = FakeMessage()
     sender = make_sender(msg)
 
@@ -96,7 +96,7 @@ def test_send_media_music_falls_back_to_document(tmp_path: Path, monkeypatch: py
     async def fake_fetch_thumb(url: str, out_path: Any) -> None:
         return None
 
-    monkeypatch.setattr("plugins.parse.sender.fetch_thumb", fake_fetch_thumb)
+    monkeypatch.setattr("plugins.parse.sender_media.fetch_thumb", fake_fetch_thumb)
     msg = FakeMessage(fail=lambda call: Exception("boom") if call["kind"] == "audio" else None)
     sender = make_sender(msg)
 
