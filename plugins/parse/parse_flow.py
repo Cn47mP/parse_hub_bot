@@ -76,9 +76,15 @@ async def run_pipeline(
     raw_url: str,
     options: ParseOptions,
     cached_parse_result: object,
-) -> tuple[PipelineResult | None, bool]:
-    """跑一次 Pipeline。返回 (result, waited)：waited 表示 Singleflight 等到了别人的结果。"""
-    with ParsePipeline(
+) -> tuple[ParsePipeline, PipelineResult | None, bool]:
+    """跑一次 Pipeline。返回 (pipeline, result, waited)：waited 表示 Singleflight 等到了别人的结果。
+
+    注意：pipeline 的 __exit__ 会删下载目录，必须等 dispatch 完成后再退出，
+    所以这里不进 with，由调用方在分发完成后 `with pipeline:` 包住。
+    旧代码里分发就在 with 块内；步骤 2 拆分时把 run_pipeline 单独抽出来，
+    在 with 内 return，提前触发了清理，导致分发时文件已删、全部发送失败。
+    """
+    pipeline = ParsePipeline(
         req.url,
         raw_url,
         reporter,
@@ -88,9 +94,14 @@ async def run_pipeline(
         gif_only_skip_download_count_threshold=options.gif_only_skip_download_count_threshold,
         save_metadata=options.save_metadata,
         t=req.t_,
-    ) as pipeline:
+    )
+    try:
         result = await pipeline.run()
-        return result, pipeline.waited
+    except BaseException:
+        pipeline.finish()
+        pipeline.cleanup()
+        raise
+    return pipeline, result, pipeline.waited
 
 
 async def dispatch_result(

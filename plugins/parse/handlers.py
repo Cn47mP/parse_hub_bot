@@ -230,15 +230,18 @@ async def handle_parse(req: ParseRequest) -> bool:
             return cached
 
     cached_parse_result = None if req.bypass_cache else await parse_cache.get(raw_url)
-    result, waited = await run_pipeline(req, reporter, raw_url, options, cached_parse_result)
-    if result is None:
-        if waited:
-            logger.debug("Singleflight 等待完成, 重新检查缓存")
-            sent = await try_cached_send(sender, raw_url, req)
-            if sent is not None:
-                return sent
-            return await handle_parse(replace(req, delete_share_url_msg=False))
-        logger.debug("Pipeline 返回 None, 跳过后续处理")
-        return False
+    pipeline, result, waited = await run_pipeline(req, reporter, raw_url, options, cached_parse_result)
+    # 分发必须在 with pipeline: 内完成：__exit__ 会删下载目录，
+    # 退出后再发，文件已经没了（2026-12-10 实测回归）。
+    with pipeline:
+        if result is None:
+            if waited:
+                logger.debug("Singleflight 等待完成, 重新检查缓存")
+                sent = await try_cached_send(sender, raw_url, req)
+                if sent is not None:
+                    return sent
+                return await handle_parse(replace(req, delete_share_url_msg=False))
+            logger.debug("Pipeline 返回 None, 跳过后续处理")
+            return False
 
-    return await dispatch_result(req, sender, reporter, result, raw_url)
+        return await dispatch_result(req, sender, reporter, result, raw_url)
