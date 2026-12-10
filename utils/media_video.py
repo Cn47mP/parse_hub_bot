@@ -41,6 +41,11 @@ from utils.media_types import MediaProcessResult
 
 TG_MAX_VIDEO_SIZE = 2000 * 1000**2
 
+# 每段分割（-c copy）的超时（秒）：copy 切分不重编码，每段应很快；
+# 超时说明 ffmpeg 已挂住，不能让 worker 永远等下去（与转码/ remux 的
+# wait_for + kill + 回收模式一致，见 utils/media_transcode_runner.py）。
+SPLIT_SEGMENT_TIMEOUT = 600
+
 
 class VideoProcessor:
     """视频处理器：配置（输出目录/转码开关/跳过阈值/日志）由构造时传入。"""
@@ -231,7 +236,14 @@ class VideoProcessor:
         size_limit: int = TG_MAX_VIDEO_SIZE,
         ffmpeg_args: list[str] | None = None,
         keep_sec: float = 1.0,
+        segment_timeout: float = SPLIT_SEGMENT_TIMEOUT,
     ) -> tuple[list[Path], Path]:
+        """按大小切分视频；单段 ffmpeg 超时抛 RuntimeError，不静默返回不完整分段。
+
+        超时语义与 remux_to_mp4 一致：抛异常，让上层按失败处理（不发送残缺分段），
+        而不是返回已切好的部分——调用方 _finalize_video / process_video 对异常
+        不做吞掉处理，异常会沿 process() 向上传播到解析管线按失败计。
+        """
         if ffmpeg_args is None:
             ffmpeg_args = ["-c", "copy"]
 
@@ -267,7 +279,15 @@ class VideoProcessor:
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            await proc.wait()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=segment_timeout)
+            except TimeoutError:
+                # 超时后必须先杀掉子进程再往上抛：否则挂住的 ffmpeg 会在后台
+                # 继续占资源，且无人回收（与转码/ remux 的超时处理一致）。
+                self.logger(f"分割 part {part} 超时（>{segment_timeout:g}s），杀掉 ffmpeg，分割失败")
+                proc.kill()
+                await proc.wait()
+                raise RuntimeError(f"split video timed out: {file_path} (part {part})")
 
             new_dur = int(await get_duration(out_file))
             self.logger(f"分割 part {part}: offset={cur}s, duration={new_dur}s, file={out_file}")

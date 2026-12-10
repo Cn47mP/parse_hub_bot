@@ -331,3 +331,55 @@ def test_finalize_video_splits_over_limit(tmp_path: Path, monkeypatch: pytest.Mo
     assert len(result.output_paths) >= 1
     assert all(p.exists() for p in result.output_paths)
     assert result.temp_dir is not None
+
+
+class _HangingProc:
+    """wait() 永远不返回的假 ffmpeg 子进程（模拟挂住），kill() 后才放行。"""
+
+    def __init__(self) -> None:
+        self.killed = False
+        self._killed = asyncio.Event()
+
+    async def wait(self) -> int:
+        await self._killed.wait()
+        return -9
+
+    def kill(self) -> None:
+        self.killed = True
+        self._killed.set()
+
+
+def test_split_video_timeout_kills_hanging_ffmpeg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ffmpeg 挂住时 split_video 在 segment_timeout 后杀掉子进程并抛异常，不挂死 worker。
+
+    只拦截分割的 ffmpeg 命令（带 -fs）；ffprobe 探测仍走真实子进程。
+    外层 wait_for(10s) 保证：即使超时逻辑失效，测试本身也不会挂死。
+    """
+    video = _make_video(tmp_path / "v.mp4", duration=2, faststart=True)
+    proc = _HangingProc()
+    real_create = asyncio.create_subprocess_exec
+
+    async def _fake_create(*args: str, **kwargs):
+        if "-fs" in args:
+            return proc
+        return await real_create(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create)
+
+    async def _run() -> None:
+        with pytest.raises(RuntimeError, match="split video timed out"):
+            await _mpu(tmp_path).split_video(video, tmp_path / "out", segment_timeout=0.2)
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=10))
+    assert proc.killed is True
+
+
+def test_split_video_normal_still_works(tmp_path: Path) -> None:
+    """正常分割不受超时包装影响：直接调 split_video，产物存在且时长与源一致。"""
+    video = _make_video(tmp_path / "v.mp4", duration=6, faststart=True)
+    paths, split_dir = asyncio.run(_mpu(tmp_path).split_video(video, tmp_path / "out"))
+
+    assert len(paths) >= 1
+    assert all(p.exists() and p.stat().st_size > 0 for p in paths)
+    assert split_dir == tmp_path / "out" / "v_split"
+    assert asyncio.run(MediaProcessingUnit.get_duration(paths[0])) == pytest.approx(6.0, abs=0.2)

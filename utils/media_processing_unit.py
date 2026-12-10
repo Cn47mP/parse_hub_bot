@@ -286,12 +286,17 @@ class MediaProcessingUnit:
         size_limit: int | None = None,
         ffmpeg_args: list[str] | None = None,
         keep_sec: float = 1.0,
+        segment_timeout: float | None = None,
     ) -> tuple[list[Path], Path]:
         # 调用时读 self.TG_MAX_VIDEO_SIZE：测试 monkeypatch 该类属性时生效。
+        kwargs: dict = {}
+        if segment_timeout is not None:
+            kwargs["segment_timeout"] = segment_timeout
         return await self._video.split_video(
             file_path, output_dir,
             size_limit=self.TG_MAX_VIDEO_SIZE if size_limit is None else size_limit,
             ffmpeg_args=ffmpeg_args, keep_sec=keep_sec,
+            **kwargs,
         )
 
     def transcode_status(self) -> dict:
