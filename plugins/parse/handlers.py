@@ -56,10 +56,10 @@ def _canonicalize_short_link(url: str) -> str:
 
 @Client.on_message(
     filters.command(["pause", "resume", "stopqueue", "queuestatus"])
-    & filters.user(ALLOWED_PARSE_USERS)
+    & admin_filter
 )
 async def queue_control(cli: Client, msg: Message) -> None:
-    """解析队列控制: /pause /resume /stopqueue /queuestatus"""
+    """解析队列控制: /pause /resume /stopqueue /queuestatus（仅管理员）"""
     lang = None
     if msg.from_user:
         async with get_session() as session:
