@@ -299,7 +299,11 @@ class ParseQueue:
         logger.info(f"已清空待处理队列: {cleared} 条")
         return cleared
 
-    def status(self) -> dict[str, int | bool]:
+    def status(self) -> dict[str, int | bool | dict]:
+        # 转码槽位快照（步骤 3）：/queuestatus 可见在跑的转码与排队数。
+        # 函数内导入，避免队列模块与媒体处理模块的顶层 import 耦合。
+        from utils.media_processing_unit import transcode_status
+
         return {
             "running": self._started,
             "paused": self.paused,
@@ -309,6 +313,7 @@ class ParseQueue:
             "pending": max(self._batch_total - self._batch_processed, 0),
             "queued": self.pending,
             "concurrency": self.worker_count,
+            "transcode": transcode_status(),
         }
 
     async def _load_done_urls(self) -> None:

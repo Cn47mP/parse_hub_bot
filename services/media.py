@@ -11,7 +11,17 @@ from PIL import Image
 from log import logger
 from utils.helpers import to_list
 from utils.media_processing_unit import MediaProcessingUnit
+from utils.media_transcode_runner import TranscodeLimiter, set_default_limiter
 from core import bs
+
+
+# 步骤 3：转码槽位与解析/下载队列分开限流。槽位 = worker 数 - 1，
+# 至少留 1 个 worker 不跑转码，保证非转码消息始终有人响应；
+# 进程内所有 MediaProcessingUnit 实例共用这一个 limiter 才限得住，
+# 并把它设为默认 limiter，/queuestatus 的转码状态读的就是它。
+TRANSCODE_LIMITER = set_default_limiter(
+    TranscodeLimiter(max_slots=max(1, bs.max_concurrent_downloads - 1))
+)
 
 
 @dataclass
@@ -118,6 +128,7 @@ async def process_media_files(download_result: DownloadResult) -> list[Processed
         autoplay_safe_transcode=bs.autoplay_safe_transcode,
         skip_max_duration=bs.autoplay_skip_transcode_max_duration,
         skip_max_size=bs.autoplay_skip_transcode_max_size,
+        transcode_limiter=TRANSCODE_LIMITER,
     )
     media_files = to_list(download_result.media)
     logger.debug(f"开始媒体处理: 文件数={len(media_files)}, output_dir={processed_dir}")

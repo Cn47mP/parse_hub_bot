@@ -81,11 +81,19 @@ async def queue_control(cli: Client, msg: Message) -> None:
         state = _t("运行中") if s["running"] else _t("未启动")
         if s["paused"]:
             state = _t("已暂停")
+        tc = s["transcode"]
+        transcode_line = f"\n{_t('转码')}: {tc['active']}/{tc['max_slots']}"
+        if tc["waiting"]:
+            transcode_line += f" ({_t('排队')}: {tc['waiting']})"
+        if tc["jobs"]:
+            names = ", ".join(f"{j['name']}({j['elapsed']:.0f}s)" for j in tc["jobs"])
+            transcode_line += f"\n{names}"
         text = (
             f"{_t('队列状态')}: {state}\n"
             f"{_t('已完成')}: {s['done']} / {_t('总数')}: {s['total']}\n"
             f"{_t('剩余')}: {s['pending']}\n"
             f"{_t('当前并发')}: {s['concurrency']}"
+            f"{transcode_line}"
         )
     await msg.reply(format_label(text))
 
