@@ -1,6 +1,6 @@
 from typing import Self
 
-from parsehub import ParseHub, Platform
+from parsehub import Platform
 from parsehub.errors import ParseHubError
 from parsehub.types import (
     AnyParseResult,
@@ -10,6 +10,7 @@ from parsehub.types import (
 
 from core import pl_cfg
 from log import logger
+from parsers.hub import ForkParseHub
 
 from .cookie_health import cookie_health
 
@@ -33,7 +34,7 @@ class ParseService:
         return cls._instance
 
     def __init__(self) -> None:
-        self.parser = ParseHub()
+        self.parser = ForkParseHub()
 
     def get_platform(self, url: str) -> Platform:
         p = self.parser.get_platform(url)
