@@ -1,0 +1,333 @@
+# 对应计划「媒体处理臃肿且堵队列」一节：utils/media_processing_unit.py 的
+# 转码决策与命令构造。只测决策和命令构造，不跑真实长转码；
+# 需要 ffmpeg 的小用例一律用 2 秒以内的合成视频。
+# 步骤 3 拆分探测/策略/执行时，这些测试就是策略的行为契约。
+
+import asyncio
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from utils.media_processing_unit import MediaProcessingUnit, _safe_float
+
+
+def _ffmpeg(*args: str, timeout: int = 60) -> None:
+    subprocess.run(["ffmpeg", "-y", "-v", "error", *args], check=True, timeout=timeout)
+
+
+def _make_video(
+    path: Path,
+    *,
+    duration: int = 2,
+    vcodec: str = "libx264",
+    acodec: str | None = "aac",
+    faststart: bool = False,
+    size: str = "320x240",
+    container: str = "mp4",
+) -> Path:
+    cmd = [
+        "-f", "lavfi", "-i", f"testsrc=duration={duration}:size={size}:rate=30",
+    ]
+    if acodec:
+        cmd += ["-f", "lavfi", "-i", f"sine=frequency=440:duration={duration}"]
+    cmd += ["-c:v", vcodec, "-pix_fmt", "yuv420p"]
+    if acodec:
+        cmd += ["-c:a", acodec, "-shortest"]
+    if faststart:
+        cmd += ["-movflags", "+faststart"]
+    cmd += [str(path)]
+    _ffmpeg(*cmd)
+    return path
+
+
+def _probe(path: Path, *entries: str) -> dict:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", ",".join(entries), "-of", "json", str(path)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    return json.loads(out.stdout)
+
+
+def _mpu(tmp_path: Path, **kwargs) -> MediaProcessingUnit:
+    return MediaProcessingUnit(tmp_path / "out", **kwargs)
+
+
+# --- 纯决策：转码命令构造 ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "duration,height,has_audio,preset,crf,scale",
+    [
+        (10, 1080, True, "slow", "18", False),  # <=30s：慢速高画质
+        (30, 1080, True, "slow", "18", False),  # 边界 30s 仍 slow
+        (31, 1080, True, "medium", "20", False),
+        (60, 1080, False, "medium", "20", False),
+        (61, 1080, True, "fast", "23", False),
+        (600, 1080, True, "fast", "23", False),  # 边界 600s 仍 fast
+        (601, 1080, True, "veryfast", "26", False),
+        (1800, 1080, True, "veryfast", "26", False),  # 边界 1800s 仍 veryfast
+        (1801, 1080, True, "ultrafast", "28", True),  # >1800s 且 >720p：降到 720p
+        (1801, 480, True, "ultrafast", "28", False),  # 已是低分辨率：不缩放
+    ],
+)
+def test_sw_transcode_tiers(duration, height, has_audio, preset, crf, scale) -> None:
+    """duration 分层选 preset/CRF：短片保画质、长片保速度；超长才降分辨率。"""
+    mpu = MediaProcessingUnit("/tmp", logger=lambda *a, **k: None)
+    cmd = mpu._build_sw_transcode_cmd(Path("/tmp/in.mp4"), Path("/tmp/out.mp4"), duration, height, has_audio)
+
+    assert cmd[cmd.index("-preset") + 1] == preset
+    assert cmd[cmd.index("-crf") + 1] == crf
+    assert cmd[cmd.index("-c:v") + 1] == "libx264"
+    assert "-movflags" in cmd and cmd[cmd.index("-movflags") + 1] == "+faststart"
+    assert "-pix_fmt" in cmd and cmd[cmd.index("-pix_fmt") + 1] == "yuv420p"
+    if scale:
+        assert cmd[cmd.index("-vf") + 1] == "scale=-2:720"
+    else:
+        assert "-vf" not in cmd
+    if has_audio:
+        assert "-c:a" in cmd and cmd[cmd.index("-c:a") + 1] == "aac"
+    else:
+        assert "-c:a" not in cmd
+
+
+@pytest.mark.parametrize(
+    "duration,encoder,preset,crf",
+    [
+        (100, "h264_nvenc", "p5", "23"),
+        (601, "h264_nvenc", "p4", "26"),
+        (100, "h264_qsv", "p5", "23"),
+        (601, "h264_videotoolbox", "p4", "26"),
+    ],
+)
+def test_hw_transcode_cmd(duration, encoder, preset, crf) -> None:
+    mpu = MediaProcessingUnit("/tmp", logger=lambda *a, **k: None)
+    cmd = mpu._build_hw_transcode_cmd(Path("/tmp/in.mp4"), Path("/tmp/out.mp4"), duration, 1080, encoder, True)
+
+    assert cmd[cmd.index("-c:v") + 1] == encoder
+    assert cmd[cmd.index("-preset") + 1] == preset
+    assert cmd[cmd.index("-crf") + 1] == crf
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [(None, None), ("", None), ("N/A", None), ("12.5", 12.5), (" 3 ", 3.0), ("0", 0.0)],
+)
+def test_safe_float(value, expected) -> None:
+    """ffprobe 的 'N/A' 等非数值不能崩掉整条处理链。"""
+    result = _safe_float(value)
+    if expected is None:
+        assert result is None
+    else:
+        assert result == expected
+
+
+# --- 探测 -------------------------------------------------------------------
+
+
+def test_is_faststart(tmp_path: Path) -> None:
+    fast = _make_video(tmp_path / "fast.mp4", faststart=True)
+    slow = _make_video(tmp_path / "slow.mp4", faststart=False)
+    text = tmp_path / "x.txt"
+    text.write_text("not a video")
+
+    assert MediaProcessingUnit.is_faststart(fast) is True
+    assert MediaProcessingUnit.is_faststart(slow) is False
+    assert MediaProcessingUnit.is_faststart(text) is False
+    assert MediaProcessingUnit.is_faststart(tmp_path / "missing.mp4") is False
+
+
+def test_probe_codecs_and_duration(tmp_path: Path) -> None:
+    video = _make_video(tmp_path / "v.mp4", faststart=True)
+
+    assert asyncio.run(MediaProcessingUnit.get_video_codec(video)) == "h264"
+    assert asyncio.run(MediaProcessingUnit.get_audio_codec(video)) == "aac"
+    assert asyncio.run(MediaProcessingUnit.get_container(video)) == "mov,mp4,m4a,3gp,3g2,mj2"
+    assert asyncio.run(MediaProcessingUnit.get_duration(video)) == pytest.approx(2.0, abs=0.1)
+
+
+def test_get_duration_na_falls_back_to_zero(tmp_path: Path) -> None:
+    """单帧 JPEG 伪装成 .mov：容器与流时长都是 'N/A'，回退到 0.0 而不是抛异常。"""
+    fake_mov = tmp_path / "still.mov"
+    Image.new("RGB", (640, 480), "red").save(fake_mov, "JPEG")
+
+    assert asyncio.run(MediaProcessingUnit.get_duration(fake_mov)) == 0.0
+
+
+def test_get_media_type_by_mime(tmp_path: Path) -> None:
+    video = _make_video(tmp_path / "v.mp4")
+    unknown_video = tmp_path / "v.unknown_video"
+    unknown_video.write_bytes(video.read_bytes())
+    garbage = tmp_path / "g.unknown_video"
+    garbage.write_bytes(b"not a video at all")
+
+    async def check() -> tuple:
+        return (
+            await MediaProcessingUnit.get_media_type_by_mime(tmp_path / "a.jpg"),
+            await MediaProcessingUnit.get_media_type_by_mime(video),
+            await MediaProcessingUnit.get_media_type_by_mime(tmp_path / "a.mp3"),
+            await MediaProcessingUnit.get_media_type_by_mime(unknown_video),
+            await MediaProcessingUnit.get_media_type_by_mime(garbage),
+        )
+
+    assert asyncio.run(check()) == ("image", "video", "audio", "video", "unknown")
+
+
+# --- process() 入口决策 -------------------------------------------------------
+
+
+def test_process_jpeg_disguised_as_mov(tmp_path: Path) -> None:
+    """e16fafa 修复：扩展名是 .mov 但内容是单帧 JPEG（微博实况静态部分），
+    ffprobe 报 jpeg_pipe，按图片处理并改名 .jpg，否则 Telegram 报 PHOTO_EXT_INVALID。"""
+    fake_mov = tmp_path / "still.mov"
+    Image.new("RGB", (640, 480), "red").save(fake_mov, "JPEG")
+
+    assert asyncio.run(MediaProcessingUnit.get_container(fake_mov)) == "jpeg_pipe"
+    result = asyncio.run(_mpu(tmp_path).process(fake_mov))
+
+    assert len(result.output_paths) == 1
+    assert result.output_paths[0].suffix == ".jpg"
+    assert result.output_paths[0].exists()
+
+
+def test_process_audio_passthrough(tmp_path: Path) -> None:
+    audio = tmp_path / "a.m4a"
+    audio.touch()
+    result = asyncio.run(_mpu(tmp_path).process(audio))
+    assert result.output_paths == [audio]
+
+
+def test_process_image_gif_passthrough(tmp_path: Path) -> None:
+    gif = tmp_path / "a.gif"
+    Image.new("RGB", (100, 100), "green").save(gif, "GIF")
+    result = asyncio.run(_mpu(tmp_path).process(gif))
+    assert result.output_paths == [gif]
+
+
+def test_process_image_rgba_converts_to_jpg(tmp_path: Path) -> None:
+    rgba = tmp_path / "a.png"
+    Image.new("RGBA", (100, 100), (255, 0, 0, 128)).save(rgba, "PNG")
+    result = asyncio.run(_mpu(tmp_path).process(rgba))
+
+    assert len(result.output_paths) == 1
+    assert result.output_paths[0].suffix == ".jpg"
+
+
+def test_process_image_long_vertical_splits(tmp_path: Path) -> None:
+    """竖长图（宽高比 >5）按段切分，每段有 overlap；Telegram 单图比例上限 20:1。"""
+    tall = tmp_path / "tall.jpg"
+    Image.new("RGB", (300, 2000), "blue").save(tall, "JPEG")
+    mpu = MediaProcessingUnit(tmp_path / "out", segment_height=500, logger=lambda *a, **k: None)
+    result = asyncio.run(mpu.process(tall))
+
+    assert len(result.output_paths) == 4
+    assert all(p.exists() for p in result.output_paths)
+
+
+def test_process_image_normal_ratio_unchanged(tmp_path: Path) -> None:
+    img = tmp_path / "n.jpg"
+    Image.new("RGB", (800, 600), "blue").save(img, "JPEG")
+    result = asyncio.run(_mpu(tmp_path).process(img))
+    assert result.output_paths == [img]
+
+
+# --- process_video 决策 -------------------------------------------------------
+
+
+def test_process_video_faststart_h264_passthrough(tmp_path: Path) -> None:
+    """h264+AAC+mp4+faststart 全满足：原样直通，不产生新文件。"""
+    video = _make_video(tmp_path / "v.mp4", faststart=True)
+    result = asyncio.run(_mpu(tmp_path).process_video(video))
+    assert result.output_paths == [video]
+
+
+def test_process_video_no_faststart_remuxes(tmp_path: Path) -> None:
+    """已是 h264 但非 faststart：remux 换壳（视频 copy），产物带 faststart。"""
+    video = _make_video(tmp_path / "v.mp4", faststart=False)
+    result = asyncio.run(_mpu(tmp_path).process_video(video))
+
+    assert len(result.output_paths) == 1
+    out = result.output_paths[0]
+    assert out.name.endswith("_remux.mp4")
+    assert MediaProcessingUnit.is_faststart(out) is True
+    assert asyncio.run(MediaProcessingUnit.get_video_codec(out)) == "h264"
+
+
+def test_process_video_incompatible_audio_remuxes_to_aac(tmp_path: Path) -> None:
+    """h264 但音频是 opus（mp4 不兼容）：remux 时音频转 aac，视频仍 copy。"""
+    src = tmp_path / "v.mkv"
+    _make_video(src, acodec="libopus", container="mkv")
+    result = asyncio.run(_mpu(tmp_path).process_video(src))
+
+    assert len(result.output_paths) == 1
+    out = result.output_paths[0]
+    assert out.suffix == ".mp4"
+    assert asyncio.run(MediaProcessingUnit.get_video_codec(out)) == "h264"
+    assert asyncio.run(MediaProcessingUnit.get_audio_codec(out)) == "aac"
+
+
+def test_process_video_non_h264_transcodes(tmp_path: Path) -> None:
+    """非 H.264（vp9）：走软件转码，产物为 h264+faststart mp4。"""
+    src = tmp_path / "v.webm"
+    _make_video(src, vcodec="libvpx-vp9", acodec=None, container="webm")
+    result = asyncio.run(_mpu(tmp_path).process_video(src))
+
+    assert len(result.output_paths) == 1
+    out = result.output_paths[0]
+    assert out.name.endswith("_h264.mp4")
+    assert asyncio.run(MediaProcessingUnit.get_video_codec(out)) == "h264"
+    assert MediaProcessingUnit.is_faststart(out) is True
+
+
+def test_process_video_transcode_skipped_when_off(tmp_path: Path) -> None:
+    """autoplay_safe_transcode=False：退回旧行为，只 remux 换壳，不转码。"""
+    video = _make_video(tmp_path / "v.mp4", faststart=False)
+    mpu = _mpu(tmp_path, autoplay_safe_transcode=False)
+    result = asyncio.run(mpu.process_video(video))
+
+    # mp4 容器：旧行为下直接返回原文件，不 remux 也不转码。
+    assert result.output_paths == [video]
+
+
+def test_process_video_skip_threshold_without_hw(tmp_path: Path) -> None:
+    """无硬件编码且超阈值（时长/体积）：跳过转码直发原文件，避免堵死队列。"""
+    src = tmp_path / "v.webm"
+    _make_video(src, vcodec="libvpx-vp9", acodec=None, container="webm")
+    mpu = _mpu(tmp_path, skip_max_duration=1, skip_max_size=1024)
+
+    assert asyncio.run(mpu.has_hw_encoder()) is False  # 本机无可用硬件编码器
+    result = asyncio.run(mpu.process_video(src))
+    assert result.output_paths == [src]
+
+
+def test_remux_failure_raises(tmp_path: Path) -> None:
+    """remux 失败（损坏文件）抛异常，不静默产出坏文件。"""
+    broken = tmp_path / "broken.mp4"
+    broken.write_bytes(b"not a video at all")
+    with pytest.raises(RuntimeError, match="remux to mp4 failed"):
+        asyncio.run(_mpu(tmp_path).remux_to_mp4(broken))
+
+
+def test_exceeds_skip_threshold(tmp_path: Path) -> None:
+    video = _make_video(tmp_path / "v.mp4")
+    mpu = _mpu(tmp_path, skip_max_duration=1, skip_max_size=1024)
+
+    assert asyncio.run(mpu._exceeds_skip_threshold(video)) is True  # 时长 2s > 1s
+    mpu2 = _mpu(tmp_path, skip_max_duration=600, skip_max_size=10**9)
+    assert asyncio.run(mpu2._exceeds_skip_threshold(video)) is False
+
+
+def test_finalize_video_splits_over_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """超过 TG 2000MB 上限的视频会被分割；用缩小的上限触发同一分支。"""
+    video = _make_video(tmp_path / "v.mp4", faststart=True)
+    monkeypatch.setattr(MediaProcessingUnit, "TG_MAX_VIDEO_SIZE", 1000)
+    result = asyncio.run(_mpu(tmp_path)._finalize_video(video))
+
+    assert len(result.output_paths) >= 1
+    assert all(p.exists() for p in result.output_paths)
+    assert result.temp_dir is not None
