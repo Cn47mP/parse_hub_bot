@@ -232,8 +232,10 @@ class PixivUgoiraParseResult(ImageParseResult):
             shutil.rmtree(work_dir, ignore_errors=True)
         if callback:
             await callback(1, 1, "count", *callback_args)
-        duration = max(1, round(sum(delay for _, delay in ref.frames) / 1000))
-        ani = AniFile(path=mp4_path, width=ref.width, height=ref.height, duration=duration)
+        # 不传宽高/时长：illust 的 width/height 是作品标称尺寸，ugoira
+        # 帧实际被 Pixiv 压过（实测标称 3375、帧 1080），让 AniFile
+        # 自己 ffprobe 产物拿真值。
+        ani = AniFile(path=mp4_path)
         return DownloadResult([ani], output_dir, [])
 
     @staticmethod
