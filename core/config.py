@@ -28,6 +28,18 @@ class BotSettings(BaseSettings):
     # 走登录态 DASH，非大会员可到 1080p（上限），音视频合并后发送；
     # 不配则保持匿名 720p 行为不变。值绝不写进代码、日志或 commit。
     bili_sessdata: SecretStr | None = Field(default=None, description="B 站登录 SESSDATA（.env），用于 DASH 1080p")
+
+    # ---- Pixiv 登录与代理 ----
+    # Pixiv 登录凭证 PHPSESSID（只来自 .env 的 PIXIV_PHPSESSID）：配了之后
+    # 能解析 R-18 作品（账号本身也要在 Pixiv 设置里开启 R-18 显示）；
+    # 不配只能解析公开作品。值绝不写进代码、日志或 commit。
+    pixiv_phpsessid: SecretStr | None = Field(default=None, description="Pixiv 登录 PHPSESSID（.env），用于 R-18 作品")
+    # Pixiv 图片 CDN（i.pximg.net）拒绝数据中心 IP 直连（2026-12-12 生产机
+    # 实测连接超时），默认走本机 Cloudflare WARP 的 proxy 模式出口；
+    # PIXIV_PROXY= 空串表示直连不用代理。
+    pixiv_proxy: str | None = Field(
+        default="socks5://127.0.0.1:40000", description="Pixiv 专用代理，默认本机 WARP proxy，空串=直连"
+    )
     data_path: Path = Field(default=Path("data"))
     language: str = Field(default="zh-hans")
     admin_ids: Annotated[list[int], NoDecode] = Field(default=[], description="Bot 管理员 ID, 逗号分隔")
@@ -99,10 +111,10 @@ class BotSettings(BaseSettings):
     def bot_session_name(self) -> str:
         return f"bot_{self.bot_token.split(':')[0]}"
 
-    @field_validator("bot_proxy", mode="before")
+    @field_validator("bot_proxy", "pixiv_proxy", mode="before")
     @classmethod
     def bot_proxy_init(cls, v: str | None) -> str | None:
-        """BOT_PROXY= 空串视为未配置"""
+        """BOT_PROXY= / PIXIV_PROXY= 空串视为未配置（pixiv 即直连）"""
         return v or None
 
     @field_validator("admin_ids", "allowed_users", mode="before")

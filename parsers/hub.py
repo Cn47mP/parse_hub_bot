@@ -1,4 +1,4 @@
-"""bot 用的 ParseHub：优先走项目自有的三个平台解析器，其余走上游。
+"""bot 用的 ParseHub：优先走项目自有的平台解析器，其余走上游。
 
 fork 优先：项目自有的解析器修的是上游的 bug（B 站 412、抖音/微博实况
 缩略图、微博非媒体卡片 KeyError），不是偏好问题，所以冲突时
@@ -6,6 +6,9 @@ fork 优先：项目自有的解析器修的是上游的 bug（B 站 412、抖�
 解析器，命中就直接用，永远不会落到上游同平台解析器；
 上游变了也不改成“以上游为准”，_guard.py 只钉死版本，版本变化时
 报错提醒检查 fork 解析器要不要跟着改。
+
+Pixiv 是例外：上游没有这个平台，fork_pixiv 是新增实现而非修 bug，
+它正常注册进 registry 以便出现在平台列表里，这里同样显式优先选用。
 
 注意：这里不做输入清洗。用户发来的分享文案在进 ParseHub 之前，
 由 services.ParseService（项目唯一的 ParseHub 入口）先清洗成
@@ -19,17 +22,19 @@ from parsehub.parsers.base import BaseParser
 
 from .fork_bilibili import ForkBiliParse
 from .fork_douyin import ForkDouyinParser
+from .fork_pixiv import ForkPixivParser
 from .fork_weibo import ForkWeiboParser
 
-_FORK_PARSERS: tuple[type[BaseParser], ...] = (ForkBiliParse, ForkDouyinParser, ForkWeiboParser)
+_FORK_PARSERS: tuple[type[BaseParser], ...] = (ForkBiliParse, ForkDouyinParser, ForkWeiboParser, ForkPixivParser)
 
 
 class ForkParseHub(ParseHub):
     """优先选用项目自有解析器的 ParseHub，其他平台与上游行为一致。
 
-    项目自有的解析器不注册进 parsehub 的全局 registry（见各类的 register=False），
-    这样 ParseHub().get_platforms() 不会把同一平台列两遍；这里显式优先选择，
-    再回落到上游。项目自有解析器命中时上游同平台解析器不会被调用。
+    修 bug 的三个解析器不注册进 parsehub 的全局 registry（见各类的
+    register=False），这样 ParseHub().get_platforms() 不会把同一平台列
+    两遍；Pixiv 无上游同平台解析器，正常注册。这里显式优先选择项目
+    自有解析器，再回落到上游；命中时上游同平台解析器不会被调用。
     """
 
     def _select_parser(self, url: str) -> type[BaseParser] | None:
