@@ -5,11 +5,16 @@
 # - 图片 CDN 拒绝数据中心 IP 直连，下载必须带 Referer 并走
 #   PIXIV_PROXY（默认本机 WARP proxy 出口）；
 # - R-18 需 .env 的 PIXIV_PHPSESSID，未配置时明确报错；
-# - 动图（ugoira）暂不支持，明确报错。
-# 测试全部用假 ajax 响应，不跑真实 Pixiv 请求、不碰真实登录。
+# - 动图（ugoira）帧包编成无音轨 mp4，按 TG 动图发送；
+# - 小说只用富文本，正文标记转 markdown，嵌图降级为链接。
+# 测试全部用假 ajax 响应，不跑真实 Pixiv 请求、不碰真实登录
+# （ugoira 编码用真实 ffmpeg 合成小帧验证产物）。
 
 import asyncio
 import os
+import shutil
+import subprocess
+import zipfile
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -20,10 +25,17 @@ os.environ.setdefault("API_ID", "123456")
 os.environ.setdefault("API_HASH", "pixiv-test-hash")
 
 from parsehub import ParseHub
-from parsehub.types import ImageParseResult, ParseError
+from parsehub.types import ImageParseResult, ParseError, RichTextParseResult
+from parsehub.types.media_file import AniFile
 
 import parsers.fork_pixiv as fork_pixiv
-from parsers.fork_pixiv import ForkPixivParser, PixivImageParseResult
+from parsers.fork_pixiv import (
+    ForkPixivParser,
+    PixivImageParseResult,
+    PixivUgoiraParseResult,
+    UgoiraRef,
+    novel_markup_to_markdown,
+)
 
 ARTWORK_URL = "https://www.pixiv.net/artworks/100000000"
 
@@ -56,15 +68,49 @@ def _pages_body(n: int) -> list[dict]:
     ]
 
 
-def _mock_ajax(monkeypatch, illust: dict, pages: list[dict] | None = None) -> AsyncMock:
+def _mock_ajax(
+    monkeypatch,
+    illust: dict | None = None,
+    pages: list[dict] | None = None,
+    ugoira_meta: dict | None = None,
+    novel: dict | None = None,
+) -> AsyncMock:
     async def fake_fetch(path: str):
         if path.endswith("/pages"):
             return pages
+        if path.endswith("/ugoira_meta"):
+            return ugoira_meta
+        if path.startswith("/ajax/novel/"):
+            return novel
         return illust
 
     mock = AsyncMock(side_effect=fake_fetch)
     monkeypatch.setattr(ForkPixivParser, "_fetch_ajax", mock)
     return mock
+
+
+def _ugoira_meta(n: int = 3, delay: int = 100) -> dict:
+    return {
+        "originalSrc": "https://i.pximg.net/img-zip-ugoira/img/2026/01/01/00/00/00/300000000_ugoira1920x1080.zip",
+        "src": "https://i.pximg.net/img-zip-ugoira/img/2026/01/01/00/00/00/300000000_ugoira600x600.zip",
+        "mime_type": "image/jpeg",
+        "frames": [{"file": f"{i:06d}.jpg", "delay": delay} for i in range(n)],
+    }
+
+
+def _novel_body(**overrides) -> dict:
+    body = {
+        "id": "29861969",
+        "title": "测试小说",
+        "userName": "小说作者",
+        "userId": "999",
+        "xRestrict": 0,
+        "coverUrl": "https://i.pximg.net/c/600x600/novel-cover-master/img/x.jpg",
+        "tags": {"tags": [{"tag": "原创"}, {"tag": "短篇"}]},
+        "content": "第一行。\n第二行。",
+    }
+    body.update(overrides)
+    return body
 
 
 # ---------- 链接匹配与平台识别 ----------
@@ -78,6 +124,8 @@ def _mock_ajax(monkeypatch, illust: dict, pages: list[dict] | None = None) -> As
         "https://pixiv.net/artworks/100000000",
         "https://www.pixiv.net/i/100000000",
         "https://www.pixiv.net/member_illust.php?mode=medium&illust_id=100000000",
+        "https://www.pixiv.net/novel/show.php?id=29861969",
+        "https://www.pixiv.net/en/novel/show.php?id=29861969",
     ],
 )
 def test_match_pixiv_urls(url: str):
@@ -168,10 +216,82 @@ def test_parse_r18g_marked(monkeypatch):
     assert "R-18G" in result.content
 
 
-def test_parse_ugoira_rejected(monkeypatch):
-    _mock_ajax(monkeypatch, _illust_body(illustType=2))
-    with pytest.raises(ParseError, match="ugoira"):
+def test_parse_ugoira(monkeypatch):
+    _mock_ajax(monkeypatch, _illust_body(illustType=2), ugoira_meta=_ugoira_meta(3, delay=120))
+    result = asyncio.run(ForkPixivParser().parse("https://www.pixiv.net/artworks/300000000"))
+    assert isinstance(result, PixivUgoiraParseResult)
+    assert len(result.media) == 1
+    ref = result.media[0]
+    assert isinstance(ref, UgoiraRef)
+    assert ref.ext == "mp4"
+    assert ref.url.endswith("_ugoira1920x1080.zip")
+    assert ref.frames == [("000000.jpg", 120), ("000001.jpg", 120), ("000002.jpg", 120)]
+    assert "动图" in result.content
+
+
+def test_parse_ugoira_no_frames_rejected(monkeypatch):
+    _mock_ajax(monkeypatch, _illust_body(illustType=2), ugoira_meta={"originalSrc": "x", "frames": []})
+    with pytest.raises(ParseError, match="没有可下载的帧包"):
         asyncio.run(ForkPixivParser().parse(ARTWORK_URL))
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="需要 ffmpeg")
+def test_ugoira_download_encodes_mp4(monkeypatch, tmp_path):
+    # 真实 ffmpeg 合成 3 帧小图打成帧包，验证编码产物：mp4、无音轨、时长对
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    zip_path = tmp_path / "ugoira.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for i, color in enumerate(("red", "green", "blue")):
+            frame = frames_dir / f"{i:06d}.jpg"
+            subprocess.run(
+                ["ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c={color}:s=64x64", "-frames:v", "1", str(frame)],
+                check=True,
+                capture_output=True,
+            )
+            zf.write(frame, arcname=frame.name)
+
+    async def fake_download_zip(url, dest, **kwargs):
+        shutil.copy(zip_path, dest)
+
+    monkeypatch.setattr(PixivUgoiraParseResult, "_download_zip", staticmethod(fake_download_zip))
+    ref = UgoiraRef(
+        url="https://i.pximg.net/x.zip",
+        ext="mp4",
+        width=64,
+        height=64,
+        frames=[(f"{i:06d}.jpg", 200) for i in range(3)],
+    )
+    result = PixivUgoiraParseResult(title="动图测试", photo=[ref])
+    download = asyncio.run(result._do_download(output_dir=tmp_path / "out"))
+    assert len(download.media) == 1
+    ani = download.media[0]
+    assert isinstance(ani, AniFile)
+    assert ani.path.suffix == ".mp4" and ani.path.stat().st_size > 0
+    # 帧包与解帧目录已清理
+    assert not (tmp_path / "out" / "ugoira.zip").exists()
+    assert not (tmp_path / "out" / "ugoira_frames").exists()
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1",
+            str(ani.path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "codec_name=h264" in probe
+    assert "codec_type=audio" not in probe
+    duration = float(next(line.split("=")[1] for line in probe.splitlines() if line.startswith("duration=")))
+    assert 0.4 < duration < 0.9  # 3 帧 × 200ms = 0.6s
 
 
 def test_parse_no_original_rejected(monkeypatch):
@@ -282,3 +402,59 @@ def test_download_explicit_proxy_wins(monkeypatch):
     result = PixivImageParseResult(title="t", photo=["https://i.pximg.net/x_p0.jpg"])
     asyncio.run(result._do_download(output_dir=Path("/tmp"), proxy="http://127.0.0.1:7890"))
     assert captured["proxy"] == "http://127.0.0.1:7890"
+
+
+# ---------- 小说（只用富文本） ----------
+
+
+def test_extract_novel_id():
+    assert ForkPixivParser._extract_novel_id("https://www.pixiv.net/novel/show.php?id=29861969") == "29861969"
+    assert ForkPixivParser._extract_novel_id(ARTWORK_URL) is None
+
+
+def test_parse_novel_rich_text_only(monkeypatch):
+    _mock_ajax(monkeypatch, novel=_novel_body())
+    result = asyncio.run(ForkPixivParser().parse("https://www.pixiv.net/novel/show.php?id=29861969"))
+    assert isinstance(result, RichTextParseResult)
+    assert result.title == "测试小说"
+    assert result.media is None
+    assert "作者：小说作者" in result.markdown_content
+    assert "小说" in result.markdown_content
+    assert "#原创" in result.markdown_content
+    assert "第一行。" in result.markdown_content
+    assert "第二行。" in result.markdown_content
+    # 封面 pximg 热链不进正文
+    assert "pximg" not in result.markdown_content
+
+
+def test_parse_novel_r18_marked(monkeypatch):
+    monkeypatch.setattr(fork_pixiv, "_pixiv_phpsessid", lambda: "12345_fakehash")
+    _mock_ajax(monkeypatch, novel=_novel_body(xRestrict=1))
+    result = asyncio.run(ForkPixivParser().parse("https://www.pixiv.net/novel/show.php?id=29861969"))
+    assert "R-18" in result.markdown_content
+
+
+def test_parse_novel_empty_rejected(monkeypatch):
+    _mock_ajax(monkeypatch, novel=_novel_body(content="  \n "))
+    with pytest.raises(ParseError, match="正文为空"):
+        asyncio.run(ForkPixivParser().parse("https://www.pixiv.net/novel/show.php?id=29861969"))
+
+
+@pytest.mark.parametrize(
+    ("markup", "expected"),
+    [
+        ("第一段。\n第二段。", "第一段。\n\n第二段。"),
+        ("[chapter:第一章]\n正文。", "## 第一章\n\n正文。"),
+        ("前文[newpage]后文", "前文\n\n---\n\n后文"),
+        ("见[[jumpuri:官网 > https://example.com]]。", "见[官网](https://example.com)。"),
+        ("看图[pixivimage:100000000]。", "看图[插图](https://www.pixiv.net/artworks/100000000)。"),
+        ("看图[pixivimage:100000000-2]。", "看图[插图](https://www.pixiv.net/artworks/100000000)。"),
+        ("图[uploadedimage:12345]文", "图[图片]文"),
+        ("[rb:漢字 > かんじ]を読む", "漢字（かんじ）を読む"),
+        ("[[emphasismark:強調 > ﹅]]する", "強調する"),
+        ("本文[footnote:注釈]です", "本文（注：注釈）です"),
+        ("[[jump:2]]次へ", "次へ"),
+    ],
+)
+def test_novel_markup_to_markdown(markup: str, expected: str):
+    assert novel_markup_to_markdown(markup) == expected

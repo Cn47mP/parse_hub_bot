@@ -1,9 +1,15 @@
 """项目自有的 Pixiv 解析器（上游 parsehub 没有 Pixiv，这是新增平台）。
 
 做法：调 Pixiv 官方 ajax 接口拿作品信息与原图地址——
-- GET /ajax/illust/{id}：标题、作者、页数、类型、xRestrict、原图 URL、标签；
-- 多页作品再 GET /ajax/illust/{id}/pages 拿每页原图。
-图片下载走结果类的 _do_download 注入 Referer + 专用代理。
+- 插画/漫画：GET /ajax/illust/{id}（多页再 GET /ajax/illust/{id}/pages）；
+- 动图（ugoira）：再 GET /ajax/illust/{id}/ugoira_meta 拿帧包 zip
+  地址与每帧时长，下载阶段编成无音轨 H.264 mp4，按 TG 动图发送
+  （自动播放、无限循环；2026-12-12 与实况照片方案对比后定此方案：
+  实况照片不循环且封面帧无从指定，与 ugoira 语义对不上）；
+- 小说：GET /ajax/novel/{id} 拿正文，Pixiv 标记转 markdown，
+  只走富文本（Telegraph / rich message），不单独发图——正文里嵌的
+  pximg 图片在 Telegraph 上无 Referer 会 403，所以嵌图一律转链接。
+图片/帧包下载走结果类的 _do_download 注入 Referer + 专用代理。
 
 为什么必须走代理：图片 CDN i.pximg.net 拒绝数据中心 IP 直连，
 2026-12-12 在生产机（Hetzner，NAT64 出口）实测 TCP 连接全部超时，
@@ -13,13 +19,10 @@
 默认即本机 WARP，设为空串则直连。ajax 请求也统一走同一代理，
 避免直连哪天也被拦时只坏一半。
 
-R-18：ajax 接口对未登录请求不返回 R-18 作品。配了 .env 的
-PIXIV_PHPSESSID（登录 cookie，值只放生产机 .env，绝不进代码/日志/
-commit）后带上请求即可，前提是账号本身在 Pixiv 设置里开启了
-R-18 显示；未配置时 R-18 作品会明确报错，不静默失败。
-
-动图（ugoira，illustType=2）暂不支持，明确报错；以后要做是
-/ajax/illust/{id}/ugoira_meta 拿帧包再拼 mp4 的事。
+R-18：ajax 接口对未登录请求不返回 R-18 作品（插画与小说同理）。
+配了 .env 的 PIXIV_PHPSESSID（登录 cookie，值只放生产机 .env，
+绝不进代码/日志/commit）后带上请求即可，前提是账号本身在 Pixiv
+设置里开启了 R-18 显示；未配置时 R-18 作品会明确报错，不静默失败。
 
 平台标识：上游 Platform 枚举没有 Pixiv，下游只用 .id /
 .display_name / str()，这里用同名属性的项目自有对象（见
@@ -31,15 +34,27 @@ Pixiv；ForkParseHub 仍显式优先选用它。
 
 from __future__ import annotations
 
+import asyncio
 import re
+import shutil
+import zipfile
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import httpx
-from parsehub.errors import ParseError
+from parsehub.errors import DownloadError, ParseError
 from parsehub.parsers.base import BaseParser
-from parsehub.types import DownloadResult, ImageParseResult, ImageRef, ProgressCallback
+from parsehub.types import (
+    AniRef,
+    DownloadResult,
+    ImageParseResult,
+    ImageRef,
+    ProgressCallback,
+    RichTextParseResult,
+)
+from parsehub.types.media_file import AniFile
 from parsehub.utils.helpers import UA
 
 from log import logger
@@ -52,8 +67,14 @@ check_parsehub_version()
 
 _PIXIV_REFERER = "https://www.pixiv.net/"
 _ILLUST_ID_PATH_RE = re.compile(r"/(?:artworks|i)/(\d+)")
+_NOVEL_PATH_RE = re.compile(r"/novel/show\.php$")
 # illustType: 0=插画 1=漫画 2=动图(ugoira)
 _ILLUST_TYPE_UGOIRA = 2
+# ugoira 编码：帧本身已是压缩图，crf 18 保画质，preset fast 控 CPU
+# （下载阶段编码不占转码槽位，别和转码抢太久）。
+_UGOIRA_CRF = "18"
+_UGOIRA_PRESET = "fast"
+_UGOIRA_ENCODE_TIMEOUT = 600
 
 
 class _PixivPlatform:
@@ -112,6 +133,22 @@ def _image_ext(url: str) -> str:
     return suffix if suffix in ("jpg", "jpeg", "png", "gif", "webp") else "jpg"
 
 
+def _download_headers(headers: dict | None) -> dict:
+    """pximg 下载头：Referer 必带（不带 403），调用方传入的优先。"""
+    return {"Referer": _PIXIV_REFERER, "User-Agent": UA, **(headers or {})}
+
+
+@dataclass(kw_only=True)
+class UgoiraRef(AniRef):
+    """ugoira 引用：url 是帧包 zip 地址，frames 是每帧 (文件名, 时长ms)。
+
+    下载阶段（PixivUgoiraParseResult._do_download）下 zip、解帧、
+    ffmpeg 编成无音轨 mp4 再往下走，下游看到的是正常动图文件。
+    """
+
+    frames: list[tuple[str, int]] = field(default_factory=list)
+
+
 class PixivImageParseResult(ImageParseResult):
     """Pixiv 图片结果：下载必须带 Referer 并走专用代理。
 
@@ -132,38 +169,228 @@ class PixivImageParseResult(ImageParseResult):
         connections: int = 4,
         concurrency: int = 4,
     ) -> DownloadResult:
-        merged_headers = {"Referer": _PIXIV_REFERER, "User-Agent": UA, **(headers or {})}
         return await super()._do_download(
             output_dir=output_dir,
             callback=callback,
             callback_args=callback_args,
             callback_kwargs=callback_kwargs,
             proxy=proxy or _pixiv_proxy(),
-            headers=merged_headers,
+            headers=_download_headers(headers),
             connections=connections,
             concurrency=concurrency,
         )
 
 
+class PixivUgoiraParseResult(ImageParseResult):
+    """Pixiv 动图结果：帧包 zip 下载后编成无音轨 mp4，按 TG 动图发送。
+
+    上游下载器只会把 url 当单个文件下，这里接管 _do_download：
+    经代理下帧包、解帧、ffmpeg 按每帧时长 concat 编码 H.264 mp4
+    （无音轨是 TG 动图的标准形态，自动播放、无限循环）。
+    任一步失败抛 DownloadError，不静默发坏文件；pipeline 会重试。
+    """
+
+    async def _do_download(
+        self,
+        *,
+        output_dir: Path,
+        callback: ProgressCallback | None = None,
+        callback_args: tuple = (),
+        callback_kwargs: dict | None = None,
+        proxy: str | None = None,
+        headers: dict | None = None,
+        connections: int = 4,
+        concurrency: int = 4,
+    ) -> DownloadResult:
+        refs = [r for r in (self.media or []) if isinstance(r, UgoiraRef)]
+        if len(refs) != 1:
+            raise DownloadError("ugoira 结果媒体异常")
+        ref = refs[0]
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        work_dir = output_dir / "ugoira_frames"
+        zip_path = output_dir / "ugoira.zip"
+        mp4_path = output_dir / f"001_{self.name}.mp4"
+        try:
+            await self._download_zip(
+                ref.url,
+                zip_path,
+                proxy=proxy or _pixiv_proxy(),
+                headers=_download_headers(headers),
+                callback=callback,
+                callback_args=callback_args,
+                callback_kwargs=callback_kwargs,
+            )
+            frame_paths = self._extract_frames(zip_path, work_dir, ref.frames)
+            await self._encode_mp4(frame_paths, ref.frames, work_dir, mp4_path)
+        except DownloadError:
+            raise
+        except Exception as e:
+            raise DownloadError(f"ugoira 处理失败: {e}") from e
+        finally:
+            zip_path.unlink(missing_ok=True)
+            shutil.rmtree(work_dir, ignore_errors=True)
+        if callback:
+            await callback(1, 1, "count", *callback_args)
+        duration = max(1, round(sum(delay for _, delay in ref.frames) / 1000))
+        ani = AniFile(path=mp4_path, width=ref.width, height=ref.height, duration=duration)
+        return DownloadResult([ani], output_dir, [])
+
+    @staticmethod
+    async def _download_zip(
+        url: str,
+        dest: Path,
+        *,
+        proxy: str | None,
+        headers: dict,
+        callback: ProgressCallback | None,
+        callback_args: tuple,
+        callback_kwargs: dict | None,
+    ) -> None:
+        try:
+            async with httpx.AsyncClient(proxy=proxy, timeout=120, headers=headers) as client:
+                async with client.stream("GET", url) as response:
+                    if response.status_code != 200:
+                        raise DownloadError(f"ugoira 帧包下载失败: HTTP {response.status_code}")
+                    total = int(response.headers.get("content-length") or 0)
+                    downloaded = 0
+                    with dest.open("wb") as f:
+                        async for chunk in response.aiter_bytes(1024 * 256):
+                            f.write(chunk)
+                            downloaded += len(chunk)
+                            if callback and total:
+                                await callback(
+                                    downloaded, total, "bytes", *callback_args, **(callback_kwargs or {})
+                                )
+        except httpx.HTTPError as e:
+            raise DownloadError(f"ugoira 帧包下载失败: {e}") from e
+        if not dest.exists() or dest.stat().st_size == 0:
+            raise DownloadError("ugoira 帧包下载为空")
+
+    @staticmethod
+    def _extract_frames(zip_path: Path, work_dir: Path, frames: list[tuple[str, int]]) -> list[Path]:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            with zipfile.ZipFile(zip_path) as zf:
+                names = set(zf.namelist())
+                missing = [name for name, _ in frames if name not in names]
+                if missing:
+                    raise DownloadError(f"ugoira 帧包缺帧: {missing[:3]}")
+                for name, _ in frames:
+                    # 只按帧名解压到 work_dir，不信任 zip 里的路径
+                    (work_dir / Path(name).name).write_bytes(zf.read(name))
+        except zipfile.BadZipFile as e:
+            raise DownloadError("ugoira 帧包不是有效 zip") from e
+        return [work_dir / Path(name).name for name, _ in frames]
+
+    @staticmethod
+    async def _encode_mp4(
+        frame_paths: list[Path], frames: list[tuple[str, int]], work_dir: Path, mp4_path: Path
+    ) -> None:
+        # concat demuxer 按每帧 duration 给时间戳（变帧率，时长精确）；
+        # 最后一帧要重复一行，否则它的 duration 不生效。
+        list_path = work_dir / "frames.txt"
+        lines: list[str] = []
+        for path, (_, delay_ms) in zip(frame_paths, frames):
+            lines.append(f"file '{path.name}'")
+            lines.append(f"duration {max(delay_ms, 1) / 1000:.3f}")
+        lines.append(f"file '{frame_paths[-1].name}'")
+        list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(list_path),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            # H.264 要求偶数尺寸，奇数帧裁掉 1px
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-crf",
+            _UGOIRA_CRF,
+            "-preset",
+            _UGOIRA_PRESET,
+            "-an",
+            "-movflags",
+            "+faststart",
+            str(mp4_path),
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=_UGOIRA_ENCODE_TIMEOUT)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise DownloadError("ugoira 编码超时") from None
+        if proc.returncode != 0 or not mp4_path.exists() or mp4_path.stat().st_size == 0:
+            logger.warning(f"ugoira 编码失败(rc={proc.returncode}): {stderr.decode(errors='replace')[-300:]}")
+            raise DownloadError("ugoira 编码失败")
+
+
+# Pixiv 小说正文标记 → markdown。嵌图（uploadedimage/pixivimage）
+# 在 Telegraph 上热链 pximg 会 403，一律转链接不嵌图。
+_NOVEL_MARKUP_RULES: tuple[tuple[re.Pattern[str], Any], ...] = (
+    (re.compile(r"\[newpage\]"), "\n\n---\n\n"),
+    (re.compile(r"\[chapter:([^\]]+)\]"), r"\n\n## \1\n\n"),
+    (re.compile(r"\[\[jumpuri:([^>\]]+?)\s*>\s*([^\]]+?)\]\]"), r"[\1](\2)"),
+    (re.compile(r"\[\[jump:\d+\]\]"), ""),
+    (re.compile(r"\[pixivimage:(\d+)(?:-\d+)?\]"), r"[插图](https://www.pixiv.net/artworks/\1)"),
+    (re.compile(r"\[uploadedimage:\d+\]"), "[图片]"),
+    (re.compile(r"\[rb:([^>\]]+?)\s*>\s*([^\]]+?)\]"), r"\1（\2）"),
+    (re.compile(r"\[\[emphasismark:([^>\]]+?)\s*>\s*[^\]]+?\]\]"), r"\1"),
+    (re.compile(r"\[footnote:([^\]]+)\]"), r"（注：\1）"),
+)
+
+
+def novel_markup_to_markdown(content: str) -> str:
+    """Pixiv 小说标记转 markdown；每行一段（小说正文一行即一段）。"""
+    text = content.replace("\r\n", "\n")
+    for pattern, replacement in _NOVEL_MARKUP_RULES:
+        text = pattern.sub(replacement, text)
+    paragraphs = [line.strip() for line in text.split("\n")]
+    return "\n\n".join(p for p in paragraphs if p)
+
+
 class ForkPixivParser(BaseParser):
-    """Pixiv 作品解析器：插画/漫画原图，多页全发，R-18 需登录 cookie。"""
+    """Pixiv 解析器：插画/漫画原图、动图转 mp4 动画、小说富文本。"""
 
     __platform__ = PIXIV_PLATFORM  # type: ignore[assignment]
-    __supported_type__ = ["插画", "漫画"]
-    # artworks / i 短链（可带语言前缀 /en/ 等），以及旧版
-    # member_illust.php?illust_id= 链接。
+    __supported_type__ = ["插画", "漫画", "动图", "小说"]
+    # artworks / i 短链（可带语言前缀 /en/ 等）、旧版
+    # member_illust.php?illust_id=、小说 novel/show.php?id=。
     __match__ = (
         r"https?://(?:www\.)?pixiv\.net/"
-        r"(?:(?:[a-z]{2}/)?(?:artworks|i)/\d+|member_illust\.php\?[^#]*\billust_id=\d+)"
+        r"(?:(?:[a-z]{2}/)?(?:artworks|i)/\d+"
+        r"|member_illust\.php\?[^#]*\billust_id=\d+"
+        r"|(?:[a-z]{2}/)?novel/show\.php\?[^#]*\bid=\d+)"
     )
-    # 旧版链接的作品 id 在 query 里，清洗参数时必须保留。
-    __reserved_parameters__ = ["illust_id"]
+    # 旧版插画与小说的 id 都在 query 里，清洗参数时必须保留。
+    __reserved_parameters__ = ["illust_id", "id"]
 
     @staticmethod
     def _extract_illust_id(raw_url: str) -> str | None:
         if m := _ILLUST_ID_PATH_RE.search(urlparse(raw_url).path):
             return m.group(1)
         values = parse_qs(urlparse(raw_url).query).get("illust_id") or []
+        return values[0] if values and values[0].isdigit() else None
+
+    @staticmethod
+    def _extract_novel_id(raw_url: str) -> str | None:
+        if not _NOVEL_PATH_RE.search(urlparse(raw_url).path):
+            return None
+        values = parse_qs(urlparse(raw_url).query).get("id") or []
         return values[0] if values and values[0].isdigit() else None
 
     async def _fetch_ajax(self, path: str) -> Any:
@@ -202,17 +429,22 @@ class ForkPixivParser(BaseParser):
             hint = "作品不存在/已删除，或为 R-18 作品（未配置 Pixiv 登录 cookie）"
         return f"Pixiv 解析失败: {hint}" + (f"（{message}）" if message else "")
 
-    async def _do_parse(self, raw_url: str) -> PixivImageParseResult:
+    async def _do_parse(self, raw_url: str) -> ImageParseResult | RichTextParseResult:
+        if novel_id := self._extract_novel_id(raw_url):
+            return await self._parse_novel(novel_id)
         illust_id = self._extract_illust_id(raw_url)
         if not illust_id:
             raise ParseError(f"无法从链接提取 Pixiv 作品 id: {raw_url}")
+        return await self._parse_illust(illust_id)
 
+    async def _parse_illust(self, illust_id: str) -> ImageParseResult:
         body = await self._fetch_ajax(f"/ajax/illust/{illust_id}")
         if not isinstance(body, dict):
             raise ParseError("Pixiv 接口返回数据异常")
 
+        title = str(body.get("illustTitle") or "").strip()
         if body.get("illustType") == _ILLUST_TYPE_UGOIRA:
-            raise ParseError("暂不支持 Pixiv 动图（ugoira）")
+            return await self._parse_ugoira(illust_id, body, title)
 
         page_count = int(body.get("pageCount") or 1)
         if page_count > 1:
@@ -244,19 +476,56 @@ class ForkPixivParser(BaseParser):
         if not refs:
             raise ParseError("Pixiv 作品没有可下载的原图")
 
-        title = str(body.get("illustTitle") or "").strip()
         content = self._build_content(body, page_count)
         logger.debug(f"Pixiv 解析完成: id={illust_id} pages={len(refs)} xRestrict={body.get('xRestrict')}")
         return PixivImageParseResult(title=title, photo=refs, content=content)
 
+    async def _parse_ugoira(self, illust_id: str, body: dict[str, Any], title: str) -> PixivUgoiraParseResult:
+        meta = await self._fetch_ajax(f"/ajax/illust/{illust_id}/ugoira_meta")
+        if not isinstance(meta, dict):
+            raise ParseError("Pixiv 动图接口返回数据异常")
+        zip_url = meta.get("originalSrc") or meta.get("src")
+        frames = [
+            (str(frame["file"]), int(frame.get("delay") or 0))
+            for frame in (meta.get("frames") or [])
+            if isinstance(frame, dict) and frame.get("file")
+        ]
+        if not zip_url or not frames:
+            raise ParseError("Pixiv 动图没有可下载的帧包")
+        ref = UgoiraRef(
+            url=zip_url,
+            ext="mp4",
+            width=int(body.get("width") or 0),
+            height=int(body.get("height") or 0),
+            frames=frames,
+        )
+        content = self._build_content(body, 1, extra_marks=["动图"])
+        logger.debug(f"Pixiv 动图解析完成: id={illust_id} frames={len(frames)} xRestrict={body.get('xRestrict')}")
+        return PixivUgoiraParseResult(title=title, photo=[ref], content=content)
+
+    async def _parse_novel(self, novel_id: str) -> RichTextParseResult:
+        body = await self._fetch_ajax(f"/ajax/novel/{novel_id}")
+        if not isinstance(body, dict):
+            raise ParseError("Pixiv 接口返回数据异常")
+        title = str(body.get("title") or "").strip()
+        markdown_body = novel_markup_to_markdown(str(body.get("content") or ""))
+        if not markdown_body:
+            raise ParseError("Pixiv 小说正文为空")
+        header = self._build_content(body, 1, extra_marks=["小说"])
+        markdown_content = f"{header}\n\n---\n\n{markdown_body}" if header else markdown_body
+        logger.debug(f"Pixiv 小说解析完成: id={novel_id} chars={len(markdown_body)} xRestrict={body.get('xRestrict')}")
+        # 只用富文本：不带媒体，封面/嵌图热链 pximg 在 Telegraph 上
+        # 无 Referer 会 403，正文嵌图已在转换时降级为链接。
+        return RichTextParseResult(title=title, media=None, markdown_content=markdown_content)
+
     @staticmethod
-    def _build_content(body: dict[str, Any], page_count: int) -> str:
-        """caption 正文：作者 + 页数/R-18 标注 + 标签。"""
+    def _build_content(body: dict[str, Any], page_count: int, extra_marks: list[str] | None = None) -> str:
+        """caption 正文：作者 + 页数/类型/R-18 标注 + 标签。"""
         lines: list[str] = []
         author = str(body.get("userName") or "").strip()
         if author:
             lines.append(f"作者：{author}")
-        marks: list[str] = []
+        marks: list[str] = list(extra_marks or [])
         if page_count > 1:
             marks.append(f"共{page_count}P")
         # xRestrict: 0=全年龄 1=R-18 2=R-18G
