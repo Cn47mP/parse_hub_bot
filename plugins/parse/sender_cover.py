@@ -1,6 +1,7 @@
-"""封面处理：长宽比校验（0.40 阈值）与封面预下载。
+"""封面处理：封面预下载与按视频比例裁切对齐。
 
-从 plugins/parse/sender.py 拆出（步骤 2），只搬移不改行为。
+从 plugins/parse/sender.py 拆出（步骤 2），只搬移不改行为；
+2026-12-12 改策略：比例偏差再大也裁切保留，不再丢弃封面。
 """
 
 from collections.abc import Sequence
@@ -13,13 +14,6 @@ from log import logger
 from services.media import ProcessedMedia, fetch_thumb, make_thumb
 
 logger = logger.bind(name="ParseSender")
-
-
-# 封面长宽比与视频长宽比的相对偏差超过该比例就不传封面(改用 TG 抽帧)。
-# 抖音封面常被裁成 ~4:3 横图(实测 439x330 / 320x240), 贴到 9:16 竖屏视频上约 136% 偏差,
-# 必丢弃。竖图 3:4(33%)、2:3(18%) 与 9:16 接近, 交给 Telegram 裁切即可, 应保留。
-# 故阈值取 0.40: 放过竖图各类比例, 拦住横图。
-COVER_ASPECT_TOLERANCE = 0.40
 
 
 def _aspect_mismatch(cover_w: int, cover_h: int, video_w: int, video_h: int) -> float:
@@ -41,8 +35,12 @@ async def _prefetch_covers(
     Telegram 服务端直接去抓远程 URL 拉封面不可靠: 会触发 WEBPAGE_CURL_FAILED,
     且实测同一视频用 URL 封面发出后客户端不自动播放, 改成本地封面即正常。
 
-    下载失败、或封面长宽比与视频长宽比明显不符(平台裁图)时都不传封面,
-    交给 Telegram 自动抽取首帧, 避免封面被拉伸变形。
+    封面比例与视频不一致时一律按视频比例中心裁切对齐, 不再丢弃:
+    平台封面常被裁成别的比例(抖音 9:16 竖屏视频封面是 ~4:3 横图,
+    偏差约 137%), 以前偏差超 40% 就丢弃改用 TG 抽首帧, 但首帧常是
+    黑场/转场, 没封面的视频在聊天里很难看。中心裁切取封面中间一条
+    (如 439x330 裁 9:16 得约 186x330), 主体通常居中, 效果可接受。
+    只有封面下载失败时才不传封面, 交给 Telegram 自动抽取首帧。
     """
     covers: dict[str, str] = {}
     for idx, ref in enumerate(media_refs):
@@ -51,7 +49,7 @@ async def _prefetch_covers(
             continue
         video_w = getattr(ref, "width", 0) or 0
         video_h = getattr(ref, "height", 0) or 0
-        # 先不带裁切下载一次, 得到封面真实尺寸后再判断偏差
+        # 先不带裁切下载一次, 得到封面真实尺寸后再决定裁切
         local = await fetch_thumb(str(url), tmpdir / f"_cover_{idx}.jpg")
         if not local:
             logger.warning(f"封面下载失败, 该视频改用 TG 自动抽取首帧: {url}")
@@ -65,16 +63,8 @@ async def _prefetch_covers(
             continue
 
         diff = _aspect_mismatch(cover_w, cover_h, video_w, video_h)
-        if diff > COVER_ASPECT_TOLERANCE:
-            logger.info(
-                f"封面比例偏差过大, 改用 TG 抽帧: cover={cover_w}x{cover_h} "
-                f"video={video_w}x{video_h} 偏差={diff:.1%}"
-            )
-            Path(local).unlink(missing_ok=True)
-            continue
-
-        # 偏差可接受 -> 按视频比例裁切后重新生成, 避免 TG 拉伸铺满
         if diff > 0:
+            # 按视频比例中心裁切后重新生成, 避免 TG 拉伸铺满
             cropped = make_thumb(local, local, aspect=video_w / video_h)
             if cropped:
                 with Image.open(cropped) as img2:
@@ -84,6 +74,7 @@ async def _prefetch_covers(
                     )
                 covers[str(url)] = cropped
                 continue
+            logger.warning(f"封面裁切失败, 原样使用: cover={cover_w}x{cover_h} video={video_w}x{video_h}")
 
         covers[str(url)] = local
     return covers

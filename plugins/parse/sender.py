@@ -8,7 +8,7 @@ sender_media / sender_modes / sender_cached，调用方继续从这里 import，
 from plugins.parse.context import GIF_ONLY_SKIP_DOWNLOAD_COUNT_THRESHOLD
 from plugins.parse.sender_cached import send_cached, send_cached_multi, send_cached_single
 from plugins.parse.sender_core import MAX_RETRIES, MessageSender, PathType, ReplyMediaGroupItem
-from plugins.parse.sender_cover import COVER_ASPECT_TOLERANCE, _aspect_mismatch, _prefetch_covers
+from plugins.parse.sender_cover import _aspect_mismatch, _prefetch_covers
 from plugins.parse.sender_live import build_live_photo_items, send_as_live_photos
 from plugins.parse.sender_media import (
     build_gif_button,
@@ -24,7 +24,6 @@ from services.media import fetch_thumb
 from utils.tg_live_photo import send_live_photos
 
 __all__ = [
-    "COVER_ASPECT_TOLERANCE",
     "GIF_ONLY_SKIP_DOWNLOAD_COUNT_THRESHOLD",
     "MAX_RETRIES",
     "MessageSender",

@@ -1,4 +1,5 @@
-# 对应计划「封面」一节：sender 的封面预下载与长宽比 0.40 校验、
+# 对应计划「封面」一节：sender 的封面预下载与按视频比例裁切
+# （2026-12-12 起偏差再大也裁切保留，不再丢弃封面）、
 # cache 的 safe_cover_file_id（防 Thumbnail 当 Photo 传）。
 # 用假消息隔离 Telegram；封面下载用假 fetch_thumb + 真实 PIL 图片。
 
@@ -14,7 +15,6 @@ from pyrogram.file_id import FileId, FileType, ThumbnailSource
 
 from plugins.parse.cache import build_cached_media_group, is_photo_file_id, safe_cover_file_id
 from plugins.parse.sender import (
-    COVER_ASPECT_TOLERANCE,
     MessageSender,
     _aspect_mismatch,
     _prefetch_covers,
@@ -52,11 +52,7 @@ def thumb_fid() -> str:
     return _make_file_id(FileType.THUMBNAIL)
 
 
-# --- 长宽比校验（纯函数） -------------------------------------------------
-
-
-def test_cover_aspect_tolerance_is_040() -> None:
-    assert COVER_ASPECT_TOLERANCE == 0.40
+# --- 长宽比偏差（纯函数） -------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -64,11 +60,11 @@ def test_cover_aspect_tolerance_is_040() -> None:
     [
         (1080, 1920, 1080, 1920, 0.0),  # 完全一致
         (540, 960, 1080, 1920, 0.0),  # 同比例不同尺寸
-        (0, 0, 1080, 1920, 0.0),  # 信息不全 -> 0，不拦
-        (1080, 1920, 0, 0, 0.0),  # 信息不全 -> 0，不拦
-        (600, 800, 1080, 1920, pytest.approx(1 / 3, rel=1e-6)),  # 竖图 3:4，偏差 33% < 0.40，放过
-        (720, 1080, 1080, 1920, pytest.approx(5 / 27, rel=1e-6)),  # 竖图 2:3，偏差约 18.5%，放过
-        (800, 600, 1080, 1920, pytest.approx(1.370, rel=1e-3)),  # 横图 4:3，偏差约 137% > 0.40，拦住
+        (0, 0, 1080, 1920, 0.0),  # 信息不全 -> 0，不裁切
+        (1080, 1920, 0, 0, 0.0),  # 信息不全 -> 0，不裁切
+        (600, 800, 1080, 1920, pytest.approx(1 / 3, rel=1e-6)),  # 竖图 3:4，偏差 33%，裁切对齐
+        (720, 1080, 1080, 1920, pytest.approx(5 / 27, rel=1e-6)),  # 竖图 2:3，偏差约 18.5%，裁切对齐
+        (800, 600, 1080, 1920, pytest.approx(1.370, rel=1e-3)),  # 横图 4:3，偏差约 137%，照样裁切保留
         (320, 240, 1080, 1920, pytest.approx(1.370, rel=1e-3)),  # 抖音常被裁成的横图封面，同上
     ],
 )
@@ -111,7 +107,7 @@ def test_prefetch_covers_keeps_matching_ratio(tmp_path: Path, monkeypatch: pytes
 
 
 def test_prefetch_covers_crops_close_ratio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """竖图 3:4（偏差 33% < 0.40）：保留，但按视频 9:16 裁切对齐。"""
+    """竖图 3:4（偏差 33%）：保留，按视频 9:16 裁切对齐。"""
     monkeypatch.setattr(
         "plugins.parse.sender_cover.fetch_thumb",
         _fake_fetch_factory({"https://x/cover.jpg": (600, 800)}),
@@ -124,16 +120,21 @@ def test_prefetch_covers_crops_close_ratio(tmp_path: Path, monkeypatch: pytest.M
         assert img.size[0] / img.size[1] == pytest.approx(9 / 16, rel=1e-2)
 
 
-def test_prefetch_covers_drops_wide_cover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """横图 4:3（偏差约 137% > 0.40）：丢弃，改用 TG 抽帧；临时文件一并删除。"""
+def test_prefetch_covers_crops_wide_cover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """横图 4:3（偏差约 137%）：不再丢弃，中心裁切到视频 9:16 保留。
+
+    没封面时 TG 抽的首帧常是黑场/转场，聊天里很难看（2026-12-12 改策略）。
+    """
     monkeypatch.setattr(
         "plugins.parse.sender_cover.fetch_thumb",
         _fake_fetch_factory({"https://x/cover.jpg": (800, 600)}),
     )
     covers = asyncio.run(_prefetch_covers([_ref("https://x/cover.jpg")], [], tmp_path))
 
-    assert covers == {}
-    assert list(tmp_path.iterdir()) == []
+    assert set(covers) == {"https://x/cover.jpg"}
+    with Image.open(covers["https://x/cover.jpg"]) as img:
+        assert img.size == (180, 320)  # 中心裁 9:16 后压到 thumb 规格
+        assert img.size[0] / img.size[1] == pytest.approx(9 / 16, rel=1e-2)
 
 
 def test_prefetch_covers_skips_missing_and_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
