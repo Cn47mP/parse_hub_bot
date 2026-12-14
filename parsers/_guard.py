@@ -2,9 +2,9 @@
 
 parsers/ 里的三个平台解析器是项目永久自有的正式实现，不是等上游
 修好就删的临时补丁——用户已明确上游不可能修这些问题，就在项目里修。
-但它们仍然建立在 parsehub 2.4.9 的内部结构之上（provider API 的
+但它们仍然建立在 parsehub 2.4.11 的内部结构之上（provider API 的
 形态、BaseParser 的行为），上游一旦改版就可能悄悄失效，所以这里在
-fork 模块导入时钉死版本：版本不是 2.4.9 就直接报错，强制人工复核
+fork 模块导入时钉死版本：版本不是 2.4.11 就直接报错，强制人工复核
 上游改动对 fork 解析器的影响，而不是悄悄跑下去。
 
 注意：这里不再检查“上游是不是修好了对应缺陷”。上游不会修了，
@@ -20,7 +20,7 @@ from log import logger
 
 logger = logger.bind(name="ParsehubGuard")
 
-PINNED_PARSEHUB_VERSION = "2.4.9"
+PINNED_PARSEHUB_VERSION = "2.4.11"
 
 
 def check_parsehub_version() -> str:

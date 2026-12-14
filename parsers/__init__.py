@@ -18,7 +18,7 @@ parsers/ 里只留“必须在上游 parse 内部、结果返回前生效”的�
   （sanitize_weibo_status：非媒体卡片标成 article，上游不再抛 KeyError），
   再由项目自己的 _do_parse 组装结果，实况照片取 largest 全尺寸图。
 - parsers/hub.py：优先走项目自有的解析器，其余走上游。
-- parsers/_guard.py：只钉死 parsehub 版本（2.4.9），不做“上游修好”检查。
+- parsers/_guard.py：只钉死 parsehub 版本（2.4.11），不做“上游修好”检查。
 
 已经搬进项目自己代码的修正（不在 parsers/ 里）：
 - 分享文案清洗（剥离粘连中文）：services/parser.py，ParseService 入口清洗。
