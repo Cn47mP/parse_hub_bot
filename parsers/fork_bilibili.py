@@ -15,8 +15,8 @@ API 调接口、自己组装结果，从不调上游的 bili_api_parse），其�
 fork 优先：这是上游的 bug（请求不带 buvid 指纹就 412），fork 修好的
 行为是最终生效的标准行为，与上游冲突时以 fork 为准，不要改成“以上游为准”。
 上游不可能修这个问题了，就在项目里修——不要等上游，也不要因为上游
-改版就删 fork 逻辑；_guard.py 只钉死 parsehub 版本，版本变了报错是
-提醒检查 fork 解析器要不要跟着改。
+改版就删 fork 逻辑。parsehub 跟随上游更新、不钉版本（用户
+2026-12-14 决定），上游改版后留意 fork 解析器要不要跟着改。
 
 短链后粘连中文的问题不在解析器里修，而是在 bot 的调用入口清洗文案，
 见 services/parser.py（ParseService 入口清洗）。
@@ -66,13 +66,11 @@ from parsehub.utils.downloader import download as _download_file
 from parsehub.utils.helpers import UA
 
 from log import logger
-from ._guard import check_parsehub_version
 from utils.helpers import to_list
 from utils.media_transcode_runner import merge_av_tracks
 
 logger = logger.bind(name="ForkBili")
 
-check_parsehub_version()
 
 # 非大会员登录态能拿到的最高画质：1080p（qn=80）。大会员档
 #（1080p 高码率/60 帧、4K、HDR 等）不在目标内，不请求。
@@ -515,8 +513,7 @@ class ForkBiliParse(BiliParse, register=False):
     async def bili_api_parse(self, url: str) -> BiliVideoParseResult | ImageParseResult:
         # 项目自己的 B 站视频解析实现：调 ForkBiliAPI 取视频详情与播放地址，
         # 自己组装结果。写成项目代码而不是“上游方法改两行”，这样它不依赖
-        # 上游 bili_api_parse 的内部结构，上游改版也不会让它悄悄失效
-        # （版本变化时 _guard.py 会报错提醒复核）。
+        # 上游 bili_api_parse 的内部结构，上游改版也不会让它悄悄失效。
         async with ForkBiliAPI(proxy=self.proxy) as bili:
             video_info = await bili.get_video_info(url)
 

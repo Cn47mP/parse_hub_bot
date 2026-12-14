@@ -5,8 +5,9 @@
 parsers.hub.ForkParseHub 里优先选用，不再改动上游类的任何属性。
 
 fork 优先：下面每一处都是对上游 bug 的修复，冲突时 fork 行为生效，
-上游变了也不要改成“以上游为准”——_guard.py 只钉死 parsehub 版本，
-版本变化时报错是提醒检查 fork 解析器要不要跟着改，绝不是提醒删 fork 逻辑。
+上游变了也不要改成“以上游为准”。parsehub 跟随上游更新、不钉版本
+（用户 2026-12-14 决定），上游改版后留意 fork 解析器要不要跟着改，
+绝不是提醒删 fork 逻辑。
 
 parsers/ 里只留“必须在上游 parse 内部、结果返回前生效”的修正：
 - parsers/fork_bilibili.py：项目自有的 B 站解析器。buvid 指纹在请求时
@@ -18,7 +19,6 @@ parsers/ 里只留“必须在上游 parse 内部、结果返回前生效”的�
   （sanitize_weibo_status：非媒体卡片标成 article，上游不再抛 KeyError），
   再由项目自己的 _do_parse 组装结果，实况照片取 largest 全尺寸图。
 - parsers/hub.py：优先走项目自有的解析器，其余走上游。
-- parsers/_guard.py：只钉死 parsehub 版本（2.4.11），不做“上游修好”检查。
 
 已经搬进项目自己代码的修正（不在 parsers/ 里）：
 - 分享文案清洗（剥离粘连中文）：services/parser.py，ParseService 入口清洗。

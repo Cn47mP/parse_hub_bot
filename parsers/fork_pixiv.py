@@ -59,11 +59,9 @@ from parsehub.utils.helpers import UA
 
 from log import logger
 
-from ._guard import check_parsehub_version
 
 logger = logger.bind(name="ForkPixiv")
 
-check_parsehub_version()
 
 _PIXIV_REFERER = "https://www.pixiv.net/"
 _ILLUST_ID_PATH_RE = re.compile(r"/(?:artworks|i)/(\d+)")

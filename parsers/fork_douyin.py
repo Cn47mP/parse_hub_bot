@@ -15,8 +15,8 @@ _fetch_api_result，其余行为全部继承上游。
 fork 优先：这是上游的 bug（实况静态图取 540x720 视频封面），fork 修好的
 行为是最终生效的标准行为，与上游冲突时以 fork 为准，不要改成“以上游为准”。
 上游不可能修这个问题了，就在项目里修——不要等上游，也不要因为上游
-改版就删 fork 逻辑；_guard.py 只钉死 parsehub 版本，版本变了报错是
-提醒检查 fork 解析器要不要跟着改。
+改版就删 fork 逻辑。parsehub 跟随上游更新、不钉版本（用户
+2026-12-14 决定），上游改版后留意 fork 解析器要不要跟着改。
 
 为什么不把修正搬到项目流程里做事后修正：上游 _parse_images 构造
 LivePhotoRef 时就把 image["url_list"] 丢掉了，返回的 DouyinApiResult
@@ -36,11 +36,9 @@ from parsehub.provider_api.douyin import DouyinMobileCrawler, DouyinMobileDevice
 from parsehub.types import ImageRef, LivePhotoRef
 
 from log import logger
-from ._guard import check_parsehub_version
 
 logger = logger.bind(name="ForkDouyin")
 
-check_parsehub_version()
 
 def _pick_image_url(image: dict[str, Any]) -> str:
     """从 url_list 里挑最优图片地址, 优先 jpeg(部分作品首个是 heic)。"""

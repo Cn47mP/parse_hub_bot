@@ -28,8 +28,8 @@
 
 fork 优先：上面三处都是上游的 bug，fork 修好的是最终生效的标准
 行为。上游不可能修这些问题了，就在项目里修——不要等上游，也不要
-因为上游改版就删 fork 逻辑；_guard.py 只钉死 parsehub 版本，
-版本变了报错是提醒检查 fork 解析器要不要跟着改。
+因为上游改版就删 fork 逻辑。parsehub 跟随上游更新、不钉版本
+（用户 2026-12-14 决定），上游改版后留意 fork 解析器要不要跟着改。
 """
 
 from __future__ import annotations
@@ -57,11 +57,9 @@ from parsehub.types import (
 )
 
 from log import logger
-from ._guard import check_parsehub_version
 
 logger = logger.bind(name="ForkWeibo")
 
-check_parsehub_version()
 
 _KNOWN_OBJECT_TYPES = {item.value for item in MediaType}
 
