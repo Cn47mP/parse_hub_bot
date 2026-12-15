@@ -9,7 +9,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from core import bs
 from db import get_session
 from db.models.message_batch import ParseMessageBatchDone
-from db.models.queue import ParseQueueDone
+from db.models.queue import ParseQueueDone, ParseQueuePending
 from log import logger
 from plugins.parse.context import ParseRequest
 
@@ -91,7 +91,7 @@ class ParseQueue:
         logger.info(f"解析队列已启动: worker={self.worker_count}, 历史已完成 {len(self._done_urls)} 条")
 
     async def stop(self) -> None:
-        """取消所有 worker，等待退出；未执行请求随进程结束丢弃。"""
+        """取消所有 worker，等待退出；未执行请求已落库，下次启动时恢复。"""
         if not self._started:
             return
         self._stopping = True
@@ -131,6 +131,7 @@ class ParseQueue:
         skipped = 0
         skipped_dup = 0
         enqueued = 0
+        enqueued_reqs: list[ParseRequest] = []
         # 断点续跑只对批量投递生效: 单条链接仍照常解析/读缓存, 避免用户重发链接却收不到内容。
         bulk = len(requests) > 1
         # msg_key -> 无需在本批执行即视为已完成的链接
@@ -164,6 +165,7 @@ class ParseQueue:
                 enqueued_keys.add(key)
             self._register_message_stage(key, req.url)
             self._queue.put_nowait(req)
+            enqueued_reqs.append(req)
             enqueued += 1
         # 循环内只在“后面还有入队请求”时才并入已跳过的链接；排在最后一个入队请求
         # 之后的跳过链接会漏掉，_settle_message 会把它们算成失败（msg 8213 的
@@ -191,6 +193,8 @@ class ParseQueue:
                 req0 = first_req_by_key.get(key)
                 if req0 is not None:
                     await self._settle_message(req0, succeeded=True)
+        # 入队后落库待处理记录，进程重启时据此恢复；落库失败只降级为不可恢复。
+        await self._persist_pending(enqueued_reqs)
         return enqueued
 
     def _register_message_stage(self, msg_key: str, url: str) -> None:
@@ -284,15 +288,25 @@ class ParseQueue:
     def clear_pending(self) -> int:
         """清空未执行任务，不影响已取出的任务；对应请求从本批总数移除。"""
         cleared = 0
+        cleared_keys: list[tuple[int, str]] = []
         while True:
             try:
                 req = self._queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
             else:
-                self._pending_urls.discard((parse_user_key(req), req.url))
+                key = (parse_user_key(req), req.url)
+                self._pending_urls.discard(key)
+                cleared_keys.append(key)
                 self._queue.task_done()
                 cleared += 1
+        if cleared_keys:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass  # 无事件循环时跳过删行，残行在恢复时按 done/原消息过滤
+            else:
+                asyncio.ensure_future(self._delete_pending(cleared_keys))
         if cleared:
             self._batch_total = max(self._batch_total - cleared, self._batch_processed)
             self._finish_batch_if_idle()
@@ -315,6 +329,124 @@ class ParseQueue:
             "concurrency": self.worker_count,
             "transcode": transcode_status(),
         }
+
+    async def _persist_pending(self, requests: list[ParseRequest]) -> None:
+        """入队请求落库为待处理记录，进程重启后恢复；失败只降级为不可恢复。"""
+        rows = [
+            {
+                "user_id": parse_user_key(req),
+                "chat_id": req.chat_id or 0,
+                "msg_id": req.msg.id,
+                "url": req.url,
+                "mode": str(req.mode),
+                "bypass_cache": req.bypass_cache,
+                "delete_share_url_msg": req.delete_share_url_msg,
+                "custom_content": req.custom_content,
+            }
+            for req in requests
+            if req.chat_id is not None
+        ]
+        if not rows:
+            return
+        try:
+            async with get_session() as session:
+                async with session.begin():
+                    stmt = sqlite_insert(ParseQueuePending).values(rows).on_conflict_do_nothing()
+                    await session.execute(stmt)
+        except Exception as e:
+            logger.warning(f"待处理任务落库失败(重启后不可恢复): {e}")
+
+    async def _delete_pending(self, keys: list[tuple[int, str]]) -> None:
+        """删除待处理记录（清空队列时用）；失败只留残行，恢复时会被 done 去重过滤。"""
+        try:
+            async with get_session() as session:
+                async with session.begin():
+                    for user_id, url in keys:
+                        await session.execute(
+                            delete(ParseQueuePending).where(
+                                ParseQueuePending.user_id == user_id,
+                                ParseQueuePending.url == url,
+                            )
+                        )
+        except Exception as e:
+            logger.warning(f"删除待处理记录失败(不影响解析): {e}")
+
+    async def recover(self, cli: object) -> int:
+        """启动后恢复上次进程未跑完的待处理任务，返回实际重新入队数。
+
+        已成功的残行（崩溃发生在发送成功与删行之间）按 done 集合过滤；
+        原始消息已删除/拉不到的任务直接丢弃并删行。
+        """
+        try:
+            async with get_session() as session:
+                result = await session.execute(
+                    select(ParseQueuePending).order_by(ParseQueuePending.id)
+                )
+                rows = list(result.scalars())
+        except Exception as e:
+            logger.warning(f"载入待处理任务失败, 本次启动不恢复队列: {e}")
+            return 0
+        if not rows:
+            return 0
+
+        stale = [r for r in rows if (int(r.user_id), r.url) in self._done_urls]
+        rows = [r for r in rows if (int(r.user_id), r.url) not in self._done_urls]
+        if stale:
+            await self._delete_pending([(int(r.user_id), r.url) for r in stale])
+        if not rows:
+            return 0
+
+        from i18n import t_
+        from plugins.context import get_config_target
+        from repo.settings import ParseMode
+        from services import SettingsService, UserService
+
+        by_msg: dict[tuple[int, int], list[ParseQueuePending]] = {}
+        for row in rows:
+            by_msg.setdefault((int(row.chat_id), int(row.msg_id)), []).append(row)
+
+        requests: list[ParseRequest] = []
+        dropped: list[tuple[int, str]] = []
+        for (chat_id, msg_id), group in by_msg.items():
+            try:
+                msg = await cli.get_messages(chat_id, msg_id)  # type: ignore[attr-defined]
+            except Exception as e:
+                logger.warning(f"恢复队列拉取原消息失败, 丢弃 {len(group)} 条: chat_id={chat_id}, msg_id={msg_id}, error={e}")
+                msg = None
+            if msg is None or getattr(msg, "empty", False):
+                dropped.extend((int(r.user_id), r.url) for r in group)
+                continue
+            lang = None
+            async with get_session() as session:
+                if msg.from_user:
+                    lang = await UserService(session).get_lang(msg.from_user.id)
+                config = await SettingsService(session).get_config(get_config_target(msg))
+            for row in group:
+                try:
+                    mode = ParseMode(row.mode)
+                except ValueError:
+                    mode = ParseMode.PREVIEW
+                requests.append(
+                    ParseRequest(
+                        cli=cli,  # type: ignore[arg-type]
+                        msg=msg,
+                        url=row.url,
+                        mode=mode,
+                        config=config,
+                        t_=t_[lang],
+                        bypass_cache=bool(row.bypass_cache),
+                        delete_share_url_msg=bool(row.delete_share_url_msg),
+                        custom_content=row.custom_content or "",
+                    )
+                )
+        if dropped:
+            await self._delete_pending(dropped)
+            logger.warning(f"恢复队列丢弃原消息已不存在的任务 {len(dropped)} 条")
+        if not requests:
+            return 0
+        enqueued = await self.submit(requests)
+        logger.info(f"队列恢复完成: 待处理记录 {len(rows)} 条, 重新入队 {enqueued} 条")
+        return enqueued
 
     async def _load_done_urls(self) -> None:
         try:
@@ -394,15 +526,20 @@ class ParseQueue:
             self._done_urls.add((user_id, url))
         logger.info(f"队列进度: 已完成 {self._batch_done} / 总数 {self._batch_total} (剩余 {max(self._batch_total - self._batch_processed, 0)}, 待处理 {self.pending})")
         self._finish_batch_if_idle()
-        if not succeeded:
-            return
         try:
             async with get_session() as session:
                 async with session.begin():
-                    stmt = sqlite_insert(ParseQueueDone).values(user_id=user_id, url=url).on_conflict_do_nothing()
-                    await session.execute(stmt)
+                    await session.execute(
+                        delete(ParseQueuePending).where(
+                            ParseQueuePending.user_id == user_id,
+                            ParseQueuePending.url == url,
+                        )
+                    )
+                    if succeeded:
+                        stmt = sqlite_insert(ParseQueueDone).values(user_id=user_id, url=url).on_conflict_do_nothing()
+                        await session.execute(stmt)
         except Exception as e:
-            logger.warning(f"已完成 URL 落库失败(不影响解析): user_id={user_id}, url={url}, error={e}")
+            logger.warning(f"队列结果落库失败(不影响解析): user_id={user_id}, url={url}, error={e}")
 
 
 parse_queue = ParseQueue()

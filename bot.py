@@ -72,6 +72,8 @@ class Bot(Client):
         parse_cache.start_cleanup()
         cookie_health.set_notifier(partial(send_cookie_alert, self))
         await super().start(*args, **kwargs)
+        # 连接建立后恢复上次进程未跑完的队列任务（需拉取原始消息）。
+        await parse_queue.recover(self)
         await self.set_menu()
         await self.set_admin_menu()
         return self

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, Text, func
+from sqlalchemy import BigInteger, Boolean, DateTime, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from db.base import Base
@@ -22,3 +22,30 @@ class ParseQueueDone(Base):
     finished_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
     )
+
+
+class ParseQueuePending(Base):
+    """待处理解析任务（入队时落库、结束时删除），进程重启后据此恢复队列。
+
+    只存重建 ParseRequest 所需的最小字段；config/lang 在恢复时按当前设置重读，
+    原始消息在恢复时按 chat_id+msg_id 向 Telegram 重新拉取。
+    """
+
+    __tablename__ = "parse_queue_pending"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    """去重隔离键，与 ParseQueueDone.user_id 同义。"""
+
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    msg_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    mode: Mapped[str] = mapped_column(String(32), nullable=False, default="preview")
+    bypass_cache: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    delete_share_url_msg: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    custom_content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
+    )
+
+    __table_args__ = (UniqueConstraint("user_id", "url", name="uq_parse_queue_pending_user_url"),)
