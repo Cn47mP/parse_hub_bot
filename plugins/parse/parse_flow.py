@@ -113,6 +113,10 @@ async def dispatch_result(
 ) -> bool:
     """Pipeline 出结果后：写解析缓存，按富文本/普通结果分发。"""
     parse_result = result.parse_result
+    # 小红书 Source 链接保留用户原链接（含 xsec_token/短链）：上游会把
+    # token 从 raw_url 清掉，点开就是风控页（2026-12-17 用户反馈）。
+    if getattr(parse_result.platform, "id", None) == "xhs":
+        parse_result.raw_url = req.url
     await parse_cache.set(raw_url, parse_result)
 
     if isinstance(parse_result, RichTextParseResult):
