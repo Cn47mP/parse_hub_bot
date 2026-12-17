@@ -111,6 +111,9 @@ class FakePipeline:
     def waited(self) -> bool:
         return self._behavior["waited"]
 
+    def release_lane(self) -> None:
+        return None
+
     async def run(self) -> PipelineResult | None:
         return self._behavior["result"]
 

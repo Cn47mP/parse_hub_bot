@@ -107,6 +107,7 @@ class ParsePipeline:
         self._t = t
         self._result: PipelineResult | None = None
         self._owns_inflight = False
+        self._lane: object | None = None  # 已占用的处理道（plugins.parse.lanes.Lane）
 
     def __enter__(self) -> "ParsePipeline":
         return self
@@ -136,8 +137,17 @@ class ParsePipeline:
 
     def cleanup(self) -> None:
         """清理流水线输出资源"""
+        self.release_lane()
         if self._result is not None:
             self._result.cleanup()
+
+    def release_lane(self) -> None:
+        """释放处理道名额（发送前调用，发送由发送锁串行，不占道）。"""
+        if self._lane is not None:
+            from plugins.parse.lanes import lanes
+
+            lanes.release(self._lane)  # type: ignore[arg-type]
+            self._lane = None
 
     async def run(self) -> PipelineResult | None:
         """执行流水线，返回 PipelineResult 或 None（失败时已通知）"""
@@ -201,6 +211,13 @@ class ParsePipeline:
         ):
             logger.debug(f"GIF ({gif_count})大于设定值({self._gif_only_skip_download_count_threshold}), 跳过下载")
             return PipelineResult(parse_result=parse_result)
+
+        # ── 1.5 分道：解析出类型后占道，下载/处理在道内进行 ──
+        from plugins.parse.lanes import classify_lane, lanes
+
+        self._lane = classify_lane(parse_result)
+        await lanes.acquire(self._lane)  # type: ignore[arg-type]
+        logger.debug(f"进入{self._lane.value}道: url={self._url}")  # type: ignore[attr-defined]
 
         # ── 2. 下载 ──
         await self._reporter.report(self._t("下 载 中..."))

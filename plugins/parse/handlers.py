@@ -17,6 +17,7 @@ from plugins.filters import (
 )
 from plugins.helpers import format_label
 from plugins.parse.context import ParseOptions, ParseRequest
+from plugins.parse.lanes import send_lock
 from plugins.parse.parse_flow import (
     dispatch_result,
     report_rate_limit,
@@ -101,11 +102,13 @@ async def queue_control(cli: Client, msg: Message) -> None:
         if tc["jobs"]:
             names = ", ".join(f"{j['name']}({j['elapsed']:.0f}s)" for j in tc["jobs"])
             transcode_line += f"\n{names}"
+        ln = s["lanes"]
         text = (
             f"{_t('队列状态')}: {state}\n"
             f"{_t('已完成')}: {s['done']} / {_t('总数')}: {s['total']}\n"
             f"{_t('剩余')}: {s['pending']}\n"
-            f"{_t('当前并发')}: {s['concurrency']}"
+            f"{_t('图片道')}: {ln['image_in_use']}/{ln['image_limit']}, "
+            f"{_t('视频道')}: {ln['video_in_use']}/{ln['video_limit']}"
             f"{transcode_line}"
         )
     await msg.reply(format_label(text))
@@ -239,7 +242,9 @@ async def handle_parse(req: ParseRequest) -> bool:
         return False
 
     if options.use_caching:
-        cached = await try_cached_send(sender, raw_url, req)
+        # 发送保序：同一聊天串行发送，作品之间不穿插（§15.12）。
+        async with send_lock(req.chat_id):
+            cached = await try_cached_send(sender, raw_url, req)
         if cached is not None:
             return cached
 
@@ -251,11 +256,15 @@ async def handle_parse(req: ParseRequest) -> bool:
         if result is None:
             if waited:
                 logger.debug("Singleflight 等待完成, 重新检查缓存")
-                sent = await try_cached_send(sender, raw_url, req)
+                async with send_lock(req.chat_id):
+                    sent = await try_cached_send(sender, raw_url, req)
                 if sent is not None:
                     return sent
                 return await handle_parse(replace(req, delete_share_url_msg=False))
             logger.debug("Pipeline 返回 None, 跳过后续处理")
             return False
 
-        return await dispatch_result(req, sender, reporter, result, raw_url)
+        # 发送前释放处理道名额，发送只受发送锁串行约束。
+        pipeline.release_lane()
+        async with send_lock(req.chat_id):
+            return await dispatch_result(req, sender, reporter, result, raw_url)

@@ -68,10 +68,10 @@ _ILLUST_ID_PATH_RE = re.compile(r"/(?:artworks|i)/(\d+)")
 _NOVEL_PATH_RE = re.compile(r"/novel/show\.php$")
 # illustType: 0=插画 1=漫画 2=动图(ugoira)
 _ILLUST_TYPE_UGOIRA = 2
-# ugoira 编码：帧本身已是压缩图，crf 18 保画质，preset fast 控 CPU
-# （下载阶段编码不占转码槽位，别和转码抢太久）。
-_UGOIRA_CRF = "18"
-_UGOIRA_PRESET = "fast"
+# ugoira 编码：最高质量（§15.12），参照自动播放最高档（slow/CRF18）再进一档；
+# 帧本身已是压缩图，crf 16 近无损。下载阶段编码不占转码槽位。
+_UGOIRA_CRF = "16"
+_UGOIRA_PRESET = "slow"
 _UGOIRA_ENCODE_TIMEOUT = 600
 
 

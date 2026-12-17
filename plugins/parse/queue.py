@@ -39,11 +39,15 @@ def parse_user_key(req: ParseRequest) -> int:
 
 
 class ParseQueue:
-    """固定 worker 池；每批 submit 独立统计，成功 URL 才参与断点续跑。"""
+    """调度器 + 每请求一任务；处理并发由图片/视频分道信号量控制（§15.12）。
+
+    每批 submit 独立统计，成功 URL 才参与断点续跑。
+    """
 
     def __init__(self) -> None:
         self._queue: asyncio.Queue[ParseRequest] = asyncio.Queue()
-        self._workers: list[asyncio.Task[None]] = []
+        self._dispatcher: asyncio.Task[None] | None = None
+        self._running: set[asyncio.Task[None]] = set()
         self._resume_event = asyncio.Event()
         self._resume_event.set()
         self._started = False
@@ -69,7 +73,8 @@ class ParseQueue:
 
     @property
     def worker_count(self) -> int:
-        return bs.max_concurrent_downloads
+        # 分道总并发（图片道 + 视频道），/queuestatus 展示用。
+        return bs.image_lane_concurrency + bs.video_lane_concurrency
 
     @property
     def paused(self) -> bool:
@@ -77,7 +82,7 @@ class ParseQueue:
 
     @property
     def pending(self) -> int:
-        return self._queue.qsize()
+        return self._queue.qsize() + len(self._running)
 
     async def start(self) -> None:
         """启动 worker 池，并从数据库载入成功完成的 URL。"""
@@ -86,9 +91,15 @@ class ParseQueue:
         await self._load_done_urls()
         self._stopping = False
         self._resume_event.set()
-        self._workers = [asyncio.ensure_future(self._worker_loop(i)) for i in range(self.worker_count)]
+        from plugins.parse.lanes import lanes
+
+        lanes.init()
+        self._dispatcher = asyncio.ensure_future(self._dispatch_loop())
         self._started = True
-        logger.info(f"解析队列已启动: worker={self.worker_count}, 历史已完成 {len(self._done_urls)} 条")
+        logger.info(
+            f"解析队列已启动: 图片道={bs.image_lane_concurrency}, 视频道={bs.video_lane_concurrency}, "
+            f"历史已完成 {len(self._done_urls)} 条"
+        )
 
     async def stop(self) -> None:
         """取消所有 worker，等待退出；未执行请求已落库，下次启动时恢复。"""
@@ -96,10 +107,17 @@ class ParseQueue:
             return
         self._stopping = True
         self._resume_event.set()
-        for worker in self._workers:
-            worker.cancel()
-        await asyncio.gather(*self._workers, return_exceptions=True)
-        self._workers.clear()
+        if self._dispatcher is not None:
+            self._dispatcher.cancel()
+        for task in list(self._running):
+            task.cancel()
+        await asyncio.gather(
+            *([self._dispatcher] if self._dispatcher else []),
+            *self._running,
+            return_exceptions=True,
+        )
+        self._dispatcher = None
+        self._running.clear()
         self._started = False
         self._batch_active = False
         self._pending_urls.clear()
@@ -316,6 +334,7 @@ class ParseQueue:
     def status(self) -> dict[str, int | bool | dict]:
         # 转码槽位快照（步骤 3）：/queuestatus 可见在跑的转码与排队数。
         # 函数内导入，避免队列模块与媒体处理模块的顶层 import 耦合。
+        from plugins.parse.lanes import lanes
         from utils.media_processing_unit import transcode_status
 
         return {
@@ -327,6 +346,7 @@ class ParseQueue:
             "pending": max(self._batch_total - self._batch_processed, 0),
             "queued": self.pending,
             "concurrency": self.worker_count,
+            "lanes": lanes.status(),
             "transcode": transcode_status(),
         }
 
@@ -470,33 +490,45 @@ class ParseQueue:
         except Exception as e:
             logger.warning(f"清理多链接消息批次记录失败(不影响解析): {e}")
 
-    async def _worker_loop(self, idx: int) -> None:
-        from plugins.parse.handlers import _handle_parse_request  # 延迟导入避免循环依赖
+    async def _dispatch_loop(self) -> None:
+        """从待处理队列取请求并各起一个任务；并发由分道信号量控制。
 
+        这样视频任务等转码时只占视频道名额，图片/实况任务照常推进。
+        """
         while True:
             if self._stopping:
                 return
             req = await self._queue.get()
-            user_id = parse_user_key(req)
-            self._pending_urls.discard((user_id, req.url))
-            # 先取后等：pause 后已醒来的 worker 也不得开始新解析。
+            # 先取后等：pause 后已醒来的调度器也不得开始新解析。
             await self._resume_event.wait()
             if self._stopping:
                 self._queue.task_done()
-                self._pending_urls.add((user_id, req.url))
                 self._queue.put_nowait(req)
                 return
-            succeeded = False
-            try:
-                succeeded = await _handle_parse_request(req)
-            except asyncio.CancelledError:
-                self._queue.task_done()
-                raise
-            except Exception as e:
-                logger.opt(exception=e).error(f"队列 worker#{idx} 解析异常: url={req.url}")
+            task = asyncio.ensure_future(self._run_one(req))
+            self._running.add(task)
+            task.add_done_callback(self._running.discard)
+
+    async def _run_one(self, req: ParseRequest) -> None:
+        from plugins.parse.handlers import _handle_parse_request  # 延迟导入避免循环依赖
+
+        user_id = parse_user_key(req)
+        self._pending_urls.discard((user_id, req.url))
+        succeeded = False
+        try:
+            succeeded = await _handle_parse_request(req)
+        except asyncio.CancelledError:
             self._queue.task_done()
-            await self._record_result(req.url, succeeded=succeeded, user_id=user_id)
-            await self._settle_message(req, succeeded=succeeded)
+            raise
+        except Exception as e:
+            logger.opt(exception=e).error(f"队列任务解析异常: url={req.url}")
+        self._queue.task_done()
+        # 先从运行集合摘掉再记结果，pending 计数才不含本条。
+        current = asyncio.current_task()
+        if current is not None:
+            self._running.discard(current)
+        await self._record_result(req.url, succeeded=succeeded, user_id=user_id)
+        await self._settle_message(req, succeeded=succeeded)
 
     def _finish_batch_if_idle(self) -> None:
         if self._batch_active and self.pending == 0 and self._batch_processed >= self._batch_total:

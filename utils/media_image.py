@@ -116,7 +116,8 @@ class ImageProcessor:
         try:
             with Image.open(file_path) as pil_img:
                 img = pil_img.convert("RGB") if pil_img.mode != "RGB" else pil_img
-                img.save(output, format="JPEG")
+                # 最高质量（§15.12）：默认 75 会自降质，用户要求 100。
+                img.save(output, format="JPEG", quality=100)
         except OSError as e:
             self.logger(f"Pillow 转换失败，尝试 ffmpeg: {e}")
             await run_cmd(
@@ -150,7 +151,11 @@ class ImageProcessor:
             resized = img.resize((new_w, new_h), Resampling.LANCZOS)
             ext = file_path.suffix
             out_path = self.output_dir / f"{file_path.stem}_downscaled{ext}"
-            resized.save(out_path)
+            # JPEG 最高质量 100（§15.12）；PNG 无损不需质量参数。
+            if ext.lower() in {".jpg", ".jpeg"}:
+                resized.convert("RGB").save(out_path, format="JPEG", quality=100)
+            else:
+                resized.save(out_path)
         return out_path
 
     # -- 图片辅助 --------------------------------------------------------- #

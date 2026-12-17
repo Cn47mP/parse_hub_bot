@@ -54,6 +54,15 @@ class BotSettings(BaseSettings):
         default=8, ge=1,
         description="最大并发处理条数(同时下载/转码/上传), 限制 downloads 磁盘峰值",
     )
+    # 分道并发（§15.12）：图片/实况/动图与视频独立，视频堵不占图片名额。
+    image_lane_concurrency: int = Field(
+        default=6, ge=1,
+        description="图片道并发(纯图片/实况照片/动图同时处理条数)",
+    )
+    video_lane_concurrency: int = Field(
+        default=2, ge=1,
+        description="视频道并发(含视频作品同时处理条数, 转码槽另限为1)",
+    )
     cache_disabled: bool = Field(default=False, description="禁用缓存")
 
     # ---- 自动播放安全转码 ----
