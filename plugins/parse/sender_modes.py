@@ -27,7 +27,7 @@ from plugins.parse.rich import RICH_MEDIA_LIMIT, rich_media_messages
 from plugins.parse.sender_core import MessageSender
 from plugins.parse.sender_media import build_gif_button, media_input
 from services import CacheMedia, CacheMediaType, PipelineResult, StatusReporter
-from utils.helpers import PartialSendError, pack_dir_to_tar_gz, to_list
+from utils.helpers import PartialSendError, pack_dir_to_zip, to_list
 
 logger = logger.bind(name="ParseSender")
 
@@ -74,6 +74,11 @@ async def send_raw(
                     use_reply_policy=False,
                 )
         else:
+            # caption 挂第一批第一个文件，一条消息发完，不再单独发文本；
+            # 超 TG caption 上限 1024 时保留单独文本，避免整批被拒丢正文。
+            caption_separate = len(caption) > 1024 or not docs
+            if docs and not caption_separate:
+                docs[0].caption = caption
             msgs: list[Message] = []
             for batch in batched(docs, 10):
                 await sender.upload_document()
@@ -91,7 +96,8 @@ async def send_raw(
                     format_label(_t("GIF 下载链接")),
                     reply_markup=build_gif_button(to_list(result.parse_result.media)),
                 )
-            await sender.text_no_preview(caption)
+            if caption_separate:
+                await sender.text_no_preview(caption)
 
     except Exception as e:
         logger.opt(exception=e).debug("详细堆栈")
@@ -127,7 +133,7 @@ async def send_zip(
         )
         if total_size > MAX_ZIP_BYTES:
             raise ValueError(f"打包内容过大: {total_size / 1024**3:.1f}GB，超过发送上限")
-        pack_path = await asyncio.to_thread(pack_dir_to_tar_gz, result.output_dir)
+        pack_path = await asyncio.to_thread(pack_dir_to_zip, result.output_dir)
     except Exception as e:
         logger.opt(exception=e).debug("详细堆栈")
         logger.error(f"打包失败: {e}")

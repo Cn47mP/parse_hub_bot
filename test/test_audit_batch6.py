@@ -2,7 +2,7 @@
 # 大图单次编码/buvid 缓存/分段耗时/依赖与文档。
 import asyncio
 import inspect
-import tarfile
+import zipfile
 from pathlib import Path
 
 from PIL import Image
@@ -14,7 +14,7 @@ from plugins.parse.sender_core import MessageSender
 from repo.settings import SettingsConfig
 from services.media import ProcessedMedia
 from services.pipeline import ParsePipeline, PipelineResult
-from utils.helpers import pack_dir_to_tar_gz
+from utils.helpers import pack_dir_to_zip
 from utils.media_image import ImageProcessor
 
 
@@ -24,21 +24,15 @@ def test_bot_upload_concurrency():
     assert "max_concurrent_transmissions=4" in inspect.getsource(bot_module.Bot.__init__)
 
 
-def test_zip_compresslevel_1(tmp_path, monkeypatch):
+def test_zip_is_real_zip(tmp_path):
     src = tmp_path / "d"
     src.mkdir()
     (src / "a.bin").write_bytes(b"x" * 100)
-    seen = {}
-    real_open = tarfile.open
-
-    def spy(*args, **kwargs):
-        seen.update(kwargs)
-        return real_open(*args, **kwargs)
-
-    monkeypatch.setattr("utils.helpers.tarfile.open", spy)
-    out = pack_dir_to_tar_gz(src)
-    assert seen.get("compresslevel") == 1
-    assert out.exists()
+    out = pack_dir_to_zip(src)
+    assert out.suffix == ".zip"
+    with zipfile.ZipFile(out) as zf:
+        assert zf.namelist() == ["d/a.bin"]
+        assert zf.read("d/a.bin") == b"x" * 100
 
 
 def test_buvid_fetched_once(monkeypatch):

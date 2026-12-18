@@ -1,7 +1,7 @@
 import asyncio
 import functools
-import tarfile
 import uuid
+import zipfile
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -78,30 +78,22 @@ def to_list[T](v: T | Sequence[T]) -> Sequence[T]:
     return v if isinstance(v, Sequence) else [v]
 
 
-def pack_dir_to_tar_gz(dir_path: str | Path, output_path: str | Path | None = None) -> Path:
-    """
-    将目录打包为 tar.gz，返回压缩包路径。
+def pack_dir_to_zip(dir_path: str | Path, output_path: str | Path | None = None) -> Path:
+    """将目录打包为 .zip，返回压缩包路径（/zip 名实相符，用户确认）。
 
-    Args:
-        dir_path: 要打包的目录
-        output_path: 输出压缩包路径；不传则默认生成同名 .tar.gz
-
-    Returns:
-        生成的 tar.gz 文件路径
+    媒体文件本身已压缩，ZIP_DEFLATED level=1 近乎打包速度。
     """
     source_dir = Path(dir_path).resolve()
     if not source_dir.is_dir():
         raise ValueError(f"不是有效目录: {source_dir}")
-
     if output_path is None:
-        output_path = source_dir.with_suffix(".tar.gz")
+        output_path = source_dir.with_suffix(".zip")
     else:
         output_path = Path(output_path).resolve()
-
-    # 媒体文件本身已压缩，最高压缩等级只烧 CPU 不省体积；level=1 近乎打包速度。
-    with tarfile.open(output_path, "w:gz", compresslevel=1) as tar:
-        tar.add(source_dir, arcname=source_dir.name)
-
+    with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        for f in sorted(source_dir.rglob("*")):
+            if f.is_file():
+                zf.write(f, arcname=Path(source_dir.name) / f.relative_to(source_dir))
     return output_path
 
 
