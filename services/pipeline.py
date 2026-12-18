@@ -195,6 +195,21 @@ class ParsePipeline:
             if parse_result is None:
                 return None
 
+        # 小红书轮播视频笔记：不保留音乐时改走 imageList 原图，不拆帧
+        slideshow_urls = getattr(parse_result, "slideshow_image_urls", None)
+        if slideshow_urls and not self._slideshow_keep_music and not self._skip_media_processing:
+            from parsehub.types import ImageParseResult, ImageRef
+
+            logger.debug(f"轮播视频改走原图: {len(slideshow_urls)} 张")
+            converted = ImageParseResult(
+                photo=[ImageRef(url=u, ext="jpg") for u in slideshow_urls],
+                title=parse_result.title,
+                content=parse_result.content,
+            )
+            converted.raw_url = parse_result.raw_url
+            converted.platform = parse_result.platform
+            parse_result = converted
+
         if self._richtext_skip_download and parse_result.type == PostType.RICHTEXT:
             logger.debug("富文本跳过下载")
             return PipelineResult(parse_result=parse_result)

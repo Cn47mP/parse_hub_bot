@@ -25,6 +25,7 @@ from .fork_douyin import ForkDouyinParser
 from .fork_pixiv import ForkPixivParser
 from .fork_weibo import ForkWeiboParser
 from .fork_weixin import ForkWeixinParser
+from .fork_xhs import ForkXhsParser
 
 _FORK_PARSERS: tuple[type[BaseParser], ...] = (
     ForkBiliParse,
@@ -32,6 +33,7 @@ _FORK_PARSERS: tuple[type[BaseParser], ...] = (
     ForkWeiboParser,
     ForkPixivParser,
     ForkWeixinParser,
+    ForkXhsParser,
 )
 
 
