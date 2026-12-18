@@ -3,6 +3,9 @@
 - 图片道：纯图片 / 实况照片 / 动图（含 Pixiv ugoira），并发 IMAGE_LANE_CONCURRENCY。
 - 视频道：含视频（含图文混排）/ 音乐，并发 VIDEO_LANE_CONCURRENCY；转码槽另行限制。
 两道信号量独立，视频道堵塞（等转码）不占图片道名额。
+- 解析/下载限流（审计第二批）：解析信号量防批量链接并发打平台触发风控；
+  下载在占道之前进行（下载出道），单独限并发防磁盘堆大文件，
+  占道只管处理段——一个转码一个等槽时第三个视频也能先下载。
 - 发送锁：按聊天串行，一个作品完整发完下一个才开始发，作品之间不穿插；
   处理顺序不管，谁先处理完谁先抢锁（允许插队）。
 """
@@ -10,6 +13,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from enum import Enum
 
 from parsehub.types import MusicRef, VideoRef
@@ -19,6 +24,10 @@ from log import logger
 from utils.helpers import to_list
 
 logger = logger.bind(name="Lanes")
+
+
+PARSE_CONCURRENCY = 12
+DOWNLOAD_CONCURRENCY = 3
 
 
 class Lane(Enum):
@@ -38,6 +47,10 @@ class _LaneSemaphores:
     def __init__(self) -> None:
         self._sems: dict[Lane, asyncio.Semaphore] = {}
         self._in_use: dict[Lane, int] = {Lane.IMAGE: 0, Lane.VIDEO: 0}
+        self._parse_sem: asyncio.Semaphore | None = None
+        self._download_sem: asyncio.Semaphore | None = None
+        self._parse_in_use = 0
+        self._download_in_use = 0
 
     def init(self) -> None:
         """队列启动时按配置重建信号量（事件循环绑定在首次等待时）。"""
@@ -46,6 +59,10 @@ class _LaneSemaphores:
             Lane.VIDEO: asyncio.Semaphore(bs.video_lane_concurrency),
         }
         self._in_use = {Lane.IMAGE: 0, Lane.VIDEO: 0}
+        self._parse_sem = asyncio.Semaphore(PARSE_CONCURRENCY)
+        self._download_sem = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
+        self._parse_in_use = 0
+        self._download_in_use = 0
         logger.info(
             f"分道并发: 图片道 {bs.image_lane_concurrency}, 视频道 {bs.video_lane_concurrency}"
         )
@@ -64,12 +81,44 @@ class _LaneSemaphores:
             self._in_use[lane] -= 1
             self._sem(lane).release()
 
+    @asynccontextmanager
+    async def parse_slot(self) -> AsyncIterator[None]:
+        """解析限流名额：批量链接不再无限并发打各平台。"""
+        if self._parse_sem is None:
+            self.init()
+        assert self._parse_sem is not None
+        await self._parse_sem.acquire()
+        self._parse_in_use += 1
+        try:
+            yield
+        finally:
+            self._parse_in_use -= 1
+            self._parse_sem.release()
+
+    @asynccontextmanager
+    async def download_slot(self) -> AsyncIterator[None]:
+        """下载限流名额：下载在占道前进行，单独限并发防磁盘堆大文件。"""
+        if self._download_sem is None:
+            self.init()
+        assert self._download_sem is not None
+        await self._download_sem.acquire()
+        self._download_in_use += 1
+        try:
+            yield
+        finally:
+            self._download_in_use -= 1
+            self._download_sem.release()
+
     def status(self) -> dict[str, int]:
         return {
             "image_in_use": self._in_use[Lane.IMAGE],
             "image_limit": bs.image_lane_concurrency,
             "video_in_use": self._in_use[Lane.VIDEO],
             "video_limit": bs.video_lane_concurrency,
+            "parse_in_use": self._parse_in_use,
+            "parse_limit": PARSE_CONCURRENCY,
+            "download_in_use": self._download_in_use,
+            "download_limit": DOWNLOAD_CONCURRENCY,
         }
 
 

@@ -117,7 +117,15 @@ class CacheMedia(BaseModel):
     duration: float = 0
 
 
+# 缓存策略版本：转码/发送产物形态变化时 bump，旧版本条目读时失效删除，
+# 不再每次重启清全表（部署后重复链接仍可秒发）。
+# v1（2026-12-19）：引入版本字段，此前无版本条目全部失效一次。
+CACHE_POLICY_VERSION = 1
+
+
 class CacheEntry(BaseModel):
+    # 旧条目无此字段 -> 0，与当前版本不一致即失效
+    version: int = 0
     parse_result: CacheParseResult
     media: list[CacheMedia] | None = None
     telegraph_url: str | None = None
@@ -167,6 +175,13 @@ class PersistentCache:
                 await repo.remove(cache)
                 return None
 
+            if entry.version != CACHE_POLICY_VERSION:
+                self.logger.debug(
+                    f"缓存版本过期, 已删除: key={url}, version={entry.version} != {CACHE_POLICY_VERSION}"
+                )
+                await repo.remove(cache)
+                return None
+
             await repo.touch(cache, self._now())
             self.logger.debug(f"缓存命中: key={url}")
             return entry
@@ -175,6 +190,7 @@ class PersistentCache:
         if self._disable:
             return
 
+        entry.version = CACHE_POLICY_VERSION
         key = self._make_key(url)
         now = self._now()
         async with get_session() as session:
@@ -192,7 +208,7 @@ class PersistentCache:
             await CacheRepo(session).remove_by_key(key)
 
     async def clear_all(self) -> int:
-        """清空全部持久缓存（服务启动时调用，避免旧 file_id 导致绕过转码）"""
+        """清空全部持久缓存（手动维护用；启动不再调用，版本失效见 CACHE_POLICY_VERSION）"""
         if self._disable:
             return 0
         async with get_session() as session:

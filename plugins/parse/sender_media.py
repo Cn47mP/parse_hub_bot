@@ -49,6 +49,27 @@ from utils.helpers import to_list
 logger = logger.bind(name="ParseSender")
 
 
+async def prepare_covers(
+    sender: MessageSender,
+    parse_result: AnyParseResult,
+    processed_list: list[ProcessedMedia],
+) -> tuple[dict[str, str], tempfile.TemporaryDirectory | None]:
+    """发送锁外预下载封面：封面慢不堵同聊天后续作品的发送。
+
+    返回 (cover_map, 临时目录对象)；调用方发送完成后 cleanup 临时目录。
+    非视频封面场景（关开关/纯音乐/实况）返回空，不建临时目录。
+    """
+    if not sender.config.video_cover:
+        return {}, None
+    if len(processed_list) == 1 and isinstance(processed_list[0].source, MusicFile):
+        return {}, None
+    if build_live_photo_items(processed_list):
+        return {}, None
+    cover_dir = tempfile.TemporaryDirectory(prefix="tgcover_")
+    covers = await _prefetch_covers(to_list(parse_result.media), processed_list, Path(cover_dir.name))
+    return covers, cover_dir
+
+
 async def send_media(
     sender: MessageSender,
     parse_result: AnyParseResult,
@@ -56,8 +77,13 @@ async def send_media(
     caption: str,
     *,
     _t: PreLocaleSelector,
+    prepared_covers: dict[str, str] | None = None,
 ) -> CacheEntry | None:
-    """构建、发送媒体，并返回缓存条目。"""
+    """构建、发送媒体，并返回缓存条目。
+
+    prepared_covers 给定时用锁外预下载好的封面（临时目录由调用方
+    在发送完成后清理）；未给定时保持原行为，发送时现下封面。
+    """
     media_refs = to_list(parse_result.media)
 
     if len(processed_list) == 1 and isinstance(processed_list[0].source, MusicFile):
@@ -73,11 +99,14 @@ async def send_media(
                 # 实况照片不写缓存: 缓存里只有静态 file_id, 复述会丢动态
                 return None
         with tempfile.TemporaryDirectory(prefix="tgcover_") as _cover_dir:
-            covers = (
-                await _prefetch_covers(media_refs, processed_list, Path(_cover_dir))
-                if sender.config.video_cover
-                else {}
-            )
+            if prepared_covers is not None:
+                covers = prepared_covers
+            else:
+                covers = (
+                    await _prefetch_covers(media_refs, processed_list, Path(_cover_dir))
+                    if sender.config.video_cover
+                    else {}
+                )
             photos_videos, animations = build_input_media(
                 media_refs, processed_list, video_cover=sender.config.video_cover, cover_map=covers
             )

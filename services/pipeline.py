@@ -194,7 +194,14 @@ class ParsePipeline:
             parse_result = self._parse_result
         else:
             await self._reporter.report(self._t("解 析 中..."))
-            parse_result = await self._step("解析", lambda: ps.parse(self._url))
+
+            async def do_parse() -> AnyParseResult:
+                from plugins.parse.lanes import lanes
+
+                async with lanes.parse_slot():
+                    return await ps.parse(self._url)
+
+            parse_result = await self._step("解析", do_parse)
             if parse_result is None:
                 return None
 
@@ -233,19 +240,20 @@ class ParsePipeline:
             logger.debug(f"GIF ({gif_count})大于设定值({self._gif_only_skip_download_count_threshold}), 跳过下载")
             return PipelineResult(parse_result=parse_result, source_parse_result=source_parse_result)
 
-        # ── 1.5 分道：解析出类型后占道，下载/处理在道内进行 ──
+        # ── 2. 下载（占道之前，单独限并发）：下载与转码流水线化，
+        # 一个转码一个等槽时第三个视频也能先下载，网络不闲置 ──
         from plugins.parse.lanes import classify_lane, lanes
 
-        self._lane = classify_lane(parse_result)
-        await lanes.acquire(self._lane)  # type: ignore[arg-type]
-        logger.debug(f"进入{self._lane.value}道: url={self._url}")  # type: ignore[attr-defined]
-
-        # ── 2. 下载 ──
+        lane = classify_lane(parse_result)
         await self._reporter.report(self._t("下 载 中..."))
         p = ps.get_platform_or_none(self._url)
         progress_cb = PipelineProgressCallback(self._reporter, _t=self._t)
 
         async def fn() -> DownloadResult:
+            async with lanes.download_slot():
+                return await download_once()
+
+        async def download_once() -> DownloadResult:
             proxy = pl_cfg.roll_downloader_proxy(p.id)
             logger.debug(f"使用配置: proxy={proxy}")
             # 小红书纯图片：并行 + 单图重试（CDN 并行会连接重置，上游全有全无）
@@ -280,6 +288,15 @@ class ParsePipeline:
         if download_result is None:
             return None
         logger.debug(f"下载完成: output_dir={download_result.output_dir}")
+
+        # ── 2.5 分道：下载完才占道，占道只管处理段 ──
+        try:
+            await lanes.acquire(lane)
+        except BaseException:
+            shutil.rmtree(download_result.output_dir, ignore_errors=True)
+            raise
+        self._lane = lane
+        logger.debug(f"进入{lane.value}道: url={self._url}")
 
         # ── 3. 媒体处理 ──
         await self._reporter.report(self._t("处 理 中..."))

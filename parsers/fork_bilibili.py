@@ -44,6 +44,7 @@ GPLv3）；本模块只注明行为来源。
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -78,9 +79,10 @@ DASH_MAX_QN = 80
 # 只用 AVC 视频轨：Telegram 不二压，HEV/AV1 在部分老设备上直接不展示。
 _DASH_VIDEO_CODEC_PREFIX = "avc1"
 _BILI_REFERER = "https://www.bilibili.com"
-# Range 分片下载：一片 4MB，一片最多重试 3 次。
+# Range 分片下载：一片 4MB，一片最多重试 3 次，4 路并行（限并发防 CDN 429）。
 _DASH_RANGE_CHUNK = 4 * 1024 * 1024
 _DASH_RANGE_RETRIES = 3
+_DASH_RANGE_CONCURRENCY = 4
 
 
 class _RetryableFetch(Exception):
@@ -173,12 +175,15 @@ async def _download_range_file(
     proxy: str | None = None,
     progress: ProgressCallback | None = None,
     chunk_size: int = _DASH_RANGE_CHUNK,
+    concurrency: int = _DASH_RANGE_CONCURRENCY,
 ) -> Path:
-    """用 Range 分片下载一条 DASH 流（.m4s），写到 dest。
+    """用 Range 分片并行下载一条 DASH 流（.m4s），写到 dest。
 
     B 站 CDN 对 .m4s 不接受整文件 GET（回 567），必须按 Range 一段段拿；
-    先 Range 0-0 探总量，再按 chunk_size 分段拿，拿完校验总字节数。
-    任何一步系统性失败都抛 DownloadError，不静默产出坏文件。
+    先 Range 0-0 探总量，预分配文件后按 chunk_size 分段、限并发并行拿，
+    各段 pwrite 到自己的偏移，拿完校验总字节数。单段重试在 _fetch_range
+    内（网络抖动/429/5xx）；任一段系统性失败等全部段收尾后抛
+    DownloadError，不静默产出坏文件。
     """
     async with httpx.AsyncClient(
         proxy=proxy, timeout=httpx.Timeout(120.0, connect=15.0)
@@ -187,15 +192,35 @@ async def _download_range_file(
         if not total:
             raise DownloadError(f"DASH 流大小探测失败: {url}")
         dest.parent.mkdir(parents=True, exist_ok=True)
+        ranges = [
+            (start, min(start + chunk_size - 1, total - 1))
+            for start in range(0, total, chunk_size)
+        ]
+        semaphore = asyncio.Semaphore(max(1, concurrency))
         downloaded = 0
-        with open(dest, "wb") as f:
-            while downloaded < total:
-                end = min(downloaded + chunk_size - 1, total - 1)
-                data = await _fetch_range(client, url, downloaded, end)
-                f.write(data)
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            os.ftruncate(fd, total)
+
+            async def fetch_one(start: int, end: int) -> None:
+                nonlocal downloaded
+                async with semaphore:
+                    data = await _fetch_range(client, url, start, end)
+                # pwrite 带偏移写，并行段互不干扰；写盘是同步 IO 但 4MB 量级可接受
+                os.pwrite(fd, data, start)
                 downloaded += len(data)
                 if progress is not None:
                     await progress(downloaded, total)
+
+            results = await asyncio.gather(
+                *(fetch_one(start, end) for start, end in ranges),
+                return_exceptions=True,
+            )
+        finally:
+            os.close(fd)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
         if dest.stat().st_size != total:
             raise DownloadError(
                 f"DASH 流下载不完整: 期望 {total} 字节, 实际 {dest.stat().st_size} 字节"
@@ -357,11 +382,21 @@ async def _try_dash_select(
     if not videos or not audios:
         logger.info("DASH 清单无音视频流，回退匿名 mp4")
         return None
-    sizes: dict[str, int] = {}
-    for s in [*videos, *audios]:
-        stream_url = s.get("baseUrl")
-        if stream_url and stream_url not in sizes:
-            sizes[stream_url] = await bili.probe_stream_size(stream_url, sessdata, b3, b4)
+    # 各流大小并行探测（限 8 路），不再逐个 await
+    probe_urls = list(
+        dict.fromkeys(
+            stream_url
+            for s in [*videos, *audios]
+            if (stream_url := s.get("baseUrl"))
+        )
+    )
+    probe_semaphore = asyncio.Semaphore(8)
+
+    async def probe_one(stream_url: str) -> int:
+        async with probe_semaphore:
+            return await bili.probe_stream_size(stream_url, sessdata, b3, b4)
+
+    sizes = dict(zip(probe_urls, await asyncio.gather(*(probe_one(u) for u in probe_urls))))
     pair = select_dash_pair(videos, audios, sizes)
     if pair is None:
         logger.info("DASH 无可用流组合（无可用 AVC/音频），回退匿名 mp4")
@@ -487,8 +522,11 @@ class ForkBiliVideoParseResult(BiliVideoParseResult):
             stem = self.name if len(refs) == 1 else f"{i + 1:03d}_{self.name}"
             video_path = output_dir / f"{stem}_video.m4s"
             audio_path = output_dir / f"{stem}_audio.m4a"
-            await _download_range_file(ref.url, video_path, proxy=proxy, progress=dl_progress)
-            await _download_range_file(ref.dash_audio_url, audio_path, proxy=proxy)
+            # 音视频双轨并行下载（各轨内部分片再并行，单段重试防 429）
+            await asyncio.gather(
+                _download_range_file(ref.url, video_path, proxy=proxy, progress=dl_progress),
+                _download_range_file(ref.dash_audio_url, audio_path, proxy=proxy),
+            )
             try:
                 merged = await merge_av_tracks(video_path, audio_path, output_dir, logger=logger.info)
             except Exception as e:

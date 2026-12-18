@@ -17,7 +17,12 @@ from utils.media_probe import FFMPEG
 
 
 def build_sw_transcode_cmd(
-    file_path: Path, out: Path, duration: float, height: int, has_audio: bool
+    file_path: Path,
+    out: Path,
+    duration: float,
+    height: int,
+    has_audio: bool,
+    audio_copy: bool = False,
 ) -> list[str]:
     if duration <= 30:
         preset, crf = "slow", "18"
@@ -52,13 +57,21 @@ def build_sw_transcode_cmd(
         "+faststart",
     ]
     if has_audio:
-        cmd += ["-c:a", "aac"]
+        # AAC-LC 立体声直接 copy 不重编码（判定见 media_probe.audio_can_copy，
+        # HE-AAC/多声道回退重编码）；省 CPU 且避免音质二次损失
+        cmd += ["-c:a", "copy" if audio_copy else "aac"]
     cmd += ["-y", str(out)]
     return cmd
 
 
 def build_hw_transcode_cmd(
-    file_path: Path, out: Path, duration: float, height: int, encoder: str, has_audio: bool
+    file_path: Path,
+    out: Path,
+    duration: float,
+    height: int,
+    encoder: str,
+    has_audio: bool,
+    audio_copy: bool = False,
 ) -> list[str]:
     """硬件编码命令（映射到等效 crf 档位）；失败回退 libx264 由调用方处理"""
     crf_map = {
@@ -83,6 +96,8 @@ def build_hw_transcode_cmd(
         "+faststart",
     ]
     if has_audio:
-        cmd += ["-c:a", "aac"]
+        # AAC-LC 立体声直接 copy 不重编码（判定见 media_probe.audio_can_copy，
+        # HE-AAC/多声道回退重编码）；省 CPU 且避免音质二次损失
+        cmd += ["-c:a", "copy" if audio_copy else "aac"]
     cmd += ["-y", str(out)]
     return cmd

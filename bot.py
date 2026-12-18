@@ -17,7 +17,7 @@ from log import logger, setup_logging
 from plugins.admin.alert import send_cookie_alert
 from plugins.helpers import ADMIN_COMMANDS, COMMANDS
 from plugins.parse.queue import parse_queue
-from services import cookie_health, parse_cache, persistent_cache
+from services import cookie_health, parse_cache
 from utils.event_loop import setup_optimized_event_loop
 
 pillow_heif.register_heif_opener()
@@ -58,11 +58,11 @@ class Bot(Client):
         logger.success("数据库初始化完成")
         await parse_queue.start()
 
-        # 启动时清空缓存：旧 file_id 缓存会导致同链接直接发旧视频（绕过转码），
-        # 使新代码的 faststart/转码逻辑永远不生效。清空后首次请求必重新解析+转码。
-        cleared_db = await persistent_cache.clear_all()
+        # 持久缓存带策略版本（services.cache.CACHE_POLICY_VERSION）：
+        # 产物形态变化时 bump 版本，旧条目读时失效；启动不再清全表，
+        # 部署后重复链接仍可命中缓存秒发。内存解析缓存照常清空。
         await parse_cache.clear()
-        logger.info(f"启动时清空缓存: persistent={cleared_db} 条, parse_cache 已清空")
+        logger.info("启动时已清空内存解析缓存（持久缓存按版本失效，不清全表）")
 
         # 启动时清残留下载目录: 上一次进程被硬杀会留下未清理的 downloads
         if self.cfg.download_dir.exists() and not self.cfg.debug_skip_cleanup:

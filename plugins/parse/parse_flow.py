@@ -17,9 +17,11 @@ from log import logger
 from plugins.helpers import build_caption, create_richtext_telegraph, format_label
 from plugins.parse.context import GIF_ONLY_SKIP_DOWNLOAD_COUNT_THRESHOLD, ParseOptions, ParseRequest
 from plugins.parse.rich import build_rich_media_blocks, is_rich_media_result, rich_caption_blocks
+from plugins.parse.lanes import send_lock
 from plugins.parse.sender import (
     MessageSender,
     build_gif_button,
+    prepare_covers,
     send_cached,
     send_media,
     send_raw,
@@ -140,14 +142,28 @@ async def dispatch_result(
     await parse_cache.set(raw_url, result.source_parse_result or parse_result)
 
     if isinstance(parse_result, RichTextParseResult):
-        return await handle_rich_text(req, sender, reporter, parse_result, raw_url)
+        async with send_lock(req.chat_id):
+            return await handle_rich_text(req, sender, reporter, parse_result, raw_url)
 
     caption = build_caption(
         parse_result,
         config=req.config,
         custom_content=req.custom_content,
     )
-    return await handle_plain_result(req, sender, reporter, result, parse_result, caption, raw_url)
+    # 封面预下载在发送锁外做：封面慢不堵同聊天后续作品（发送保序只管发送本身）
+    prepared_covers: dict[str, str] | None = None
+    cover_dir = None
+    if result.processed_list and req.mode == ParseMode.PREVIEW:
+        prepared_covers, cover_dir = await prepare_covers(sender, parse_result, result.processed_list)
+    try:
+        async with send_lock(req.chat_id):
+            return await handle_plain_result(
+                req, sender, reporter, result, parse_result, caption, raw_url,
+                prepared_covers=prepared_covers,
+            )
+    finally:
+        if cover_dir is not None:
+            cover_dir.cleanup()
 
 
 async def handle_rich_text(
@@ -213,6 +229,7 @@ async def handle_plain_result(
     parse_result: object,
     caption: str,
     raw_url: str,
+    prepared_covers: dict[str, str] | None = None,
 ) -> bool:
     """普通（非富文本）结果：GIF 提示 / 纯文本 / RAW / ZIP / 富媒体 / 常规媒体发送。"""
     gif_only = all(isinstance(i, AniRef) for i in to_list(parse_result.media))
@@ -251,7 +268,9 @@ async def handle_plain_result(
     logger.debug(f"开始上传媒体: media_count={len(result.processed_list)}")
     await reporter.report(req.t_("上 传 中..."))
     try:
-        media_cache_entry = await send_media(sender, parse_result, result.processed_list, caption, _t=req.t_)
+        media_cache_entry = await send_media(
+            sender, parse_result, result.processed_list, caption, _t=req.t_, prepared_covers=prepared_covers
+        )
         if media_cache_entry:
             await persistent_cache.set(cache_key_url(raw_url, req), media_cache_entry)
         await reporter.dismiss()

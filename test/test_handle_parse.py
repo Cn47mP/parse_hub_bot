@@ -186,7 +186,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     async def fake_send_zip(sender: Any, result: Any, rep: Any, *, _t: Any, custom_content: str = "") -> None:
         send_calls["zip"].append(result)
 
-    async def fake_send_media(sender: Any, parse_result: Any, processed: Any, caption: str, *, _t: Any) -> Any:
+    async def fake_send_media(sender: Any, parse_result: Any, processed: Any, caption: str, *, _t: Any, **kwargs: Any) -> Any:
         send_calls["media"].append((parse_result, processed, caption))
         return media_entry
 

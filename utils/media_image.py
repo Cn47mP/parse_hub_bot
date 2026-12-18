@@ -111,13 +111,17 @@ class ImageProcessor:
             self.logger(f"长图切割: segments={segments}, seg_h={seg_h}")
             return self._split_image(file_path, seg_h)
 
+    def _img2jpg_sync(self, file_path: Path, output: Path) -> None:
+        with Image.open(file_path) as pil_img:
+            img = pil_img.convert("RGB") if pil_img.mode != "RGB" else pil_img
+            # 最高质量（§15.12）：默认 75 会自降质，用户要求 100。
+            img.save(output, format="JPEG", quality=100)
+
     async def _img2jpg(self, file_path: Path) -> Path:
         output = self.output_dir / file_path.with_suffix(".jpg").name
         try:
-            with Image.open(file_path) as pil_img:
-                img = pil_img.convert("RGB") if pil_img.mode != "RGB" else pil_img
-                # 最高质量（§15.12）：默认 75 会自降质，用户要求 100。
-                img.save(output, format="JPEG", quality=100)
+            # PIL 解码+quality=100 编码是 CPU 活，放线程池不堵事件循环
+            await asyncio.to_thread(self._img2jpg_sync, file_path, output)
         except OSError as e:
             self.logger(f"Pillow 转换失败，尝试 ffmpeg: {e}")
             await run_cmd(

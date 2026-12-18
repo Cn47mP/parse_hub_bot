@@ -80,21 +80,24 @@ def _ref(thumb_url: str | None, width: int = 1080, height: int = 1920) -> Simple
 
 
 def _fake_fetch_factory(sizes: dict, fail_urls: set | None = None, bad_urls: set | None = None):
-    async def fake_fetch_thumb(url: str, out_path: Any) -> str | None:
+    async def fake_fetch_thumb(url: str, out_path: Any, *, aspect: float | None = None, client: Any = None) -> str | None:
+        # 模拟真实 fetch_thumb：下载后按 aspect 一次裁切并压到 thumb 规格
+        from services.media import make_thumb
+
         if fail_urls and url in fail_urls:
             return None
         if bad_urls and url in bad_urls:
             Path(out_path).write_text("not an image")
-            return str(out_path)
+            return make_thumb(Path(out_path), out_path, aspect=aspect)
         w, h = sizes[url]
         _make_jpeg(Path(out_path), w, h)
-        return str(out_path)
+        return make_thumb(Path(out_path), out_path, aspect=aspect)
 
     return fake_fetch_thumb
 
 
 def test_prefetch_covers_keeps_matching_ratio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """封面与视频同比例（偏差 0）：原样保留，不裁切。"""
+    """封面与视频同比例：按比例一次生成 thumb 规格（180x320）。"""
     monkeypatch.setattr(
         "plugins.parse.sender_cover.fetch_thumb",
         _fake_fetch_factory({"https://x/cover.jpg": (540, 960)}),
@@ -103,7 +106,7 @@ def test_prefetch_covers_keeps_matching_ratio(tmp_path: Path, monkeypatch: pytes
 
     assert set(covers) == {"https://x/cover.jpg"}
     with Image.open(covers["https://x/cover.jpg"]) as img:
-        assert img.size == (540, 960)
+        assert img.size == (180, 320)
 
 
 def test_prefetch_covers_crops_close_ratio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -155,14 +158,14 @@ def test_prefetch_covers_skips_missing_and_failed(tmp_path: Path, monkeypatch: p
 
 
 def test_prefetch_covers_keeps_unreadable_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """下载到的文件打不开（非图片）：无法判断比例时保留，交给 TG 处理。"""
+    """下载到的文件打不开（非图片）：生成 thumb 失败，跳过封面交给 TG 抽首帧。"""
     monkeypatch.setattr(
         "plugins.parse.sender_cover.fetch_thumb",
         _fake_fetch_factory({}, bad_urls={"https://x/bad.jpg"}),
     )
     covers = asyncio.run(_prefetch_covers([_ref("https://x/bad.jpg")], [], tmp_path))
 
-    assert set(covers) == {"https://x/bad.jpg"}
+    assert covers == {}
 
 
 def test_prefetch_covers_missing_video_dims_keeps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

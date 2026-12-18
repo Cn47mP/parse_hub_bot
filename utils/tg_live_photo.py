@@ -42,37 +42,20 @@ else:
 
 
 async def _has_audio_stream(path: str | Path) -> bool:
-    """ffprobe 探测文件是否有音频流。
+    """探测文件是否有音频流，复用 media_probe 的 memo 化 probe_file。
 
-    探测失败（ffprobe 非 0 退出、超时、文件缺失/损坏等）时 fail-open 返回 True，
+    探测失败（ffprobe 无输出/文件缺失损坏）时 fail-open 返回 True，
     避免把带真实音频的视频误判成无音轨。
     """
+    from utils.media_probe import probe_file
+
     try:
-        proc = await asyncio.create_subprocess_exec(
-            _FFPROBE,
-            "-v",
-            "error",
-            "-select_streams",
-            "a",
-            "-show_entries",
-            "stream=index",
-            "-of",
-            "csv=p=0",
-            str(path),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        try:
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return True
-    except OSError:
+        result = await probe_file(Path(path))
+    except Exception:
         return True
-    if proc.returncode != 0:
+    if not result.format_name:
         return True
-    return bool(stdout.decode(errors="ignore").strip())
+    return bool(result.audio_codec)
 
 
 async def _mux_silent_audio(src: str | Path, dst: str | Path) -> bool:
@@ -209,9 +192,12 @@ async def _build_media(
     height: int = 0,
     duration: int = 3,
 ) -> raw.types.InputMediaUploadedPhoto:
-    doc = await _upload_video(client, peer, video, width=width, height=height, duration=duration)
+    doc, photo_file = await asyncio.gather(
+        _upload_video(client, peer, video, width=width, height=height, duration=duration),
+        client.save_file(str(photo)),
+    )
     return raw.types.InputMediaUploadedPhoto(
-        file=await client.save_file(str(photo)),
+        file=photo_file,
         video=doc,
         live_photo=True,
     )
@@ -227,10 +213,14 @@ async def _build_album_media(
     height: int = 0,
     duration: int = 3,
 ) -> raw.types.InputMediaPhoto:
-    photo_ref = await _upload_photo(client, peer, photo)
     if not video:
+        photo_ref = await _upload_photo(client, peer, photo)
         return raw.types.InputMediaPhoto(id=photo_ref)
-    doc = await _upload_video(client, peer, video, width=width, height=height, duration=duration)
+    # 照片与视频段并行上传
+    photo_ref, doc = await asyncio.gather(
+        _upload_photo(client, peer, photo),
+        _upload_video(client, peer, video, width=width, height=height, duration=duration),
+    )
     return raw.types.InputMediaPhoto(id=photo_ref, video=doc, live_photo=True)
 
 
@@ -278,12 +268,20 @@ async def send_live_photos(
         # 相册模式：可混合「普通照片」与「实况照片」；SendMultiMedia 单次最多 10 条，按批发送
         ids = []
         first = True
-        for batch in _batched(items, 10):
-            multi: list[raw.types.InputSingleMedia] = []
-            for photo, video, width, height, duration in batch:
-                media = await _build_album_media(
+        # 相册内并行上传（限 4 路防 FloodWait），gather 保序，相册顺序不变
+        upload_semaphore = asyncio.Semaphore(4)
+
+        async def build_one(item: tuple[Path, Path | None, int, int, int]) -> raw.types.InputMediaPhoto:
+            photo, video, width, height, duration = item
+            async with upload_semaphore:
+                return await _build_album_media(
                     client, peer, photo, video, width=width, height=height, duration=_duration_seconds(duration)
                 )
+
+        for batch in _batched(items, 10):
+            medias = await asyncio.gather(*(build_one(item) for item in batch))
+            multi: list[raw.types.InputSingleMedia] = []
+            for media in medias:
                 multi.append(
                     raw.types.InputSingleMedia(
                         media=media,

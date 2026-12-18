@@ -1,3 +1,4 @@
+import asyncio
 import io
 from dataclasses import dataclass
 from pathlib import Path
@@ -81,13 +82,24 @@ async def fetch_thumb(
     out_path: str | Path,
     *,
     aspect: float | None = None,
+    client: httpx.AsyncClient | None = None,
 ) -> str | None:
-    """下载缩略图并压到 TG thumb 规格, 失败返回 None。aspect 同 make_thumb。"""
+    """下载缩略图并压到 TG thumb 规格, 失败返回 None。aspect 同 make_thumb。
+
+    client 给定时复用连接（多封面并行预下载共享一个客户端）；
+    PIL 处理放线程池不堵事件循环。
+    """
     try:
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+        if client is not None:
             resp = await client.get(url)
             resp.raise_for_status()
-        return make_thumb(resp.content, out_path, aspect=aspect)
+            content = resp.content
+        else:
+            async with httpx.AsyncClient(timeout=15, follow_redirects=True, trust_env=False) as own_client:
+                resp = await own_client.get(url)
+                resp.raise_for_status()
+                content = resp.content
+        return await asyncio.to_thread(make_thumb, content, out_path, aspect=aspect)
     except Exception as e:
         logger.warning(f"缩略图获取失败, 跳过({url}): {e}")
         return None
@@ -139,12 +151,17 @@ async def process_media_files(download_result: DownloadResult, *, slideshow_keep
     )
     media_files = to_list(download_result.media)
     logger.debug(f"开始媒体处理: 文件数={len(media_files)}, output_dir={processed_dir}")
-    processed_list: list[ProcessedMedia] = []
-    for media_file in media_files:
-        # 对于实况图片只处理图片, 不处理视频
-        logger.debug(f"处理文件: {media_file.path}")
-        result = await processor.process(media_file.path)
-        logger.debug(f"处理结果: output_paths={result.output_paths}")
-        processed_list.append(ProcessedMedia(media_file, result.output_paths, result.temp_dir, result.as_photos))
+    # 图集内并行处理（限 3 路防与转码抢 CPU），gather 保序；
+    # 视频转码仍由 TranscodeLimiter 串行，不受影响。
+    semaphore = asyncio.Semaphore(3)
+
+    async def process_one(media_file: AnyMediaFile) -> ProcessedMedia:
+        async with semaphore:
+            logger.debug(f"处理文件: {media_file.path}")
+            result = await processor.process(media_file.path)
+            logger.debug(f"处理结果: output_paths={result.output_paths}")
+            return ProcessedMedia(media_file, result.output_paths, result.temp_dir, result.as_photos)
+
+    processed_list = list(await asyncio.gather(*(process_one(m) for m in media_files)))
     logger.debug(f"媒体处理完成: 处理数={len(processed_list)}")
     return processed_list

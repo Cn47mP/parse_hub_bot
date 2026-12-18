@@ -264,7 +264,7 @@ async def handle_parse(req: ParseRequest) -> bool:
             logger.debug("Pipeline 返回 None, 跳过后续处理")
             return False
 
-        # 发送前释放处理道名额，发送只受发送锁串行约束。
+        # 发送前释放处理道名额；发送锁在 dispatch_result 内获取
+        # （封面预下载在锁外，发送本身仍按聊天串行保序）。
         pipeline.release_lane()
-        async with send_lock(req.chat_id):
-            return await dispatch_result(req, sender, reporter, result, raw_url)
+        return await dispatch_result(req, sender, reporter, result, raw_url)

@@ -69,6 +69,8 @@ class ProbeResult:
     video_height: int = 0
     video_fps: float = 0.0
     audio_codec: str = ""
+    audio_profile: str = ""
+    audio_channels: int = 0
     has_video: bool = False
     raw: str = ""
 
@@ -135,6 +137,8 @@ def _parse_probe_json(raw: str) -> ProbeResult:
                 result.duration = _safe_float(stream.get("duration"))
         elif stream.get("codec_type") == "audio" and not result.audio_codec:
             result.audio_codec = str(stream.get("codec_name") or "").lower()
+            result.audio_profile = str(stream.get("profile") or "")
+            result.audio_channels = _safe_int(stream.get("channels"))
     return result
 
 
@@ -345,3 +349,18 @@ async def _detect_hw_encoder_uncached() -> str | None:
             return enc
         logger.info(f"硬件编码器 {enc} 在 ffmpeg 中存在但本机不可用, 跳过")
     return None
+
+
+def audio_can_copy(result: ProbeResult) -> bool:
+    """音轨能否 -c:a copy 进自动播放 mp4（不重编码）。
+
+    只放行 AAC-LC 且声道数 ≤2：HE-AAC/HE-AACv2（SBR/PS）在部分
+    Telegram 客户端上无声或不自动播放，必须重编码成 AAC-LC；
+    多声道 AAC 同理回退重编码（ffmpeg 默认降混成立体声）。
+    profile 探不到（空）时保守重编码，不赌。
+    """
+    return (
+        result.audio_codec == "aac"
+        and result.audio_profile == "LC"
+        and 0 < result.audio_channels <= 2
+    )

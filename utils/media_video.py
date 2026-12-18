@@ -18,6 +18,8 @@ from pathlib import Path
 
 from utils.media_probe import (
     FFMPEG,
+    audio_can_copy,
+    probe_file,
     detect_hw_encoder,
     get_audio_codec,
     get_container,
@@ -166,7 +168,9 @@ class VideoProcessor:
             FFMPEG, "-i", str(file_path),
             "-vf", f"fps={target_fps}",
             "-c:v", "libx264", "-preset", "fast", "-crf", "18",
-            "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "copy" if audio_can_copy(await probe_file(file_path)) else "aac",
+            "-movflags", "+faststart",
             "-y", str(out),
         ]
         ok = await run_transcode(
@@ -267,13 +271,19 @@ class VideoProcessor:
         out = self.output_dir / (file_path.stem + "_h264.mp4")
         duration = await get_duration(file_path)
         height = await get_video_height(file_path)
-        acodec = await get_audio_codec(file_path)
-        has_audio = bool(acodec)
+        probe = await probe_file(file_path)
+        has_audio = bool(probe.audio_codec)
+        audio_copy = audio_can_copy(probe)
+        if has_audio:
+            self.logger(
+                f"音频: codec={probe.audio_codec} profile={probe.audio_profile!r} "
+                f"channels={probe.audio_channels} copy={audio_copy}"
+            )
 
         hw = await self.get_hw_encoder()
         if hw:
             self.logger(f"h264 转码: {file_path.name} -> {out.name}, duration={duration:.0f}s, encoder=HW:{hw}")
-            cmd = build_hw_transcode_cmd(file_path, out, duration, height, hw, has_audio)
+            cmd = build_hw_transcode_cmd(file_path, out, duration, height, hw, has_audio, audio_copy=audio_copy)
             ok = await run_transcode(
                 cmd, duration, logger=self.logger,
                 limiter=self.transcode_limiter, job_name=file_path.name,
@@ -285,7 +295,7 @@ class VideoProcessor:
             self.logger(f"硬件转码失败，回退软件转码: {file_path.name}")
 
         self.logger(f"h264 转码: {file_path.name} -> {out.name}, duration={duration:.0f}s, encoder=SW:libx264")
-        cmd = build_sw_transcode_cmd(file_path, out, duration, height, has_audio)
+        cmd = build_sw_transcode_cmd(file_path, out, duration, height, has_audio, audio_copy=audio_copy)
         self.logger(
             f"SW 转码策略: preset={cmd[cmd.index('-preset') + 1]}, "
             f"crf={cmd[cmd.index('-crf') + 1]}, scale={'720p' if '-vf' in cmd else 'original'}"
