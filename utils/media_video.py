@@ -190,14 +190,28 @@ class VideoProcessor:
             proc.kill()
             return []
         frames = sorted(frames_dir.glob("*.jpg"))
+        # 相邻帧感知去重：同一张图停留多帧时重编码噪声使文件大小不同，
+        # 按大小去重无效（2026-12-18 实测 27->27）；缩到 16x16 灰度比像素差。
+        from PIL import Image
+
+        def thumb(f: Path) -> list[int] | None:
+            try:
+                with Image.open(f) as img:
+                    return list(img.convert("L").resize((16, 16)).getdata())
+            except Exception:
+                return None
+
         deduped: list[Path] = []
-        prev_size = -1
+        prev: list[int] | None = None
         for f in frames:
-            size = f.stat().st_size
-            if size == prev_size and deduped:
-                continue
+            cur = thumb(f)
+            if cur is not None and prev is not None:
+                diff = sum(abs(a - b) for a, b in zip(cur, prev, strict=True)) / len(cur)
+                if diff < 2.0:
+                    continue
             deduped.append(f)
-            prev_size = size
+            if cur is not None:
+                prev = cur
         self.logger(f"轮播拆图: {len(frames)} 帧 -> 去重后 {len(deduped)} 张")
         return deduped
 
