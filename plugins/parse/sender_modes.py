@@ -54,6 +54,10 @@ async def send_raw(
 
         for processed in result.processed_list:
             file_paths = processed.output_paths or [processed.source.path]
+            if getattr(processed, "as_photos", False):
+                # 轮播拆帧：全部帧图进 document 组（caption 挂第一个）
+                docs.extend(InputMediaDocument(media=str(fp)) for fp in file_paths)
+                continue
             file_path = file_paths[0]
             doc = InputMediaDocument(media=str(file_path))
             if isinstance(processed.source, AniFile):

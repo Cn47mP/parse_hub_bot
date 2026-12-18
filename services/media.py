@@ -14,6 +14,7 @@ from utils.helpers import gather_cancel_others, to_list
 from utils.media_probe import cached_probe, probe_file
 from utils.media_processing_unit import MediaProcessingUnit
 from utils.media_transcode_runner import TranscodeLimiter, set_default_limiter
+from utils.media_video import VideoProcessor
 
 # 转码槽位与分道队列分开限流：固定 1 槽（§15.12，视频道并发 2、转码 1，
 # 图片道与转码完全独立）。进程内所有 MediaProcessingUnit 共用这一个 limiter，
@@ -199,3 +200,29 @@ async def process_media_files(
     processed_list = await gather_cancel_others(*(process_one(m) for m in media_files))
     logger.debug(f"媒体处理完成: 处理数={len(processed_list)}")
     return processed_list
+
+
+async def process_slideshow_only(download_result: DownloadResult) -> list[ProcessedMedia]:
+    """raw 模式的最小处理：只做轮播判定与拆帧，其余原样直通。
+
+    轮播视频（≤5fps）拆成帧图 as_photos，发送层以 document 组发；
+    普通视频/图片/实况不转码不转换，保留原文件。keep_music 时
+    调用方不走这里（保留原视频文件）。
+    """
+    processed_dir = download_result.output_dir.joinpath("processed")
+    processed_dir.mkdir(parents=True, exist_ok=True)
+    processor = VideoProcessor(
+        processed_dir,
+        logger=logger.bind(name="MediaProcessor").info,
+        transcode_limiter=TRANSCODE_LIMITER,
+    )
+    result: list[ProcessedMedia] = []
+    for media_file in to_list(download_result.media):
+        frames = None
+        if isinstance(media_file, VideoFile):
+            frames = await processor.extract_slideshow_frames(Path(media_file.path))
+        if frames:
+            result.append(ProcessedMedia(media_file, frames, None, True))
+        else:
+            result.append(ProcessedMedia(media_file, [Path(media_file.path)]))
+    return result

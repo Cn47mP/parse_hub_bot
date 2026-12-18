@@ -18,7 +18,7 @@ from parsers.fork_xhs import ForkXhsVideoParseResult
 from services import ParseService
 from services.covers import prefetch_covers
 from services.lanes import Lane, classify_lane, lanes
-from services.media import ProcessedMedia, process_media_files
+from services.media import ProcessedMedia, process_media_files, process_slideshow_only
 from services.media import progress as fmt_progress
 from utils.helpers import to_list
 from utils.retry import retry_async
@@ -125,6 +125,7 @@ class ParsePipeline:
         richtext_skip_download: bool = True,
         save_metadata: bool = False,
         slideshow_keep_music: bool = False,
+        slideshow_to_images: bool = True,
         prefetch_covers_enabled: bool = False,
         t: PreLocaleSelector,
     ):
@@ -144,6 +145,7 @@ class ParsePipeline:
         self._richtext_skip_download = richtext_skip_download
         self._save_metadata = save_metadata
         self._slideshow_keep_music = slideshow_keep_music
+        self._slideshow_to_images = slideshow_to_images
         self._prefetch_covers_enabled = prefetch_covers_enabled
         self._cover_task: asyncio.Task[dict[str, str]] | None = None
         self._cover_dir: tempfile.TemporaryDirectory | None = None
@@ -343,7 +345,7 @@ class ParsePipeline:
         """小红书轮播视频笔记：不保留音乐时改走 imageList 原图，不拆帧。"""
         if not isinstance(parse_result, ForkXhsVideoParseResult):
             return parse_result
-        if self._slideshow_keep_music or self._skip_media_processing:
+        if self._slideshow_keep_music or not self._slideshow_to_images:
             return parse_result
         from parsehub.types import ImageParseResult, ImageRef
 
@@ -472,7 +474,19 @@ class ParsePipeline:
         await self._reporter.report(self._t("处 理 中..."))
         if self._skip_media_processing:
             logger.debug(f"流水线完成: download_result={download_result}")
-            processed_list = [ProcessedMedia(i, [Path(i.path)]) for i in to_list(download_result.media)]
+            # raw 不转码，但轮播视频仍转图片（keep_music 时保留原视频）；
+            # zip slideshow_to_images=False，整包保留原文件。
+            if self._slideshow_to_images and not self._slideshow_keep_music:
+                processed_list = await self._step(
+                    "轮播拆图",
+                    lambda: process_slideshow_only(download_result),
+                    cleanup=lambda: shutil.rmtree(download_result.output_dir, ignore_errors=True),
+                    timeout=MEDIA_STEP_TIMEOUT,
+                )
+                if processed_list is None:
+                    return None
+            else:
+                processed_list = [ProcessedMedia(i, [Path(i.path)]) for i in to_list(download_result.media)]
             return await self._result_with_covers(
                 parse_result, source_parse_result, download_result, processed_list
             )

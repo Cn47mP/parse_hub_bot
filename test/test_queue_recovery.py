@@ -33,7 +33,7 @@ def _req(msg: FakeMsg, url: str, **kwargs: Any) -> ParseRequest:
         cli=cast(Any, None),
         msg=cast(Any, msg),
         url=url,
-        mode=ParseMode.PREVIEW,
+        mode=kwargs.pop("mode", ParseMode.PREVIEW),
         config=SettingsConfig(),
         t_=cast(Any, lambda s: s),
         delete_share_url_msg=True,
@@ -156,3 +156,67 @@ def test_recover_reenqueues_and_filters_done_and_missing(monkeypatch: Any) -> No
     assert q2.pending == 1
     # 残行与原消息已删的行被清掉，只剩重新入队的那条。
     assert asyncio.run(_pending_urls(maker)) == [urls[1]]
+
+
+def test_stopping_interrupted_task_keeps_pending_row(monkeypatch: Any) -> None:
+    """部署重启打断上传：任务以失败返回时不能删 pending 行，
+    否则重启后 recover 无行可恢复（zip 上传被打断实测）。"""
+    maker = _install_memory_db(monkeypatch)
+    q = _started_queue()
+    msg = FakeMsg()
+    req = _req(msg, "https://example.com/zip1", mode=ParseMode.ZIP)
+    asyncio.run(q.submit([req]))
+    assert asyncio.run(_pending_urls(maker)) == [req.url]
+
+    import plugins.parse.handlers as handlers
+
+    async def interrupted(r: ParseRequest) -> bool:
+        return False  # 上传被停机打断，表现为普通失败
+
+    monkeypatch.setattr(handlers, "_handle_parse_request", interrupted)
+    q._stopping = True
+    asyncio.run(q._run_one(req))
+    # 行保留：下次启动 recover 能整任务重跑（含 zip 模式）
+    assert asyncio.run(_pending_urls(maker)) == [req.url]
+    assert dedupe_key(req) not in q._done_urls
+
+
+def test_stopping_succeeded_task_records_done(monkeypatch: Any) -> None:
+    """停机前已成功的任务照常记 done 删行，重启不重复发送。"""
+    maker = _install_memory_db(monkeypatch)
+    q = _started_queue()
+    msg = FakeMsg()
+    req = _req(msg, "https://example.com/zip2", mode=ParseMode.ZIP)
+    asyncio.run(q.submit([req]))
+
+    import plugins.parse.handlers as handlers
+
+    async def done(r: ParseRequest) -> bool:
+        return True
+
+    monkeypatch.setattr(handlers, "_handle_parse_request", done)
+    q._stopping = True
+    asyncio.run(q._run_one(req))
+    assert asyncio.run(_pending_urls(maker)) == []
+    assert dedupe_key(req) in q._done_urls
+
+
+def test_cancelled_task_keeps_pending_row(monkeypatch: Any) -> None:
+    maker = _install_memory_db(monkeypatch)
+    q = _started_queue()
+    msg = FakeMsg()
+    req = _req(msg, "https://example.com/raw1", mode=ParseMode.RAW)
+    asyncio.run(q.submit([req]))
+
+    import plugins.parse.handlers as handlers
+
+    async def cancelled(r: ParseRequest) -> bool:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(handlers, "_handle_parse_request", cancelled)
+    q._stopping = True
+    try:
+        asyncio.run(q._run_one(req))
+    except asyncio.CancelledError:
+        pass
+    assert asyncio.run(_pending_urls(maker)) == [req.url]

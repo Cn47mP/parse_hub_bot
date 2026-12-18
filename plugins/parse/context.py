@@ -39,6 +39,8 @@ class ParseOptions:
     singleflight: bool
     save_metadata: bool
     gif_only_skip_download_count_threshold: int
+    # 轮播视频转图片：预览/raw 转（raw 以文件组发），zip 保留原视频打包
+    slideshow_to_images: bool = True
 
     @classmethod
     def from_mode(cls, mode: ParseMode, *, bypass_cache: bool) -> ParseOptions:
@@ -58,6 +60,7 @@ class ParseOptions:
                     singleflight=False,
                     save_metadata=True,
                     gif_only_skip_download_count_threshold=0,
+                    slideshow_to_images=False,
                 )
             case ParseMode.PREVIEW:
                 return cls(

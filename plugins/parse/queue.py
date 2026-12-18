@@ -581,6 +581,15 @@ class ParseQueue:
         current = asyncio.current_task()
         if current is not None:
             self._running.discard(current)
+        if self._stopping and not succeeded:
+            # 停机打断（部署重启时上传/处理中）：失败多半是被打断而非
+            # 真失败。不能记结果删 pending 行，否则重启后 recover
+            # 无行可恢复、任务直接丢（zip 上传被重启打断实测）。
+            # 保留行，下次启动整任务重跑；已成功部分靠 done 集合防重
+            # （成功才写 done），部分发送成功则整任务重跑（at-least-once）。
+            self._pending_urls.discard(dedupe_key(req))
+            logger.info(f"停机打断未完成任务, 保留待处理记录待重启恢复: url={req.url}, mode={req.mode}")
+            return
         await self._record_result(req, succeeded=succeeded)
         await self._settle_message(req, succeeded=succeeded)
 

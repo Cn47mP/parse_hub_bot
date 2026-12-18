@@ -167,6 +167,16 @@ class VideoProcessor:
                     self.logger(f"删除中间文件: {p}")
                     os.remove(p)
 
+    async def extract_slideshow_frames(self, file_path: Path) -> list[Path] | None:
+        """轮播判定+拆帧（raw 模式只做这一步，不转码）：≤5fps 返回
+        去重后帧图；非轮播或拆帧失败返回 None（调用方保留原视频）。"""
+        fps = await get_video_fps(file_path)
+        if not (0 < fps <= 5):
+            return None
+        self.logger(f"轮播视频 fps={fps:g}, 拆图: {file_path.name}")
+        frames = await self._extract_frames(file_path)
+        return frames or None
+
     async def _pad_fps(self, file_path: Path, target_fps: int = 30) -> Path:
         """轮播视频补帧转码到 target_fps，保留音轨；失败回退原文件。"""
         out = self.output_dir / (file_path.stem + "_fps.mp4")

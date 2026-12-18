@@ -130,6 +130,7 @@ async def run_pipeline(
         parse_result=cached_parse_result,
         singleflight=options.singleflight,
         skip_media_processing=options.skip_media_processing,
+        slideshow_to_images=getattr(options, "slideshow_to_images", True),
         gif_only_skip_download_count_threshold=options.gif_only_skip_download_count_threshold,
         save_metadata=options.save_metadata,
         slideshow_keep_music=getattr(getattr(req, "config", None), "slideshow_keep_music", False),
