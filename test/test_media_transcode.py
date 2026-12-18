@@ -74,6 +74,8 @@ def _mpu(tmp_path: Path, **kwargs) -> MediaProcessingUnit:
         (1800, 1080, True, "veryfast", "26", False),  # 边界 1800s 仍 veryfast
         (1801, 1080, True, "ultrafast", "28", True),  # >1800s 且 >720p：降到 720p
         (1801, 480, True, "ultrafast", "28", False),  # 已是低分辨率：不缩放
+        (10, 2160, True, "fast", "18", False),  # >1080 高：preset 封顶 fast，CRF 不变
+        (45, 1920, True, "fast", "20", False),  # medium 档同样封顶
     ],
 )
 def test_sw_transcode_tiers(duration, height, has_audio, preset, crf, scale) -> None:
