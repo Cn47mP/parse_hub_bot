@@ -13,7 +13,6 @@ import json
 import os
 import subprocess
 from pathlib import Path
-from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import SecretStr
@@ -255,7 +254,7 @@ def test_select_dash_pair_returns_none_when_nothing_reachable():
     pair = select_dash_pair(
         _dash_playurl()["data"]["dash"]["video"],
         _dash_playurl()["data"]["dash"]["audio"],
-        {url: 0 for url in _dash_sizes()},
+        dict.fromkeys(_dash_sizes(), 0),
     )
     assert pair is None
 
@@ -412,6 +411,7 @@ def test_download_range_file_assembles_chunks(monkeypatch, tmp_path):
 
 def test_download_range_file_fails_when_probe_fails(monkeypatch, tmp_path):
     from parsehub.errors import DownloadError
+
     from parsers.fork_bilibili import _download_range_file
 
     fake = _FakeRangeClient(b"x" * 100, fail_probe=True)
@@ -423,6 +423,7 @@ def test_download_range_file_fails_when_probe_fails(monkeypatch, tmp_path):
 
 def test_download_range_file_fails_on_short_chunk(monkeypatch, tmp_path):
     from parsehub.errors import DownloadError
+
     from parsers.fork_bilibili import _download_range_file
 
     fake = _FakeRangeClient(bytes(range(256)) * 4, short_chunk=True)
@@ -604,8 +605,8 @@ def test_do_download_merge_failure_raises(monkeypatch, tmp_path):
     async def boom_super(*args, **kwargs):
         raise AssertionError("全是 DASH 轨时不该走上游下载")
 
-    from parsehub.parsers.parser.bilibili import BiliVideoParseResult
     from parsehub.errors import DownloadError
+    from parsehub.parsers.parser.bilibili import BiliVideoParseResult
 
     monkeypatch.setattr(BiliVideoParseResult, "_do_download", boom_super)
     monkeypatch.setattr("parsers.fork_bilibili._download_range_file", fake_range_download)

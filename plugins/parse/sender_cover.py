@@ -69,7 +69,7 @@ async def _prefetch_covers(
         )
 
     covers: dict[str, str] = {}
-    for (idx, url, aspect), local in zip(jobs, results):
+    for (_idx, url, aspect), local in zip(jobs, results, strict=True):
         if not local:
             logger.warning(f"封面下载失败, 该视频改用 TG 自动抽取首帧: {url}")
             continue

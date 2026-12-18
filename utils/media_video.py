@@ -20,7 +20,6 @@ from utils.helpers import run_subprocess
 from utils.media_probe import (
     FFMPEG,
     audio_can_copy,
-    probe_file,
     detect_hw_encoder,
     get_audio_codec,
     get_container,
@@ -29,14 +28,15 @@ from utils.media_probe import (
     get_video_fps,
     get_video_height,
     is_faststart,
+    probe_file,
 )
 from utils.media_transcode_runner import (
     Executor,
     TranscodeLimiter,
     get_default_limiter,
-    remux_to_mp4 as _runner_remux_to_mp4,
     run_transcode,
 )
+from utils.media_transcode_runner import remux_to_mp4 as _runner_remux_to_mp4
 from utils.media_transcode_strategy import (
     build_hw_transcode_cmd,
     build_sw_transcode_cmd,
@@ -160,7 +160,8 @@ class VideoProcessor:
             return result
         finally:
             # 清理中间产物：删除不在最终 output_paths 里的（分割后源不再被发送）
-            final_paths = set(locals().get("result").output_paths) if "result" in locals() and locals().get("result") else set()
+            _result = locals().get("result")
+            final_paths = set(_result.output_paths) if _result else set()
             for p in intermediates:
                 if p not in final_paths and p.exists():
                     self.logger(f"删除中间文件: {p}")

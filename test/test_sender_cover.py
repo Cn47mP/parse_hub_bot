@@ -3,11 +3,10 @@
 # cache 的 safe_cover_file_id（防 Thumbnail 当 Photo 传）。
 # 用假消息隔离 Telegram；封面下载用假 fetch_thumb + 真实 PIL 图片。
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-
-import asyncio
 
 import pytest
 from PIL import Image

@@ -10,8 +10,8 @@ import pytest
 from parsehub.types import DownloadResult, ImageFile
 
 from parsers.fork_bilibili import _download_range_file, _try_dash_select
-from plugins.parse.lanes import DOWNLOAD_CONCURRENCY, PARSE_CONCURRENCY, lanes
 from services.cache import CACHE_POLICY_VERSION, CacheEntry, CacheParseResult, PersistentCache
+from services.lanes import DOWNLOAD_CONCURRENCY, PARSE_CONCURRENCY, lanes
 from services.media import process_media_files
 from utils.media_probe import ProbeResult, audio_can_copy
 from utils.media_transcode_strategy import build_hw_transcode_cmd, build_sw_transcode_cmd

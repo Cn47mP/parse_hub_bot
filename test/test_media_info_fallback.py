@@ -3,7 +3,6 @@
 # resolve_media_info 应回退到解析结果里的源信息，而不是炸掉。
 from pathlib import Path
 
-import pytest
 from parsehub.types import VideoFile
 
 from services.media import ProcessedMedia, resolve_media_info

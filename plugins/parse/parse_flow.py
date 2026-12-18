@@ -17,7 +17,6 @@ from log import logger
 from plugins.helpers import build_caption, create_richtext_telegraph, format_label
 from plugins.parse.context import GIF_ONLY_SKIP_DOWNLOAD_COUNT_THRESHOLD, ParseOptions, ParseRequest
 from plugins.parse.rich import build_rich_media_blocks, is_rich_media_result, rich_caption_blocks
-from plugins.parse.lanes import send_lock
 from plugins.parse.sender import (
     MessageSender,
     build_gif_button,
@@ -31,6 +30,7 @@ from plugins.parse.sender import (
 from repo.settings import ParseMode
 from services import CacheEntry, CacheParseResult, ParsePipeline, ParseService
 from services.cache import parse_cache, persistent_cache
+from services.lanes import send_lock
 from utils.helpers import PartialSendError, to_list
 from utils.rate_limit import ParseRateLimitExceeded
 

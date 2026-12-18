@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from parsehub.types import AniRef, ImageRef, LivePhotoRef, VideoRef
 from PIL import Image
 
-from plugins.parse.lanes import Lane, classify_lane, lanes, send_lock
+from services.lanes import Lane, classify_lane, lanes, send_lock
 from utils.media_image import ImageProcessor
 
 

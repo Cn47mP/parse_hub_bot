@@ -1,5 +1,5 @@
-from pathlib import Path
 import os
+from pathlib import Path
 from typing import Annotated, Any
 
 from dotenv import load_dotenv
@@ -50,10 +50,8 @@ class BotSettings(BaseSettings):
         description="白名单用户 ID, 逗号分隔; 完全来自 .env",
     )
     cache_max_entries: int = Field(default=30000, ge=0, description="缓存最大条数, 0 为不限制")
-    max_concurrent_downloads: int = Field(
-        default=8, ge=1,
-        description="最大并发处理条数(同时下载/转码/上传), 限制 downloads 磁盘峰值",
-    )
+    # 注：MAX_CONCURRENT_DOWNLOADS 已删除（审计第四批 #26，分道后失效）；
+    # model_config extra="ignore"，.env 里残留该项不会报错。
     # 分道并发（§15.12）：图片/实况/动图与视频独立，视频堵不占图片名额。
     image_lane_concurrency: int = Field(
         default=6, ge=1,

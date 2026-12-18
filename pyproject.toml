@@ -46,16 +46,23 @@ ignore = [
     "C901", # 函数复杂度过高
 ]
 
+[tool.ruff.lint.per-file-ignores]
+# 测试与迁移文件长行多为数据/断言，折行反而难读
+"test/**" = ["E501", "E402"]
+"alembic/**" = ["E501"]
+
 [dependency-groups]
 dev = [
     "easy-ai18n[builder]>=1.2.1",
     "mypy>=2.1.0",
     "pytest>=9.1.1",
+    "pytest-cov>=6.0",
+    "ruff>=0.14",
 ]
 
 [tool.mypy]
 python_version = "3.12"
-files = ["./"]
+files = ["parsers", "services", "plugins", "utils", "core", "repo", "db"]
 ignore_missing_imports = true
 warn_return_any = true
 warn_unused_ignores = true

@@ -6,9 +6,10 @@ from pyrogram.enums import ButtonStyle
 from pyrogram.types import InlineKeyboardButton as Ikb
 from pyrogram.types import InlineKeyboardMarkup as Ikm
 
-from plugins.settings.models import BOOL_SWITCHES, CfgAction, CfgCQData, CfgPage, PARSE_MODE_COMMANDS, SettingsViewModel
+from plugins.settings.models import BOOL_SWITCHES, PARSE_MODE_COMMANDS, CfgAction, CfgCQData, CfgPage, SettingsViewModel
 from plugins.settings.render import cfg_page_label, reply_bool_style
 from plugins.settings.target import cfg_callback_data
+from repo.settings import ParseMode
 from services import ChannelSettingsTarget
 
 # cfg_page_label / reply_bool_style 的单一来源在 plugins.settings.render,

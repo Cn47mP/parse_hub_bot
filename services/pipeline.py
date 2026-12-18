@@ -12,10 +12,13 @@ from parsehub.types import AniRef, AnyParseResult, PostType, ProgressUnit
 
 from core import bs, pl_cfg
 from log import logger
+from parsers.fork_xhs import ForkXhsVideoParseResult
 from services import ParseService
+from services.lanes import Lane, classify_lane, lanes
 from services.media import ProcessedMedia, process_media_files
 from services.media import progress as fmt_progress
 from utils.helpers import to_list
+from utils.retry import retry_async
 
 logger = logger.bind(name="Pipeline")
 
@@ -133,7 +136,7 @@ class ParsePipeline:
         self._t = t
         self._result: PipelineResult | None = None
         self._owns_inflight = False
-        self._lane: object | None = None  # 已占用的处理道（plugins.parse.lanes.Lane）
+        self._lane: Lane | None = None  # 已占用的处理道
 
     def __enter__(self) -> "ParsePipeline":
         return self
@@ -172,9 +175,7 @@ class ParsePipeline:
     def release_lane(self) -> None:
         """释放处理道名额（发送前调用，发送由发送锁串行，不占道）。"""
         if self._lane is not None:
-            from plugins.parse.lanes import lanes
-
-            lanes.release(self._lane)  # type: ignore[arg-type]
+            lanes.release(self._lane)
             self._lane = None
 
     async def run(self) -> PipelineResult | None:
@@ -229,83 +230,90 @@ class ParsePipeline:
             raise
 
     async def _execute(self) -> PipelineResult | None:
-        """实际执行流水线逻辑"""
+        """实际执行流水线：解析 → 轮播转换 → 跳过判定 → 下载 → 占道 → 处理。"""
         logger.debug(f"流水线启动: url={self._url}, has_cached_result={self._parse_result is not None}")
         ps = ParseService()
-        # ── 1. 解析 ──
+        parse_result = await self._parse_step(ps)
+        if parse_result is None:
+            return None
+        source_parse_result = parse_result
+        parse_result = self._maybe_convert_slideshow(parse_result)
+
+        if self._should_skip_download(parse_result):
+            return PipelineResult(parse_result=parse_result, source_parse_result=source_parse_result)
+
+        download_result = await self._download_step(ps, parse_result)
+        if download_result is None:
+            return None
+        return await self._process_step(parse_result, source_parse_result, download_result)
+
+    async def _parse_step(self, ps: ParseService) -> AnyParseResult | None:
         if self._parse_result:
             logger.debug("使用缓存的解析结果")
-            parse_result = self._parse_result
-        else:
-            await self._reporter.report(self._t("解 析 中..."))
+            return self._parse_result
+        await self._reporter.report(self._t("解 析 中..."))
 
-            async def do_parse() -> AnyParseResult:
-                from plugins.parse.lanes import lanes
+        async def do_parse() -> AnyParseResult:
+            async with lanes.parse_slot():
+                return await ps.parse(self._url)
 
-                async with lanes.parse_slot():
-                    return await ps.parse(self._url)
+        return await self._step("解析", do_parse, timeout=PARSE_STEP_TIMEOUT)
 
-            parse_result = await self._step("解析", do_parse, timeout=PARSE_STEP_TIMEOUT)
-            if parse_result is None:
-                return None
+    def _maybe_convert_slideshow(self, parse_result: AnyParseResult) -> AnyParseResult:
+        """小红书轮播视频笔记：不保留音乐时改走 imageList 原图，不拆帧。"""
+        if not isinstance(parse_result, ForkXhsVideoParseResult):
+            return parse_result
+        if self._slideshow_keep_music or self._skip_media_processing:
+            return parse_result
+        from parsehub.types import ImageParseResult, ImageRef
 
-        source_parse_result = parse_result
-        # 小红书轮播视频笔记：不保留音乐时改走 imageList 原图，不拆帧
-        slideshow_urls = getattr(parse_result, "slideshow_image_urls", None)
-        if slideshow_urls and not self._slideshow_keep_music and not self._skip_media_processing:
-            from parsehub.types import ImageParseResult, ImageRef
+        urls = parse_result.slideshow_image_urls
+        logger.debug(f"轮播视频改走原图: {len(urls)} 张")
+        converted = ImageParseResult(
+            photo=[ImageRef(url=u, ext="jpg") for u in urls],
+            title=parse_result.title,
+            content=parse_result.content,
+        )
+        converted.raw_url = parse_result.raw_url
+        converted.platform = parse_result.platform
+        return converted
 
-            logger.debug(f"轮播视频改走原图: {len(slideshow_urls)} 张")
-            converted = ImageParseResult(
-                photo=[ImageRef(url=u, ext="jpg") for u in slideshow_urls],
-                title=parse_result.title,
-                content=parse_result.content,
-            )
-            converted.raw_url = parse_result.raw_url
-            converted.platform = parse_result.platform
-            parse_result = converted
-
+    def _should_skip_download(self, parse_result: AnyParseResult) -> bool:
         if self._richtext_skip_download and parse_result.type == PostType.RICHTEXT:
             logger.debug("富文本跳过下载")
-            return PipelineResult(parse_result=parse_result, source_parse_result=source_parse_result)
-
-        if self._skip_download_threshold and len(to_list(parse_result.media)) > self._skip_download_threshold:
-            logger.debug(
-                f"媒体数量({len(to_list(parse_result.media))})大于设定值({self._skip_download_threshold}), 跳过下载"
-            )
-            return PipelineResult(parse_result=parse_result, source_parse_result=source_parse_result)
-
+            return True
+        media_count = len(to_list(parse_result.media))
+        if self._skip_download_threshold and media_count > self._skip_download_threshold:
+            logger.debug(f"媒体数量({media_count})大于设定值({self._skip_download_threshold}), 跳过下载")
+            return True
         gif_count = len([i for i in to_list(parse_result.media) if isinstance(i, AniRef)])
         if (
             self._gif_only_skip_download_count_threshold
             and gif_count > self._gif_only_skip_download_count_threshold
-            and gif_count == len(to_list(parse_result.media))
+            and gif_count == media_count
         ):
             logger.debug(f"GIF ({gif_count})大于设定值({self._gif_only_skip_download_count_threshold}), 跳过下载")
-            return PipelineResult(parse_result=parse_result, source_parse_result=source_parse_result)
+            return True
+        return False
 
-        # ── 2. 下载（占道之前，单独限并发）：下载与转码流水线化，
-        # 一个转码一个等槽时第三个视频也能先下载，网络不闲置 ──
-        from plugins.parse.lanes import classify_lane, lanes
-
-        lane = classify_lane(parse_result)
+    async def _download_step(
+        self, ps: ParseService, parse_result: AnyParseResult
+    ) -> DownloadResult | None:
+        """下载（占道之前，单独限并发）：下载与转码流水线化，
+        一个转码一个等槽时第三个视频也能先下载，网络不闲置。"""
         await self._reporter.report(self._t("下 载 中..."))
-        p = ps.get_platform_or_none(self._url)
+        platform = ps.get_platform_or_none(self._url)
         progress_cb = PipelineProgressCallback(self._reporter, _t=self._t)
 
-        async def fn() -> DownloadResult:
-            async with lanes.download_slot():
-                return await download_once()
-
         async def download_once() -> DownloadResult:
-            proxy = pl_cfg.roll_downloader_proxy(p.id)
+            proxy = pl_cfg.roll_downloader_proxy(platform.id)
             logger.debug(f"使用配置: proxy={proxy}")
             # 小红书纯图片：并行 + 单图重试（CDN 并行会连接重置，上游全有全无）
             from parsehub.types import ImageParseResult, ImageRef
 
             media_refs = to_list(parse_result.media)
             if (
-                p.id == "xhs"
+                platform.id == "xhs"
                 and isinstance(parse_result, ImageParseResult)
                 and media_refs
                 and all(isinstance(m, ImageRef) for m in media_refs)
@@ -323,12 +331,11 @@ class ParsePipeline:
                 save_metadata=self._save_metadata,
             )
 
-        download_result = await self._step(
-            "下载",
-            lambda: fn(),
-            timeout=60 * 30,  # 30分钟
-            retries=2,
-        )
+        async def fn() -> DownloadResult:
+            async with lanes.download_slot():
+                return await download_once()
+
+        download_result = await self._step("下载", fn, timeout=60 * 30, retries=2)
         if download_result is None:
             return None
         logger.debug(f"下载完成: output_dir={download_result.output_dir}")
@@ -344,8 +351,16 @@ class ParsePipeline:
                 self._t("下载"), ValueError(f"下载内容过大: {total_size / 1024**3:.1f}GB")
             )
             return None
+        return download_result
 
-        # ── 2.5 分道：下载完才占道，占道只管处理段 ──
+    async def _process_step(
+        self,
+        parse_result: AnyParseResult,
+        source_parse_result: AnyParseResult,
+        download_result: DownloadResult,
+    ) -> PipelineResult | None:
+        # 分道：下载完才占道，占道只管处理段
+        lane = classify_lane(parse_result)
         try:
             await lanes.acquire(lane)
         except BaseException:
@@ -354,7 +369,6 @@ class ParsePipeline:
         self._lane = lane
         logger.debug(f"进入{lane.value}道: url={self._url}")
 
-        # ── 3. 媒体处理 ──
         await self._reporter.report(self._t("处 理 中..."))
         if self._skip_media_processing:
             logger.debug(f"流水线完成: download_result={download_result}")
@@ -365,16 +379,14 @@ class ParsePipeline:
                 output_dir=download_result.output_dir,
                 source_parse_result=source_parse_result,
             )
-        maybe_processed_list = await self._step(
+        processed_list = await self._step(
             "媒体处理",
             lambda: process_media_files(download_result, slideshow_keep_music=self._slideshow_keep_music),
             cleanup=lambda: shutil.rmtree(download_result.output_dir, ignore_errors=True),
             timeout=MEDIA_STEP_TIMEOUT,
         )
-        if maybe_processed_list is None:
+        if processed_list is None:
             return None
-        processed_list = maybe_processed_list
-
         logger.debug(f"流水线完成: processed_count={len(processed_list)}")
         return PipelineResult(
             parse_result=parse_result,
@@ -392,35 +404,33 @@ class ParsePipeline:
         retries: int = 0,
         retry_delay: float = 1,
     ) -> T | None:
-        """执行单个步骤，失败时统一处理"""
-        max_attempts = retries + 1
-        for attempt in range(1, max_attempts + 1):
-            logger.debug(f"执行步骤: [{stage}] attempt={attempt}/{max_attempts}")
-            try:
-                coro = action()
-                if timeout is not None:
-                    return await asyncio.wait_for(coro, timeout=timeout)
-                return await coro
-            except TimeoutError as e:
-                error = TimeoutError(f"[{stage}] 超时 (>{timeout}s)") if timeout is not None else e
-                logger.error(str(error))
-                if attempt < max_attempts:
-                    logger.warning(f"[{stage}] 将在 {retry_delay}s 后重试 ({attempt}/{retries})")
-                    await asyncio.sleep(retry_delay)
-                    continue
-                await self._reporter.report_error(stage, error)
-                if cleanup:
-                    cleanup()
-                return None
-            except Exception as e:
-                logger.exception(e)
+        """执行单个步骤，失败时统一处理（重试走 utils.retry.retry_async）。"""
+
+        async def attempt() -> T:
+            if timeout is not None:
+                return await asyncio.wait_for(action(), timeout=timeout)
+            return await action()
+
+        def on_retry(attempt_no: int, error: Exception) -> None:
+            if isinstance(error, TimeoutError) and timeout is not None:
+                logger.error(f"[{stage}] 超时 (>{timeout}s)")
+            else:
+                logger.exception(error)
                 logger.error(f"[{stage}] 失败, 以上为错误信息")
-                if attempt < max_attempts:
-                    logger.warning(f"[{stage}] 将在 {retry_delay}s 后重试 ({attempt}/{retries})")
-                    await asyncio.sleep(retry_delay)
-                    continue
-                await self._reporter.report_error(stage, e)
-                if cleanup:
-                    cleanup()
-                return None
+            logger.warning(f"[{stage}] 将在 {retry_delay}s 后重试 ({attempt_no}/{retries})")
+
+        try:
+            return await retry_async(
+                attempt, attempts=retries + 1, delay=retry_delay, on_retry=on_retry
+            )
+        except TimeoutError as e:
+            error = TimeoutError(f"[{stage}] 超时 (>{timeout}s)") if timeout is not None else e
+            logger.error(str(error))
+            await self._reporter.report_error(stage, error)
+        except Exception as e:
+            logger.exception(e)
+            logger.error(f"[{stage}] 失败, 以上为错误信息")
+            await self._reporter.report_error(stage, e)
+        if cleanup:
+            cleanup()
         return None

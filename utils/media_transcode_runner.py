@@ -1,17 +1,15 @@
 """转码执行 — 运行 ffmpeg 转码命令，并做转码槽位的并发隔离。
 
-背景（生产实测 2026-12-10）：解析队列 worker 数 = bs.max_concurrent_downloads，
-每个 worker 从解析、下载、转码到上传全程跑完一条请求。转码本身是异步子进程，
-不阻塞事件循环，但会占住整个 worker；2 个长 4K 60fps HEVC→H.264 软件转码
+背景（生产实测 2026-12-10）：转码本身是异步子进程，不阻塞事件循环，
+但会占满 CPU；2 个长 4K 60fps HEVC→H.264 软件转码
 各跑 15–20 分钟、占满 8 核时，队列里后面的消息长时间得不到任何回复。
 
 隔离设计：
 - TranscodeLimiter：进程内共享的转码槽位信号量，与解析/下载队列分开限流。
   所有 MediaProcessingUnit 实例默认共用同一个 limiter（见 get_default_limiter），
   每个实例单独建 limiter 起不到限流作用。
-- 槽位数默认 2（与生产实测的并行转码数一致）；生产调用方 services/media.py
-  按 max(1, max_concurrent_downloads - 1) 配，至少留 1 个 worker 不跑转码，
-  保证非转码消息（解析/下载/上传/队列控制）始终有人响应。
+- 槽位数默认 1（与生产 services/media.py 的 TRANSCODE_LIMITER 一致，
+  分道后视频道并发 2、转码槽 1，图片道不受转码堵塞）。
 - 进度可见性：limiter.status() 快照（槽位占用、排队数、在跑任务的文件名/
   源时长/已跑秒数）+ 开始/排队/完成日志；/queuestatus 经 ParseQueue.status()
   一并返回（见 plugins/parse/queue.py）。
@@ -30,8 +28,8 @@ from pathlib import Path
 from utils.helpers import run_subprocess
 from utils.media_probe import FFMPEG, get_audio_codec
 
-# 默认转码槽位数：与生产实测的并行转码数一致。
-DEFAULT_TRANSCODE_SLOTS = 2
+# 默认转码槽位数：与生产一致（services/media.py 固定 1 槽）。
+DEFAULT_TRANSCODE_SLOTS = 1
 
 # 单次转码超时绝对上限（秒）：再长的视频也不许占死转码槽超过 3 小时。
 TRANSCODE_TIMEOUT_CAP = 3 * 3600

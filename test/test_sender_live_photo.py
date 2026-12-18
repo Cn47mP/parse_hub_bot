@@ -9,7 +9,6 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from PIL import Image
 from parsehub.types import (
     ImageFile,
     ImageParseResult,
@@ -20,6 +19,7 @@ from parsehub.types import (
     VideoParseResult,
     VideoRef,
 )
+from PIL import Image
 
 from plugins.parse.sender import MessageSender, build_live_photo_items, send_media
 from repo.settings import SettingsConfig

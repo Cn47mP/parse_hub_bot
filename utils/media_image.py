@@ -14,9 +14,9 @@ from haishoku.haishoku import Haishoku
 from PIL import Image, ImageOps
 from PIL.Image import Resampling
 
+from utils.helpers import run_cmd
 from utils.media_probe import FFMPEG, FFPROBE
 from utils.media_types import MediaProcessResult
-from utils.helpers import run_cmd
 
 
 class ImageProcessor:

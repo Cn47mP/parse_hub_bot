@@ -17,7 +17,6 @@ from plugins.filters import (
 )
 from plugins.helpers import format_label
 from plugins.parse.context import ParseOptions, ParseRequest
-from plugins.parse.lanes import send_lock
 from plugins.parse.parse_flow import (
     dispatch_result,
     report_rate_limit,
@@ -31,6 +30,7 @@ from plugins.parse.sender import MessageSender
 from repo.settings import ParseMode
 from services import ParseService, SettingsService, UserService
 from services.cache import parse_cache
+from services.lanes import send_lock
 from services.parser import is_blacklisted_url
 from utils.helpers import with_request_id
 from utils.rate_limit import ParseRateLimitExceeded, parse_rate_limit

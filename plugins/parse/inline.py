@@ -11,7 +11,7 @@ from parsehub.types import (
     RichTextParseResult,
     VideoRef,
 )
-from pyrogram import Client, filters
+from pyrogram import Client
 from pyrogram.types import (
     ChosenInlineResult,
     InlineQuery,

@@ -9,7 +9,6 @@
 
 import asyncio
 from copy import deepcopy
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -29,7 +28,6 @@ from services.parser import (
     normalize_parse_result,
     sanitize_share_text,
 )
-
 
 # --- 抖音 -------------------------------------------------------------------
 

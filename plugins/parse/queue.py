@@ -105,7 +105,7 @@ class ParseQueue:
         await self._load_done_urls()
         self._stopping = False
         self._resume_event.set()
-        from plugins.parse.lanes import lanes
+        from services.lanes import lanes
 
         lanes.init()
         self._dispatcher = asyncio.ensure_future(self._dispatch_loop())
@@ -266,7 +266,8 @@ class ParseQueue:
                     self._message_done.setdefault(key, set()).add(req.url)
                 if req.delete_share_url_msg:
                     logger.info(
-                        f"分享链接消息删除推迟到该链接全部任务结束: chat_id={req.chat_id}, msg_id={req.msg.id}, 剩余阶段={left}"
+                        f"分享链接消息删除推迟到该链接全部任务结束: "
+                        f"chat_id={req.chat_id}, msg_id={req.msg.id}, 剩余阶段={left}"
                     )
                 return
             stages.pop(req.url, None)
@@ -277,7 +278,7 @@ class ParseQueue:
         if key not in self._message_seen:
             # 本队列未登记的消息：保持旧行为，单链接成功即删除。
             if succeeded:
-                await self._delete_share_message(req, log_extra=f", 链接数=1")
+                await self._delete_share_message(req, log_extra=", 链接数=1")
             return
         if path in self._message_decided:
             self._message_done.pop(key, None)
@@ -291,7 +292,8 @@ class ParseQueue:
         self._message_seen.discard(key)
         if not urls <= done:
             logger.info(
-                f"多链接消息存在失败链接, 保留原消息: chat_id={req.chat_id}, msg_id={req.msg.id}, 失败数={len(urls - done)}"
+                f"多链接消息存在失败链接, 保留原消息: "
+                f"chat_id={req.chat_id}, msg_id={req.msg.id}, 失败数={len(urls - done)}"
             )
             self._message_done.pop(key, None)
             return
@@ -352,7 +354,7 @@ class ParseQueue:
     def status(self) -> dict[str, int | bool | dict]:
         # 转码槽位快照（步骤 3）：/queuestatus 可见在跑的转码与排队数。
         # 函数内导入，避免队列模块与媒体处理模块的顶层 import 耦合。
-        from plugins.parse.lanes import lanes
+        from services.lanes import lanes
         from utils.media_processing_unit import transcode_status
 
         return {
@@ -606,7 +608,10 @@ class ParseQueue:
         if succeeded:
             self._batch_done += 1
             self._done_urls.add(dedupe_key(req))
-        logger.info(f"队列进度: 已完成 {self._batch_done} / 总数 {self._batch_total} (剩余 {max(self._batch_total - self._batch_processed, 0)}, 待处理 {self.pending})")
+        logger.info(
+            f"队列进度: 已完成 {self._batch_done} / 总数 {self._batch_total} "
+            f"(剩余 {max(self._batch_total - self._batch_processed, 0)}, 待处理 {self.pending})"
+        )
         self._finish_batch_if_idle()
         try:
             async with get_session() as session:

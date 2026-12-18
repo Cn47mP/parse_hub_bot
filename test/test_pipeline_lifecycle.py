@@ -4,7 +4,6 @@
 # 自 e2ce50f 部署起全部媒体发送失败（缓存发送不受影响）。
 # 修复：run_pipeline 不进 with，调用方在分发完成后 with pipeline: 包住。
 import asyncio
-from pathlib import Path
 from types import SimpleNamespace
 
 from plugins.parse.parse_flow import run_pipeline

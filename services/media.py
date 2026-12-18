@@ -9,12 +9,11 @@ from parsehub.types import AnyMediaFile, DownloadResult, ProgressUnit
 from parsehub.utils.media_info import MediaInfoReader
 from PIL import Image
 
+from core import bs
 from log import logger
 from utils.helpers import to_list
 from utils.media_processing_unit import MediaProcessingUnit
 from utils.media_transcode_runner import TranscodeLimiter, set_default_limiter
-from core import bs
-
 
 # 转码槽位与分道队列分开限流：固定 1 槽（§15.12，视频道并发 2、转码 1，
 # 图片道与转码完全独立）。进程内所有 MediaProcessingUnit 共用这一个 limiter，
@@ -147,7 +146,9 @@ def progress(current: int, total: int, unit: ProgressUnit, _t: PreLocaleSelector
     return None
 
 
-async def process_media_files(download_result: DownloadResult, *, slideshow_keep_music: bool = False) -> list[ProcessedMedia]:
+async def process_media_files(
+    download_result: DownloadResult, *, slideshow_keep_music: bool = False
+) -> list[ProcessedMedia]:
     """对下载结果中的媒体文件进行处理，返回 ProcessedMedia 列表"""
     processed_dir = download_result.output_dir.joinpath("processed")
     processor = MediaProcessingUnit(

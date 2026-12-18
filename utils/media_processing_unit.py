@@ -13,8 +13,7 @@
 
 转码并发隔离：所有实例默认共用进程内唯一的 TranscodeLimiter
 （见 utils.media_transcode_runner.get_default_limiter），槽位与解析/下载
-队列分开限流；生产调用方 services/media.py 按
-max(1, max_concurrent_downloads - 1) 配槽位，至少留 1 个 worker 不跑转码。
+队列分开限流；生产固定 1 槽（services/media.py），图片道不受转码堵塞。
 """
 
 import asyncio

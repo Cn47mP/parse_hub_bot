@@ -2,8 +2,8 @@ import inspect
 import logging
 import re
 import sys
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import loguru
 

@@ -18,21 +18,19 @@ from plugins.settings.models import PARSE_MODE_COMMANDS
 from plugins.settings.target import get_allowed_fields
 from repo.settings import ConfigPatch as RepoConfigPatch
 from repo.settings import ParseMode, SettingsConfig
+from repo.settings.schema import ConfigPatch as SchemaConfigPatch
 from repo.settings.schema import (
-    ConfigPatch as SchemaConfigPatch,
     fields_for_scope,
     get_config_metadata,
 )
 from services import settings as settings_service_module
 from services.cache import CacheMediaType
+from services.settings import ConfigPatch as ServiceConfigPatch
 from services.settings import (
-    ChannelSettingsTarget,
-    GroupMemberSettingsTarget,
     GroupSettingsTarget,
     SettingsService,
     UserSettingsTarget,
 )
-from services.settings import ConfigPatch as ServiceConfigPatch
 
 
 def test_config_patch_field_set_matches_schema() -> None:

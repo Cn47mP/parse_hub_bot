@@ -95,11 +95,11 @@ def build_cached_media_group(
             case CacheMediaType.PHOTO:
                 group.append(InputMediaPhoto(media=m.file_id))
             case CacheMediaType.VIDEO:
-                dims = dict(
-                    width=m.width or None,
-                    height=m.height or None,
-                    duration=m.duration or None,
-                )
+                dims = {
+                    "width": m.width or None,
+                    "height": m.height or None,
+                    "duration": m.duration or None,
+                }
                 cover = safe_cover_file_id(m.cover_file_id) if video_cover else None
                 if cover:
                     group.append(

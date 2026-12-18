@@ -34,7 +34,7 @@ fork 优先：上面三处都是上游的 bug，fork 修好的是最终生效的
 
 from __future__ import annotations
 
-from typing import Any, Union
+from typing import Any
 
 from parsehub.errors import InvalidUrlError
 from parsehub.parsers.parser.weibo import WeiboParser
@@ -110,7 +110,7 @@ class ForkWeiboAPI(WeiboAPI):
     resolve_url / get_id_by_url / statuses_show / tv_show 都继承。
     """
 
-    async def parse(self, url: str) -> Union[WeiboContent, WeiboTVContent]:
+    async def parse(self, url: str) -> WeiboContent | WeiboTVContent:
         resolve_url = await self.resolve_url(url)
         id_ = await self.get_id_by_url(resolve_url)
         if not id_:

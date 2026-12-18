@@ -396,7 +396,7 @@ async def _try_dash_select(
         async with probe_semaphore:
             return await bili.probe_stream_size(stream_url, sessdata, b3, b4)
 
-    sizes = dict(zip(probe_urls, await asyncio.gather(*(probe_one(u) for u in probe_urls))))
+    sizes = dict(zip(probe_urls, await asyncio.gather(*(probe_one(u) for u in probe_urls)), strict=True))
     pair = select_dash_pair(videos, audios, sizes)
     if pair is None:
         logger.info("DASH 无可用流组合（无可用 AVC/音频），回退匿名 mp4")
@@ -471,7 +471,7 @@ class ForkBiliVideoParseResult(BiliVideoParseResult):
             concurrency=concurrency,
         )
         files = to_list(result.media)
-        for ref, mf in zip(refs, files):
+        for ref, mf in zip(refs, files, strict=False):
             audio_url = getattr(ref, "dash_audio_url", "") or ""
             if not audio_url or not isinstance(mf, VideoFile):
                 continue

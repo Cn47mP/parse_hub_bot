@@ -60,7 +60,6 @@ from parsehub.utils.helpers import UA
 from log import logger
 from utils.helpers import run_subprocess
 
-
 logger = logger.bind(name="ForkPixiv")
 
 
@@ -306,7 +305,7 @@ class PixivUgoiraParseResult(ImageParseResult):
         # 最后一帧要重复一行，否则它的 duration 不生效。
         list_path = work_dir / "frames.txt"
         lines: list[str] = []
-        for path, (_, delay_ms) in zip(frame_paths, frames):
+        for path, (_, delay_ms) in zip(frame_paths, frames, strict=True):
             lines.append(f"file '{path.name}'")
             lines.append(f"duration {max(delay_ms, 1) / 1000:.3f}")
         lines.append(f"file '{frame_paths[-1].name}'")
