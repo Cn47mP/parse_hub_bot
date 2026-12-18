@@ -67,6 +67,7 @@ class ProbeResult:
     duration: float | None = None
     video_codec: str = ""
     video_height: int = 0
+    video_fps: float = 0.0
     audio_codec: str = ""
     has_video: bool = False
     raw: str = ""
@@ -125,6 +126,11 @@ def _parse_probe_json(raw: str) -> ProbeResult:
             result.has_video = True
             result.video_codec = str(stream.get("codec_name") or "").lower()
             result.video_height = _safe_int(stream.get("height"))
+            num, _, den = str(stream.get("avg_frame_rate") or "0/1").partition("/")
+            try:
+                result.video_fps = int(num) / int(den) if int(den) else 0.0
+            except ValueError:
+                result.video_fps = 0.0
             if result.duration is None:
                 result.duration = _safe_float(stream.get("duration"))
         elif stream.get("codec_type") == "audio" and not result.audio_codec:
@@ -213,6 +219,10 @@ async def get_duration(file_path: Path) -> float:
 
 async def get_video_height(file_path: Path) -> int:
     return (await probe_file(file_path)).video_height
+
+
+async def get_video_fps(file_path: Path) -> float:
+    return (await probe_file(file_path)).video_fps
 
 
 async def get_media_type_by_mime(file_path: str | Path) -> str:

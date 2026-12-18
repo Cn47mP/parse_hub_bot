@@ -121,6 +121,9 @@ def build_input_media(
             file_path_str = str(file_path)
             width, height, duration = resolve_media_info(processed, file_path_str)
 
+            if processed.as_photos:
+                photos_videos.append(InputMediaPhoto(media=file_path_str))
+                continue
             match processed.source:
                 case ImageFile():
                     photos_videos.append(InputMediaPhoto(media=file_path_str))

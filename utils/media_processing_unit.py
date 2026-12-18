@@ -100,6 +100,7 @@ class MediaProcessingUnit:
         skip_max_size: int = 500 * 1000**2,
         transcode_limiter: TranscodeLimiter | None = None,
         transcode_executor: Executor | None = None,
+        slideshow_keep_music: bool = False,
     ):
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -127,6 +128,7 @@ class MediaProcessingUnit:
             skip_max_size=skip_max_size,
             transcode_limiter=self.transcode_limiter,
             transcode_executor=transcode_executor,
+            slideshow_keep_music=slideshow_keep_music,
         )
 
     # ------------------------------------------------------------------ #

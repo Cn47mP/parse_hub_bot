@@ -87,6 +87,7 @@ class ParsePipeline:
         gif_only_skip_download_count_threshold: int = 0,
         richtext_skip_download: bool = True,
         save_metadata: bool = False,
+        slideshow_keep_music: bool = False,
         t: PreLocaleSelector,
     ):
         """
@@ -104,6 +105,7 @@ class ParsePipeline:
         self._gif_only_skip_download_count_threshold = gif_only_skip_download_count_threshold
         self._richtext_skip_download = richtext_skip_download
         self._save_metadata = save_metadata
+        self._slideshow_keep_music = slideshow_keep_music
         self._t = t
         self._result: PipelineResult | None = None
         self._owns_inflight = False
@@ -251,7 +253,7 @@ class ParsePipeline:
             )
         maybe_processed_list = await self._step(
             "媒体处理",
-            lambda: process_media_files(download_result),
+            lambda: process_media_files(download_result, slideshow_keep_music=self._slideshow_keep_music),
             cleanup=lambda: shutil.rmtree(download_result.output_dir, ignore_errors=True),
         )
         if maybe_processed_list is None:

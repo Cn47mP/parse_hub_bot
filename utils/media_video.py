@@ -23,6 +23,7 @@ from utils.media_probe import (
     get_container,
     get_duration,
     get_video_codec,
+    get_video_fps,
     get_video_height,
     is_faststart,
 )
@@ -60,6 +61,7 @@ class VideoProcessor:
         skip_max_size: int = 500 * 1000**2,
         transcode_limiter: TranscodeLimiter | None = None,
         transcode_executor: Executor | None = None,
+        slideshow_keep_music: bool = False,
     ) -> None:
         self.output_dir = output_dir
         self.logger = logger
@@ -68,6 +70,7 @@ class VideoProcessor:
         self.skip_max_size = skip_max_size
         self.transcode_limiter = transcode_limiter or get_default_limiter()
         self.transcode_executor = transcode_executor
+        self.slideshow_keep_music = slideshow_keep_music
 
     async def process_video(self, file_path: Path) -> MediaProcessResult:
         """处理视频，保证产物"可流式"（H.264+AAC+MP4+faststart）。
@@ -88,6 +91,19 @@ class VideoProcessor:
             else:
                 source = file_path
             return await self._finalize_video(source)
+
+        # 轮播视频（低帧率图片轮播，如小红书 2fps）：Telegram 不自动播放。
+        # 配置保留音乐 → 补帧转码；否则拆图发送、丢弃音轨（2026-12-18）。
+        fps = await get_video_fps(file_path)
+        if 0 < fps <= 5:
+            self.logger(f"轮播视频 fps={fps:g}, keep_music={self.slideshow_keep_music}: {file_path.name}")
+            if self.slideshow_keep_music:
+                converted = await self._pad_fps(file_path)
+                return await self._finalize_video(converted)
+            frames = await self._extract_frames(file_path)
+            if frames:
+                return MediaProcessResult(output_paths=frames, as_photos=True)
+            self.logger("轮播拆图失败，回退正常视频处理")
 
         container = await get_container(file_path)
         vcodec = await get_video_codec(file_path)
@@ -141,6 +157,49 @@ class VideoProcessor:
                 if p not in final_paths and p.exists():
                     self.logger(f"删除中间文件: {p}")
                     os.remove(p)
+
+    async def _pad_fps(self, file_path: Path, target_fps: int = 30) -> Path:
+        """轮播视频补帧转码到 target_fps，保留音轨；失败回退原文件。"""
+        out = self.output_dir / (file_path.stem + "_fps.mp4")
+        duration = await get_duration(file_path)
+        cmd = [
+            FFMPEG, "-i", str(file_path),
+            "-vf", f"fps={target_fps}",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
+            "-y", str(out),
+        ]
+        ok = await run_transcode(
+            cmd, duration, logger=self.logger,
+            limiter=self.transcode_limiter, job_name=file_path.name,
+            executor=self.transcode_executor,
+        )
+        return out if ok else file_path
+
+    async def _extract_frames(self, file_path: Path) -> list[Path]:
+        """轮播视频逐帧拆图（JPG 质量 100），相邻重复帧去重。"""
+        frames_dir = self.output_dir / (file_path.stem + "_frames")
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [FFMPEG, "-i", str(file_path), "-q:v", "1", "-y", str(frames_dir / "%04d.jpg")]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+        )
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=600)
+        except TimeoutError:
+            proc.kill()
+            return []
+        frames = sorted(frames_dir.glob("*.jpg"))
+        deduped: list[Path] = []
+        prev_size = -1
+        for f in frames:
+            size = f.stat().st_size
+            if size == prev_size and deduped:
+                continue
+            deduped.append(f)
+            prev_size = size
+        self.logger(f"轮播拆图: {len(frames)} 帧 -> 去重后 {len(deduped)} 张")
+        return deduped
 
     async def _exceeds_skip_threshold(self, file_path: Path) -> bool:
         """无硬件编码时的兜底阈值判断：时长 > max_duration 或 体积 > max_size"""

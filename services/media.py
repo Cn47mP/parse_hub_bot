@@ -26,6 +26,7 @@ class ProcessedMedia:
     source: AnyMediaFile
     output_paths: list[Path] | None = None
     output_dir: Path | None = None
+    as_photos: bool = False
 
 
 def crop_to_aspect(img: Image.Image, target_ratio: float) -> Image.Image:
@@ -123,7 +124,7 @@ def progress(current: int, total: int, unit: ProgressUnit, _t: PreLocaleSelector
     return None
 
 
-async def process_media_files(download_result: DownloadResult) -> list[ProcessedMedia]:
+async def process_media_files(download_result: DownloadResult, *, slideshow_keep_music: bool = False) -> list[ProcessedMedia]:
     """对下载结果中的媒体文件进行处理，返回 ProcessedMedia 列表"""
     processed_dir = download_result.output_dir.joinpath("processed")
     processor = MediaProcessingUnit(
@@ -134,6 +135,7 @@ async def process_media_files(download_result: DownloadResult) -> list[Processed
         skip_max_duration=bs.autoplay_skip_transcode_max_duration,
         skip_max_size=bs.autoplay_skip_transcode_max_size,
         transcode_limiter=TRANSCODE_LIMITER,
+        slideshow_keep_music=slideshow_keep_music,
     )
     media_files = to_list(download_result.media)
     logger.debug(f"开始媒体处理: 文件数={len(media_files)}, output_dir={processed_dir}")
@@ -143,6 +145,6 @@ async def process_media_files(download_result: DownloadResult) -> list[Processed
         logger.debug(f"处理文件: {media_file.path}")
         result = await processor.process(media_file.path)
         logger.debug(f"处理结果: output_paths={result.output_paths}")
-        processed_list.append(ProcessedMedia(media_file, result.output_paths, result.temp_dir))
+        processed_list.append(ProcessedMedia(media_file, result.output_paths, result.temp_dir, result.as_photos))
     logger.debug(f"媒体处理完成: 处理数={len(processed_list)}")
     return processed_list

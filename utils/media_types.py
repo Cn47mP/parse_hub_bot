@@ -14,3 +14,5 @@ class MediaProcessResult:
 
     output_paths: list[Path]
     temp_dir: Path | None = None
+    # 轮播视频拆图产物：按图片发送（源是 VideoFile，发送方默认按视频发）
+    as_photos: bool = False

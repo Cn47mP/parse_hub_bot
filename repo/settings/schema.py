@@ -135,6 +135,12 @@ class SettingsConfig(BaseModel):
         ConfigMetadata(ALL_SCOPES, MergeStrategy.PREFERENCE),
     ] = True
 
+    slideshow_keep_music: Annotated[
+        bool,
+        Field(description="轮播视频保留音乐（补帧转码），关闭则拆图发送"),
+        ConfigMetadata(ALL_SCOPES, MergeStrategy.PREFERENCE),
+    ] = False
+
     hide_error: Annotated[
         bool,
         Field(description="解析错误时不发送错误日志消息"),
@@ -171,6 +177,7 @@ class ConfigPatch(TypedDict, total=False):
     rich_media_mode: bool
     rich_slideshow: bool
     hide_error: bool
+    slideshow_keep_music: bool
 
 
 def get_config_metadata(field_name: str) -> ConfigMetadata:

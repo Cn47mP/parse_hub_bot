@@ -232,6 +232,14 @@ BOOL_SWITCHES = (
         patch=lambda settings, target, value: settings.patch_config(target, rich_media_mode=value),
     ),
     BoolSwitchDTO(
+        field="slideshow_keep_music",
+        code="sm",
+        label=t_("轮播视频保留音乐"),
+        desc=t_("低帧率轮播视频保留音乐并补帧转码发送；关闭则拆成图片发送，丢弃音轨。"),
+        get_value=lambda config: config.slideshow_keep_music,
+        patch=lambda settings, target, value: settings.patch_config(target, slideshow_keep_music=value),
+    ),
+    BoolSwitchDTO(
         field="rich_slideshow",
         code="rs",
         label=t_("富文本使用幻灯片布局"),
@@ -244,7 +252,7 @@ BOOL_SWITCHES = (
 BOOL_SWITCH_MAP = {switch.code: switch for switch in BOOL_SWITCHES}
 
 SWITCH_GROUPS = (
-    SwitchGroupDTO(t_("内容显示"), ("ht", "hd", "hs", "vc", "cc", "ri", "rr", "rs")),
+    SwitchGroupDTO(t_("内容显示"), ("ht", "hd", "hs", "vc", "cc", "ri", "rr", "rs", "sm")),
     SwitchGroupDTO(t_("消息行为"), ("rm", "ad", "np", "ir")),
     SwitchGroupDTO(t_("错误日志"), ("el", "he")),
 )
