@@ -1,5 +1,7 @@
 import asyncio
 import shutil
+import tempfile
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,12 +10,13 @@ from typing import Any, Protocol
 
 from easy_ai18n import PreLocaleSelector
 from parsehub import DownloadResult
-from parsehub.types import AniRef, AnyParseResult, PostType, ProgressUnit
+from parsehub.types import AniRef, AnyParseResult, PostType, ProgressUnit, VideoRef
 
 from core import bs, pl_cfg
 from log import logger
 from parsers.fork_xhs import ForkXhsVideoParseResult
 from services import ParseService
+from services.covers import prefetch_covers
 from services.lanes import Lane, classify_lane, lanes
 from services.media import ProcessedMedia, process_media_files
 from services.media import progress as fmt_progress
@@ -64,8 +67,15 @@ class PipelineResult:
     # 转换前（如轮播改原图前）的解析结果；解析缓存存它，切换配置后重发
     # 才能按新配置重新转换，而不是拿到旧形态。
     source_parse_result: AnyParseResult | None = None
+    # pipeline 期间与下载并行预下载好的封面（url -> 本地路径）；
+    # None 表示未预下载，发送层按旧路径现下。cover_dir 随 cleanup 清理。
+    prepared_covers: dict[str, str] | None = None
+    cover_dir: tempfile.TemporaryDirectory | None = None
 
     def cleanup(self) -> None:
+        if self.cover_dir is not None:
+            self.cover_dir.cleanup()
+            self.cover_dir = None
         if bs.debug_skip_cleanup:
             logger.debug("debug_skip_cleanup=True 跳过清理")
             return
@@ -115,6 +125,7 @@ class ParsePipeline:
         richtext_skip_download: bool = True,
         save_metadata: bool = False,
         slideshow_keep_music: bool = False,
+        prefetch_covers_enabled: bool = False,
         t: PreLocaleSelector,
     ):
         """
@@ -133,6 +144,9 @@ class ParsePipeline:
         self._richtext_skip_download = richtext_skip_download
         self._save_metadata = save_metadata
         self._slideshow_keep_music = slideshow_keep_music
+        self._prefetch_covers_enabled = prefetch_covers_enabled
+        self._cover_task: asyncio.Task[dict[str, str]] | None = None
+        self._cover_dir: tempfile.TemporaryDirectory | None = None
         self._t = t
         self._result: PipelineResult | None = None
         self._owns_inflight = False
@@ -171,6 +185,12 @@ class ParsePipeline:
         """清理流水线输出资源"""
         self.release_lane()
         self._release_backlog()
+        if self._cover_task is not None and not self._cover_task.done():
+            self._cover_task.cancel()
+        self._cover_task = None
+        if self._cover_dir is not None:
+            self._cover_dir.cleanup()
+            self._cover_dir = None
         if self._result is not None:
             self._result.cleanup()
 
@@ -237,22 +257,73 @@ class ParsePipeline:
             raise
 
     async def _execute(self) -> PipelineResult | None:
-        """实际执行流水线：解析 → 轮播转换 → 跳过判定 → 下载 → 占道 → 处理。"""
+        """实际执行流水线：解析 → 轮播转换 → 跳过判定 → 下载 → 占道 → 处理。
+
+        封面预下载在解析出结果后立即启动，与下载/处理并行（第六批）；
+        各段耗时 info 日志，便于看瓶颈在哪一段。
+        """
         logger.debug(f"流水线启动: url={self._url}, has_cached_result={self._parse_result is not None}")
         ps = ParseService()
+        t0 = time.monotonic()
         parse_result = await self._parse_step(ps)
+        t_parse = time.monotonic() - t0
         if parse_result is None:
+            logger.info(f"分段耗时: 解析={t_parse:.2f}s (失败)")
             return None
         source_parse_result = parse_result
         parse_result = self._maybe_convert_slideshow(parse_result)
 
         if self._should_skip_download(parse_result):
+            logger.info(f"分段耗时: 解析={t_parse:.2f}s (跳过下载)")
             return PipelineResult(parse_result=parse_result, source_parse_result=source_parse_result)
 
-        download_result = await self._download_step(ps, parse_result)
-        if download_result is None:
+        self._start_cover_prefetch(parse_result)
+        try:
+            t1 = time.monotonic()
+            download_result = await self._download_step(ps, parse_result)
+            t_download = time.monotonic() - t1
+            if download_result is None:
+                logger.info(f"分段耗时: 解析={t_parse:.2f}s 下载={t_download:.2f}s (失败)")
+                return None
+            t2 = time.monotonic()
+            result = await self._process_step(parse_result, source_parse_result, download_result)
+            t_process = time.monotonic() - t2
+            logger.info(
+                f"分段耗时: 解析={t_parse:.2f}s 下载={t_download:.2f}s 处理={t_process:.2f}s"
+                + ("" if result is not None else " (处理失败)")
+            )
+            return result
+        finally:
+            # 成功时封面已在 _process_step 收进 result；失败/取消时取消任务防泄漏
+            if self._cover_task is not None and not self._cover_task.done():
+                self._cover_task.cancel()
+            self._cover_task = None
+
+    def _start_cover_prefetch(self, parse_result: AnyParseResult) -> None:
+        """有带封面的视频时启动封面预下载任务，与下载/处理重叠。"""
+        if not self._prefetch_covers_enabled:
+            return
+        refs = to_list(parse_result.media)
+        if not any(isinstance(r, VideoRef) and getattr(r, "thumb_url", None) for r in refs):
+            return
+        self._cover_dir = tempfile.TemporaryDirectory(prefix="tgcover_")
+        self._cover_task = asyncio.create_task(
+            prefetch_covers(refs, [], Path(self._cover_dir.name))
+        )
+
+    async def _await_covers(self) -> dict[str, str] | None:
+        """收封面预下载结果；未启动返回 None（发送层走旧路径）。"""
+        if self._cover_task is None:
             return None
-        return await self._process_step(parse_result, source_parse_result, download_result)
+        try:
+            return await self._cover_task
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"封面预下载失败, 发送时改用 TG 抽首帧: {e}")
+            return {}
+        finally:
+            self._cover_task = None
 
     async def _parse_step(self, ps: ParseService) -> AnyParseResult | None:
         if self._parse_result:
@@ -402,11 +473,8 @@ class ParsePipeline:
         if self._skip_media_processing:
             logger.debug(f"流水线完成: download_result={download_result}")
             processed_list = [ProcessedMedia(i, [Path(i.path)]) for i in to_list(download_result.media)]
-            return PipelineResult(
-                parse_result=parse_result,
-                processed_list=processed_list,
-                output_dir=download_result.output_dir,
-                source_parse_result=source_parse_result,
+            return await self._result_with_covers(
+                parse_result, source_parse_result, download_result, processed_list
             )
         processed_list = await self._step(
             "媒体处理",
@@ -417,11 +485,26 @@ class ParsePipeline:
         if processed_list is None:
             return None
         logger.debug(f"流水线完成: processed_count={len(processed_list)}")
+        return await self._result_with_covers(
+            parse_result, source_parse_result, download_result, processed_list
+        )
+
+    async def _result_with_covers(
+        self,
+        parse_result: AnyParseResult,
+        source_parse_result: AnyParseResult,
+        download_result: DownloadResult,
+        processed_list: list[ProcessedMedia],
+    ) -> PipelineResult:
+        covers = await self._await_covers()
+        cover_dir, self._cover_dir = self._cover_dir, None
         return PipelineResult(
             parse_result=parse_result,
             processed_list=processed_list,
             output_dir=download_result.output_dir,
             source_parse_result=source_parse_result,
+            prepared_covers=covers,
+            cover_dir=cover_dir if covers is not None else None,
         )
 
     async def _step[T](

@@ -5,13 +5,13 @@ from pathlib import Path
 
 import httpx
 from easy_ai18n import PreLocaleSelector
-from parsehub.types import AnyMediaFile, DownloadResult, ProgressUnit
-from parsehub.utils.media_info import MediaInfoReader
+from parsehub.types import AnyMediaFile, DownloadResult, LivePhotoFile, ProgressUnit, VideoFile
 from PIL import Image
 
 from core import bs
 from log import logger
 from utils.helpers import gather_cancel_others, to_list
+from utils.media_probe import cached_probe, probe_file
 from utils.media_processing_unit import MediaProcessingUnit
 from utils.media_transcode_runner import TranscodeLimiter, set_default_limiter
 
@@ -115,20 +115,41 @@ async def fetch_thumb(
         return None
 
 
-def resolve_media_info(processed: ProcessedMedia, file_path: str) -> tuple[int, int, int]:
-    """获取媒体的宽、高、时长。若经过转码则从文件读取，否则使用源信息。
-
-    上游 MediaInfoReader 用 cv2 打开文件，个别文件（如 2026-12-10 抖音
-    实测的 8.7MB h264 视频，ffprobe 正常）cv2 打不开会直接抛错，
-    导致整个上传 abort；此时回退到解析结果里的源信息，不影响发送。
-    """
-    if processed.output_paths:
-        try:
-            info = MediaInfoReader.read(file_path)
-            return info.width, info.height, info.duration
-        except Exception as e:
-            logger.warning(f"MediaInfoReader 读取失败，回退源信息({file_path}): {e}")
+def _source_info(processed: ProcessedMedia) -> tuple[int, int, int]:
     return processed.source.width, processed.source.height, getattr(processed.source, "duration", 0)
+
+
+def resolve_media_info(processed: ProcessedMedia, file_path: str) -> tuple[int, int, int]:
+    """获取媒体的宽、高、时长（同步版）。
+
+    只有视频/实况的宽高时长会被发送层用到；图片/动图/音乐直接用源
+    信息，不再白探一遍文件（第六批）。视频优先读 ffprobe memo
+    （处理阶段已探过，零成本）；未命中回退源信息，不再同步 cv2
+    阻塞事件循环。需要现探时用 resolve_media_info_async。
+    """
+    if not isinstance(processed.source, VideoFile | LivePhotoFile):
+        return _source_info(processed)
+    if processed.output_paths:
+        probe = cached_probe(Path(file_path))
+        if probe is not None and probe.video_width and probe.video_height:
+            return probe.video_width, probe.video_height, int(probe.duration or 0)
+    return _source_info(processed)
+
+
+async def resolve_media_info_async(processed: ProcessedMedia, file_path: str) -> tuple[int, int, int]:
+    """resolve_media_info 的异步版：视频现探走 memo 化 ffprobe 子进程，
+    不阻塞事件循环；探不到/失败回退源信息（旧 cv2 同步读已退役：
+    个别文件 cv2 打不开会抛错 abort 上传，ffprobe 无此问题）。"""
+    if not isinstance(processed.source, VideoFile | LivePhotoFile) or not processed.output_paths:
+        return _source_info(processed)
+    try:
+        probe = await probe_file(Path(file_path))
+    except Exception as e:
+        logger.warning(f"ffprobe 读取失败，回退源信息({file_path}): {e}")
+        return _source_info(processed)
+    if probe.video_width and probe.video_height:
+        return probe.video_width, probe.video_height, int(probe.duration or 0)
+    return _source_info(processed)
 
 
 def progress(current: int, total: int, unit: ProgressUnit, _t: PreLocaleSelector) -> str | None:

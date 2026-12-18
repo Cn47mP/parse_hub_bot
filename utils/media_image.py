@@ -38,7 +38,7 @@ class ImageProcessor:
         self.logger = logger
 
     async def process_image(self, file_path: Path) -> MediaProcessResult:
-        image_format, is_broken, image_mode = await self._detect_image_format(file_path)
+        image_format, is_broken, image_mode, size = await self._detect_image_format(file_path)
         if image_format == "GIF":
             self.logger("图片为 GIF 格式，无需处理")
             return MediaProcessResult(output_paths=[file_path])
@@ -48,10 +48,28 @@ class ImageProcessor:
         intermediates: list[Path] = []  # 统一收集中间文件
 
         try:
+            if (
+                (needs_convert or needs_rgb)
+                and not is_broken
+                and image_mode in {"RGB", "RGBA", "L", "LA"}
+                and self._needs_adapt(*size)
+            ):
+                # 填充/切割直接在原图上做（产物本就是 PNG），
+                # 不先转 JPG 再编码一遍（第六批：大图二次编码）。
+                if result := await asyncio.to_thread(self._adapt_image, source):
+                    return result
             if needs_convert or is_broken or needs_rgb:
                 self.logger(f"图片需转换: format={image_format}, mode={image_mode}, broken={is_broken}")
-                source = await self._img2jpg(file_path)
+                # 需转换且长边超限、比例正常：转换+缩放一次编码到位，
+                # 不再转 JPG 后 downscale 二次编码。
+                max_side = 2560 if (not is_broken and max(size, default=0) > 2560) else None
+                source = await self._img2jpg(file_path, max_side=max_side)
                 intermediates.append(source)
+                if max_side is not None:
+                    if result := await asyncio.to_thread(self._adapt_image, source):
+                        return result
+                    intermediates = [p for p in intermediates if p != source]
+                    return MediaProcessResult(output_paths=[source])
 
             if result := await asyncio.to_thread(self._adapt_image, source):
                 return result
@@ -70,12 +88,22 @@ class ImageProcessor:
                     os.remove(p)
 
     @staticmethod
-    async def _detect_image_format(file_path: Path) -> tuple[str, bool, str]:
+    def _needs_adapt(w: int, h: int) -> bool:
+        """与 _adapt_image 同判据：比例超限需填充/切割。"""
+        if not w or not h:
+            return False
+        if w >= h:
+            return w / h > 20
+        hw = h / w
+        return hw > 5 and not (w < 200 and hw < 20)
+
+    @staticmethod
+    async def _detect_image_format(file_path: Path) -> tuple[str, bool, str, tuple[int, int]]:
         try:
             with Image.open(file_path) as img:
-                return (img.format or "").upper(), False, img.mode
+                return (img.format or "").upper(), False, img.mode, img.size
         except OSError:
-            return await _probe_image_format(file_path), True, ""
+            return await _probe_image_format(file_path), True, "", (0, 0)
 
     def _adapt_image(self, file_path: Path) -> MediaProcessResult | None:
         """分析图片尺寸并做填充 / 切割，返回 None 表示无需处理"""
@@ -111,17 +139,22 @@ class ImageProcessor:
             self.logger(f"长图切割: segments={segments}, seg_h={seg_h}")
             return self._split_image(file_path, seg_h)
 
-    def _img2jpg_sync(self, file_path: Path, output: Path) -> None:
+    def _img2jpg_sync(self, file_path: Path, output: Path, max_side: int | None = None) -> None:
         with Image.open(file_path) as pil_img:
             img = pil_img.convert("RGB") if pil_img.mode != "RGB" else pil_img
+            if max_side is not None and max(img.size) > max_side:
+                scale = max_side / max(img.size)
+                img = img.resize(
+                    (int(img.width * scale), int(img.height * scale)), Resampling.LANCZOS
+                )
             # 最高质量（§15.12）：默认 75 会自降质，用户要求 100。
             img.save(output, format="JPEG", quality=100)
 
-    async def _img2jpg(self, file_path: Path) -> Path:
+    async def _img2jpg(self, file_path: Path, *, max_side: int | None = None) -> Path:
         output = self.output_dir / file_path.with_suffix(".jpg").name
         try:
             # PIL 解码+quality=100 编码是 CPU 活，放线程池不堵事件循环
-            await asyncio.to_thread(self._img2jpg_sync, file_path, output)
+            await asyncio.to_thread(self._img2jpg_sync, file_path, output, max_side)
         except OSError as e:
             self.logger(f"Pillow 转换失败，尝试 ffmpeg: {e}")
             await run_cmd(

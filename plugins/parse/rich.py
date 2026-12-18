@@ -35,7 +35,7 @@ from pyrogram.types import (
 
 from repo.settings import SettingsConfig
 from services import CacheMedia, CacheMediaType, PipelineResult
-from services.media import fetch_thumb, make_thumb, resolve_media_info
+from services.media import fetch_thumb, make_thumb, resolve_media_info_async
 from utils.helpers import to_list
 
 # 实测一条富文本消息的幻灯片/拼图可容纳 50 个媒体
@@ -96,7 +96,11 @@ def rich_caption_blocks(
 async def build_rich_media_blocks(
     pr: PipelineResult, *, video_cover: bool, skip_gifs: bool = False
 ) -> list[InputRichBlock]:
-    """下载完成 → 按帖子原始顺序的媒体块(图片/视频/动图), 上层自行决定哪些进幻灯片"""
+    """下载完成 → 按帖子原始顺序的媒体块(图片/视频/动图), 上层自行决定哪些进幻灯片。
+
+    视频封面优先复用 pipeline 并行预下载好的 pr.prepared_covers，
+    不再重复下载（第六批）；未预下载才现下。
+    """
     media_refs = to_list(pr.parse_result.media)
     blocks: list[InputRichBlock] = []
     thumb_index = 0
@@ -104,7 +108,7 @@ async def build_rich_media_blocks(
         file_paths = processed.output_paths or [processed.source.path]
         for file_path in file_paths:
             file_path_str = str(file_path)
-            width, height, duration = resolve_media_info(processed, file_path_str)
+            width, height, duration = await resolve_media_info_async(processed, file_path_str)
 
             match processed.source:
                 case ImageFile():
@@ -114,7 +118,9 @@ async def build_rich_media_blocks(
                         blocks.append(InputRichBlockAnimation(InputMediaAnimation(file_path_str)))
                 case VideoFile():
                     thumb = None
-                    if video_cover and pr.output_dir is not None:
+                    if video_cover and media_ref.thumb_url and pr.prepared_covers is not None:
+                        thumb = pr.prepared_covers.get(str(media_ref.thumb_url))
+                    elif video_cover and pr.output_dir is not None:
                         thumb_path = pr.output_dir / f"_thumb_{thumb_index}.jpg"
                         thumb_index += 1
                         if media_ref.thumb_url:

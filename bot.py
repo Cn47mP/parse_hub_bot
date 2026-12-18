@@ -45,6 +45,9 @@ class Bot(Client):
             api_hash=self.cfg.api_hash,
             bot_token=self.cfg.bot_token,
             plugins={"root": "plugins"},
+            # kurigram 默认 1 = 上传全局串行，相册/实况并行上传会被压回串行；
+            # 4 路并发传输（单文件内部分片本就并行，收益在多文件/多作品）。
+            max_concurrent_transmissions=4,
             proxy=self.cfg.bot_proxy,
             ipv6=self.cfg.bot_ipv6,
             workdir=self.cfg.sessions_path,

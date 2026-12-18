@@ -86,6 +86,7 @@ docker run -d \
   -e API_HASH=YOUR_API_HASH \
   -e BOT_TOKEN=YOUR_BOT_TOKEN \
   -e ADMIN_IDS=YOUR_TG_USER_ID \
+  -e ALLOWED_USERS=YOUR_TG_USER_ID \
   -v ./logs:/app/logs \
   -v ./data:/app/data \
   --name parse-hub-bot \
@@ -116,6 +117,7 @@ BOT_TOKEN=     # Bot token; create one via @BotFather
 
 # 🔲 Optional
 BOT_PROXY=     # Proxy for the bot's Telegram connection, e.g. http://127.0.0.1:7890
+ALLOWED_USERS= # Allowlisted Telegram user IDs, comma-separated; required, empty = nobody can use it (set ALLOWED_USERS_OVERRIDE=true for no restriction)
 ADMIN_IDS=     # Telegram user IDs of admins, comma-separated, e.g. 123456789,987654321
                # Admins can use /admin in private chat to manage platform config and receive cookie failure alerts
 ```

@@ -67,6 +67,7 @@ class ProbeResult:
     duration: float | None = None
     video_codec: str = ""
     video_height: int = 0
+    video_width: int = 0
     video_fps: float = 0.0
     audio_codec: str = ""
     audio_profile: str = ""
@@ -128,6 +129,7 @@ def _parse_probe_json(raw: str) -> ProbeResult:
             result.has_video = True
             result.video_codec = str(stream.get("codec_name") or "").lower()
             result.video_height = _safe_int(stream.get("height"))
+            result.video_width = _safe_int(stream.get("width"))
             num, _, den = str(stream.get("avg_frame_rate") or "0/1").partition("/")
             try:
                 result.video_fps = int(num) / int(den) if int(den) else 0.0
@@ -163,6 +165,12 @@ async def probe_file(file_path: Path) -> ProbeResult:
             _probe_cache.clear()
         _probe_cache[key] = result
     return result
+
+
+def cached_probe(file_path: Path) -> ProbeResult | None:
+    """同步读探测 memo（不触发 ffprobe）；未命中返回 None。"""
+    key = _probe_cache_key(file_path)
+    return _probe_cache.get(key) if key is not None else None
 
 
 async def get_video_codec(file_path: Path) -> str:

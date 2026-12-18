@@ -177,7 +177,7 @@ class MediaProcessingUnit:
         return await self._image.process_image(file_path)
 
     @staticmethod
-    async def _detect_image_format(file_path: Path) -> tuple[str, bool, str]:
+    async def _detect_image_format(file_path: Path) -> tuple[str, bool, str, tuple[int, int]]:
         return await ImageProcessor._detect_image_format(file_path)
 
     @staticmethod

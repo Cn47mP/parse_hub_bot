@@ -284,6 +284,15 @@ def select_dash_pair(
 class ForkBiliAPI(BiliAPI):
     """请求视频详情时带上 buvid3/buvid4 指纹, 绕过 B 站 412 风控。"""
 
+    _buvid_cache: tuple[str, str] | None = None
+
+    async def get_buvid(self) -> tuple[str, str]:
+        # 一次解析里 get_video_info 与 bili_api_parse 各取一次指纹，
+        # 上游每次都打 finger/spi 接口；实例级缓存只取一次。
+        if self._buvid_cache is None:
+            self._buvid_cache = await super().get_buvid()
+        return self._buvid_cache
+
     async def get_video_info(self, url: str) -> dict[str, Any]:
         bvid = self.get_bvid(url)
         if not bvid:

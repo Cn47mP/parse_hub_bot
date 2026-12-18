@@ -9,7 +9,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Any, BinaryIO, cast
+from typing import Any, BinaryIO, ClassVar, cast
 
 from pyrogram import Client, enums
 from pyrogram.errors import (
@@ -135,13 +135,27 @@ class MessageSender:
             logger.warning(f"消息发送失败: {e}")
             raise
 
+    # 在途 chat_action 任务集合：fire-and-forget 需持引用防 GC，
+    # 完成自动摘除。类级共享（提示丢了无妨，不按聊天区分）。
+    _chat_action_tasks: ClassVar[set[asyncio.Task[None]]] = set()
+
     async def chat_action(self, action: enums.ChatAction) -> None:
-        # chat_action 只是"正在上传"提示，失败（FloodWait 等）绝不能
-        # 吞掉正文发送（审计第三批 #15）。
-        try:
-            await self.msg.reply_chat_action(action)
-        except Exception as e:
-            logger.debug(f"chat_action 失败, 忽略: {e}")
+        # chat_action 只是"正在上传"提示：fire-and-forget 不堵正文
+        # 发送关键路径（第六批），失败（FloodWait 等）绝不能吞掉
+        # 正文发送（审计第三批 #15）。同类提示在途时合并，不重复发。
+        if any(getattr(t, "_chat_action", None) == action for t in self._chat_action_tasks):
+            return
+
+        async def _send() -> None:
+            try:
+                await self.msg.reply_chat_action(action)
+            except Exception as e:
+                logger.debug(f"chat_action 失败, 忽略: {e}")
+
+        task = asyncio.create_task(_send())
+        task._chat_action = action  # type: ignore[attr-defined]
+        self._chat_action_tasks.add(task)
+        task.add_done_callback(self._chat_action_tasks.discard)
 
     async def typing(self) -> None:
         await self.chat_action(enums.ChatAction.TYPING)

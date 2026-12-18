@@ -55,7 +55,7 @@ from plugins.parse.sender_core import flood_retry
 from repo.settings import SettingsConfig
 from services import ParseService, SettingsService, UserService
 from services.cache import CacheEntry, CacheMediaType, parse_cache, persistent_cache
-from services.media import fetch_thumb, resolve_media_info
+from services.media import fetch_thumb, resolve_media_info_async
 from services.pipeline import ParsePipeline
 from utils.helpers import to_list, with_request_id
 
@@ -172,7 +172,7 @@ async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult)
             file_paths = processed.output_paths or [processed.source.path]
             file_path_str = str(file_paths[0])
             logger.debug(f"inline 上传文件: {file_path_str}")
-            width, height, duration = resolve_media_info(processed, file_path_str)
+            width, height, duration = await resolve_media_info_async(processed, file_path_str)
 
             thumb_path = await _fetch_video_thumb(media_ref)
             try:

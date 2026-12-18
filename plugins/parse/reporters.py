@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -27,7 +28,42 @@ async def disable_progress_on_report_forbidden(msg: Message, config: SettingsCon
     logger.warning(f"已自动关闭解析进度: {target}")
 
 
-class MessageStatusReporter(StatusReporter):
+class _CoalescedReporter:
+    """状态消息 fire-and-forget 合并（第六批）：report() 不再 await RPC
+    堵关键路径，只记最新文本由后台任务串行编辑；连续进度只发最新一条。
+    report_error/dismiss 前先停合并、等在途编辑收尾，保证终局消息
+    不被迟到的进度覆盖、状态消息不删后重生。"""
+
+    _pending: tuple[str, dict[str, Any]] | None = None
+    _worker: asyncio.Task[None] | None = None
+    _closed: bool = False
+
+    def _schedule(self, text: str, kwargs: dict[str, Any]) -> None:
+        if self._closed:
+            return
+        self._pending = (text, kwargs)
+        if self._worker is None or self._worker.done():
+            self._worker = asyncio.create_task(self._drain())
+
+    async def _drain(self) -> None:
+        while self._pending is not None:
+            text, kwargs = self._pending
+            self._pending = None
+            await self._edit_text(text, **kwargs)
+
+    async def _flush_stop(self) -> None:
+        """停合并：丢弃未发进度，等在途编辑完成。终局动作前调用。"""
+        self._closed = True
+        self._pending = None
+        if self._worker is not None and not self._worker.done():
+            await self._worker
+        self._worker = None
+
+    async def _edit_text(self, text: str, **kwargs: Any) -> None:  # pragma: no cover
+        raise NotImplementedError
+
+
+class MessageStatusReporter(_CoalescedReporter, StatusReporter):
     """基于 Telegram Message 的状态报告器"""
 
     def __init__(
@@ -45,13 +81,17 @@ class MessageStatusReporter(StatusReporter):
         self._t = t
         self._config = config
         self._on_forbidden = on_forbidden
+        self._pending = None
+        self._worker = None
+        self._closed = False
 
     async def report(self, text: str) -> None:
         if self._config.noprogress:
             return
-        await self._edit_text(format_label(text))
+        self._schedule(format_label(text), {})
 
     async def report_error(self, stage: str, error: Exception) -> None:
+        await self._flush_stop()
         if self._config.hide_error:
             return
 
@@ -67,6 +107,7 @@ class MessageStatusReporter(StatusReporter):
         return
 
     async def dismiss(self) -> None:
+        await self._flush_stop()
         if self._msg:
             try:
                 await self._msg.delete()
@@ -88,7 +129,7 @@ class MessageStatusReporter(StatusReporter):
                 await self._on_forbidden(self._user_msg, self._config)
 
 
-class InlineStatusReporter(StatusReporter):
+class InlineStatusReporter(_CoalescedReporter, StatusReporter):
     """基于 inline_message_id 的状态报告器"""
 
     def __init__(
@@ -106,6 +147,9 @@ class InlineStatusReporter(StatusReporter):
         self._last_text: str | None = None
         self._t = t
         self._user_config = user_config
+        self._pending = None
+        self._worker = None
+        self._closed = False
 
     async def report(self, text: str) -> None:
         text = format_label(text)
@@ -113,9 +157,13 @@ class InlineStatusReporter(StatusReporter):
         if full == self._last_text:
             return
         self._last_text = full
-        await self._edit_inline_text(inline_message_id=self._mid, text=full)
+        self._schedule(full, {})
+
+    async def _edit_text(self, text: str, **kwargs: Any) -> None:
+        await self._edit_inline_text(inline_message_id=self._mid, text=text, **kwargs)
 
     async def report_error(self, stage: str, error: Exception) -> None:
+        await self._flush_stop()
         if self._user_config.hide_error:
             return
 
@@ -138,4 +186,4 @@ class InlineStatusReporter(StatusReporter):
             logger.warning(f"消息发送失败, Bot 无权限: {e}")
 
     async def dismiss(self) -> None:
-        pass
+        await self._flush_stop()

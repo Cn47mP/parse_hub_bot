@@ -43,7 +43,7 @@ from plugins.parse.sender_core import MessageSender, PathType
 from plugins.parse.sender_cover import _prefetch_covers
 from plugins.parse.sender_live import build_live_photo_items, send_as_live_photos
 from services import CacheEntry, CacheMedia, CacheMediaType, CacheParseResult
-from services.media import ProcessedMedia, fetch_thumb, resolve_media_info
+from services.media import ProcessedMedia, fetch_thumb, resolve_media_info_async
 from utils.helpers import PartialSendError, to_list
 
 logger = logger.bind(name="ParseSender")
@@ -111,7 +111,7 @@ async def send_media(
                     if sender.config.video_cover
                     else {}
                 )
-            photos_videos, animations = build_input_media(
+            photos_videos, animations = await build_input_media(
                 media_refs, processed_list, video_cover=sender.config.video_cover, cover_map=covers
             )
             all_count = len(photos_videos) + len(animations)
@@ -137,7 +137,7 @@ def media_input(media: PathType | BinaryIO | None) -> PathType | BinaryIO:
     return cast(PathType | BinaryIO, media)
 
 
-def build_input_media(
+async def build_input_media(
     media_refs: Sequence[AnyMediaRef],
     processed_list: list[ProcessedMedia],
     *,
@@ -152,7 +152,7 @@ def build_input_media(
         file_paths = processed.output_paths or [processed.source.path]
         for file_path in file_paths:
             file_path_str = str(file_path)
-            width, height, duration = resolve_media_info(processed, file_path_str)
+            width, height, duration = await resolve_media_info_async(processed, file_path_str)
 
             if processed.as_photos:
                 photos_videos.append(InputMediaPhoto(media=file_path_str))

@@ -98,7 +98,7 @@ def _fake_fetch_factory(sizes: dict, fail_urls: set | None = None, bad_urls: set
 def test_prefetch_covers_keeps_matching_ratio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """封面与视频同比例：按比例一次生成 thumb 规格（180x320）。"""
     monkeypatch.setattr(
-        "plugins.parse.sender_cover.fetch_thumb",
+        "services.covers.fetch_thumb",
         _fake_fetch_factory({"https://x/cover.jpg": (540, 960)}),
     )
     covers = asyncio.run(_prefetch_covers([_ref("https://x/cover.jpg")], [], tmp_path))
@@ -111,7 +111,7 @@ def test_prefetch_covers_keeps_matching_ratio(tmp_path: Path, monkeypatch: pytes
 def test_prefetch_covers_crops_close_ratio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """竖图 3:4（偏差 33%）：保留，按视频 9:16 裁切对齐。"""
     monkeypatch.setattr(
-        "plugins.parse.sender_cover.fetch_thumb",
+        "services.covers.fetch_thumb",
         _fake_fetch_factory({"https://x/cover.jpg": (600, 800)}),
     )
     covers = asyncio.run(_prefetch_covers([_ref("https://x/cover.jpg")], [], tmp_path))
@@ -128,7 +128,7 @@ def test_prefetch_covers_crops_wide_cover(tmp_path: Path, monkeypatch: pytest.Mo
     没封面时 TG 抽的首帧常是黑场/转场，聊天里很难看（2026-12-12 改策略）。
     """
     monkeypatch.setattr(
-        "plugins.parse.sender_cover.fetch_thumb",
+        "services.covers.fetch_thumb",
         _fake_fetch_factory({"https://x/cover.jpg": (800, 600)}),
     )
     covers = asyncio.run(_prefetch_covers([_ref("https://x/cover.jpg")], [], tmp_path))
@@ -141,7 +141,7 @@ def test_prefetch_covers_crops_wide_cover(tmp_path: Path, monkeypatch: pytest.Mo
 
 def test_prefetch_covers_skips_missing_and_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        "plugins.parse.sender_cover.fetch_thumb",
+        "services.covers.fetch_thumb",
         _fake_fetch_factory(
             {"https://x/ok.jpg": (540, 960)},
             fail_urls={"https://x/fail.jpg"},
@@ -159,7 +159,7 @@ def test_prefetch_covers_skips_missing_and_failed(tmp_path: Path, monkeypatch: p
 def test_prefetch_covers_keeps_unreadable_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """下载到的文件打不开（非图片）：生成 thumb 失败，跳过封面交给 TG 抽首帧。"""
     monkeypatch.setattr(
-        "plugins.parse.sender_cover.fetch_thumb",
+        "services.covers.fetch_thumb",
         _fake_fetch_factory({}, bad_urls={"https://x/bad.jpg"}),
     )
     covers = asyncio.run(_prefetch_covers([_ref("https://x/bad.jpg")], [], tmp_path))
@@ -170,7 +170,7 @@ def test_prefetch_covers_keeps_unreadable_image(tmp_path: Path, monkeypatch: pyt
 def test_prefetch_covers_missing_video_dims_keeps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """视频宽高未知时偏差算 0，不拦封面。"""
     monkeypatch.setattr(
-        "plugins.parse.sender_cover.fetch_thumb",
+        "services.covers.fetch_thumb",
         _fake_fetch_factory({"https://x/cover.jpg": (800, 600)}),
     )
     covers = asyncio.run(_prefetch_covers([_ref("https://x/cover.jpg", 0, 0)], [], tmp_path))

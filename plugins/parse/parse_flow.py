@@ -7,6 +7,7 @@ handle_parse 本身只剩 thin orchestrator（见 plugins/parse/handlers.py）�
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import TYPE_CHECKING
 
 from parsehub.types import AniRef, RichTextParseResult
@@ -132,6 +133,11 @@ async def run_pipeline(
         gif_only_skip_download_count_threshold=options.gif_only_skip_download_count_threshold,
         save_metadata=options.save_metadata,
         slideshow_keep_music=getattr(getattr(req, "config", None), "slideshow_keep_music", False),
+        # 封面与下载并行预下载（仅预览模式且开封面开关；raw/zip 不需要）
+        prefetch_covers_enabled=(
+            getattr(req, "mode", None) == ParseMode.PREVIEW
+            and bool(getattr(getattr(req, "config", None), "video_cover", False))
+        ),
         t=req.t_,
     )
     try:
@@ -160,24 +166,31 @@ async def dispatch_result(
 
     if isinstance(parse_result, RichTextParseResult):
         async with send_lock(req.chat_id):
-            return await handle_rich_text(req, sender, reporter, parse_result, raw_url)
+            t_send = time.monotonic()
+            sent = await handle_rich_text(req, sender, reporter, parse_result, raw_url)
+        logger.info(f"分段耗时: 发送={time.monotonic() - t_send:.2f}s")
+        return sent
 
     caption = build_caption(
         parse_result,
         config=req.config,
         custom_content=req.custom_content,
     )
-    # 封面预下载在发送锁外做：封面慢不堵同聊天后续作品（发送保序只管发送本身）
-    prepared_covers: dict[str, str] | None = None
+    # 封面已在 pipeline 期间与下载并行预下载好；未预下载（如无视频
+    # 封面引用）才在发送锁外现下：封面慢不堵同聊天后续作品。
+    prepared_covers = result.prepared_covers
     cover_dir = None
-    if result.processed_list and req.mode == ParseMode.PREVIEW:
+    if prepared_covers is None and result.processed_list and getattr(req, "mode", None) == ParseMode.PREVIEW:
         prepared_covers, cover_dir = await prepare_covers(sender, parse_result, result.processed_list)
     try:
         async with send_lock(req.chat_id):
-            return await handle_plain_result(
+            t_send = time.monotonic()
+            sent = await handle_plain_result(
                 req, sender, reporter, result, parse_result, caption, raw_url,
                 prepared_covers=prepared_covers,
             )
+        logger.info(f"分段耗时: 发送={time.monotonic() - t_send:.2f}s")
+        return sent
     finally:
         if cover_dir is not None:
             cover_dir.cleanup()
@@ -251,7 +264,7 @@ async def handle_plain_result(
     """普通（非富文本）结果：GIF 提示 / 纯文本 / RAW / ZIP / 富媒体 / 常规媒体发送。"""
     gif_only = all(isinstance(i, AniRef) for i in to_list(parse_result.media))
     if (
-        req.mode == ParseMode.PREVIEW
+        getattr(req, "mode", None) == ParseMode.PREVIEW
         and gif_only
         and len(to_list(parse_result.media)) > GIF_ONLY_SKIP_DOWNLOAD_COUNT_THRESHOLD
     ):

@@ -98,7 +98,8 @@ def pack_dir_to_tar_gz(dir_path: str | Path, output_path: str | Path | None = No
     else:
         output_path = Path(output_path).resolve()
 
-    with tarfile.open(output_path, "w:gz") as tar:
+    # 媒体文件本身已压缩，最高压缩等级只烧 CPU 不省体积；level=1 近乎打包速度。
+    with tarfile.open(output_path, "w:gz", compresslevel=1) as tar:
         tar.add(source_dir, arcname=source_dir.name)
 
     return output_path
