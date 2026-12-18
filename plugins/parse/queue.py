@@ -564,11 +564,14 @@ class ParseQueue:
     async def _run_one(self, req: ParseRequest) -> None:
         from plugins.parse.handlers import _handle_parse_request  # 延迟导入避免循环依赖
 
-        self._pending_urls.discard(dedupe_key(req))
+        # 去重键保留到任务结束（_record_result 才摘）：长转码期间重发
+        # 同链接不再双发，新任务的落库行也不会被旧任务删掉
+        # （审计第五批 #6；此前一开跑就摘、只覆盖排队期）。
         succeeded = False
         try:
             succeeded = await _handle_parse_request(req)
         except asyncio.CancelledError:
+            self._pending_urls.discard(dedupe_key(req))
             self._queue.task_done()
             raise
         except Exception as e:
@@ -604,6 +607,7 @@ class ParseQueue:
     async def _record_result(self, req: ParseRequest, *, succeeded: bool) -> None:
         """成功与失败都结束进度；只有成功才写 done 集合并落库。"""
         user_id, chat_id, mode, bypass_cache, url = dedupe_key(req)
+        self._pending_urls.discard(dedupe_key(req))
         self._batch_processed += 1
         if succeeded:
             self._batch_done += 1

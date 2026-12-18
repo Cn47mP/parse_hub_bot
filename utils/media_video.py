@@ -173,7 +173,7 @@ class VideoProcessor:
         duration = await get_duration(file_path)
         cmd = [
             FFMPEG, "-i", str(file_path),
-            "-vf", f"fps={target_fps}",
+            "-vf", f"fps={target_fps},scale=trunc(iw/2)*2:trunc(ih/2)*2",
             "-c:v", "libx264", "-preset", "fast", "-crf", "18",
             "-pix_fmt", "yuv420p",
             "-c:a", "copy" if audio_can_copy(await probe_file(file_path)) else "aac",

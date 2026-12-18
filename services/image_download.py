@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import uuid
 from pathlib import Path
 
 import httpx
 from parsehub import DownloadResult
 from parsehub.types import ImageFile, ImageRef
 
+from utils.helpers import gather_cancel_others
 from utils.retry import retry_async
 
 _HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
@@ -32,12 +34,15 @@ async def download_images_parallel(
     proxy: str | None = None,
     concurrency: int = 4,
 ) -> DownloadResult:
-    output_dir = download_dir / name
-    counter = 2
-    while output_dir.exists():
-        output_dir = download_dir / f"{name}_{counter}"
-        counter += 1
-    output_dir.mkdir(parents=True, exist_ok=True)
+    # 目录名带唯一后缀：同名作品并发时旧 exists 检查+mkdir 非原子，
+    # 两个任务会共用同一目录互相覆盖/被对方清理（审计第五批 #5）。
+    while True:
+        output_dir = download_dir / f"{name}_{uuid.uuid4().hex[:8]}"
+        try:
+            output_dir.mkdir(parents=True, exist_ok=False)
+            break
+        except FileExistsError:
+            continue
 
     semaphore = asyncio.Semaphore(concurrency)
     results: list[ImageFile | None] = [None] * len(refs)
@@ -73,7 +78,7 @@ async def download_images_parallel(
                     raise RuntimeError(f"第 {i + 1} 张图下载失败: {e}") from e
 
         try:
-            await asyncio.gather(*(one(i, ref) for i, ref in enumerate(refs)))
+            await gather_cancel_others(*(one(i, ref) for i, ref in enumerate(refs)))
         except BaseException:
             shutil.rmtree(output_dir, ignore_errors=True)
             raise

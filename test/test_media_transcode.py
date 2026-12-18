@@ -91,7 +91,8 @@ def test_sw_transcode_tiers(duration, height, has_audio, preset, crf, scale) -> 
     if scale:
         assert cmd[cmd.index("-vf") + 1] == "scale=-2:720"
     else:
-        assert "-vf" not in cmd
+        # 不降分辨率时仍偶数化（奇数尺寸 yuv420p 转码必失败）
+        assert cmd[cmd.index("-vf") + 1] == "scale=trunc(iw/2)*2:trunc(ih/2)*2"
     if has_audio:
         assert "-c:a" in cmd and cmd[cmd.index("-c:a") + 1] == "aac"
     else:

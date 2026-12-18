@@ -67,7 +67,7 @@ from parsehub.utils.downloader import download as _download_file
 from parsehub.utils.helpers import UA
 
 from log import logger
-from utils.helpers import to_list
+from utils.helpers import gather_cancel_others, to_list
 from utils.media_transcode_runner import merge_av_tracks
 
 logger = logger.bind(name="ForkBili")
@@ -212,15 +212,10 @@ async def _download_range_file(
                 if progress is not None:
                     await progress(downloaded, total)
 
-            results = await asyncio.gather(
-                *(fetch_one(start, end) for start, end in ranges),
-                return_exceptions=True,
-            )
+            # 任一段失败取消其余段，不再等全部段下完才报错（审计第五批 #4）
+            await gather_cancel_others(*(fetch_one(start, end) for start, end in ranges))
         finally:
             os.close(fd)
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
         if dest.stat().st_size != total:
             raise DownloadError(
                 f"DASH 流下载不完整: 期望 {total} 字节, 实际 {dest.stat().st_size} 字节"
@@ -523,7 +518,7 @@ class ForkBiliVideoParseResult(BiliVideoParseResult):
             video_path = output_dir / f"{stem}_video.m4s"
             audio_path = output_dir / f"{stem}_audio.m4a"
             # 音视频双轨并行下载（各轨内部分片再并行，单段重试防 429）
-            await asyncio.gather(
+            await gather_cancel_others(
                 _download_range_file(ref.url, video_path, proxy=proxy, progress=dl_progress),
                 _download_range_file(ref.dash_audio_url, audio_path, proxy=proxy),
             )

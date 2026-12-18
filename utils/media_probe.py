@@ -156,7 +156,9 @@ async def probe_file(file_path: Path) -> ProbeResult:
         FFPROBE, "-v", "error", "-show_format", "-show_streams", "-of", "json", str(file_path)
     )
     result = _parse_probe_json(out)
-    if key is not None:
+    # 空结果（ffprobe 失败/文件未写完）不进 memo：否则同路径文件补完后
+    # 仍读到毒化的空探测（审计第五批小项）。
+    if key is not None and (result.format_name or result.has_video or result.audio_codec):
         if len(_probe_cache) >= _PROBE_CACHE_MAX:
             _probe_cache.clear()
         _probe_cache[key] = result

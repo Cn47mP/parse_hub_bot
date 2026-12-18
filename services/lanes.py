@@ -28,6 +28,10 @@ logger = logger.bind(name="Lanes")
 
 PARSE_CONCURRENCY = 12
 DOWNLOAD_CONCURRENCY = 3
+# 已下载等进道的存量上限（下载中+已下载未处理）：下载出道后批量大视频
+# 下载快于转码会无限堆积填磁盘（审计第五批 #3）。处理道总并发 8，
+# 存量超过它纯占磁盘，封顶 8。
+DOWNLOAD_BACKLOG_LIMIT = 8
 
 
 class Lane(Enum):
@@ -49,8 +53,10 @@ class _LaneSemaphores:
         self._in_use: dict[Lane, int] = {Lane.IMAGE: 0, Lane.VIDEO: 0}
         self._parse_sem: asyncio.Semaphore | None = None
         self._download_sem: asyncio.Semaphore | None = None
+        self._backlog_sem: asyncio.Semaphore | None = None
         self._parse_in_use = 0
         self._download_in_use = 0
+        self._backlog_in_use = 0
 
     def init(self) -> None:
         """队列启动时按配置重建信号量（事件循环绑定在首次等待时）。"""
@@ -61,8 +67,10 @@ class _LaneSemaphores:
         self._in_use = {Lane.IMAGE: 0, Lane.VIDEO: 0}
         self._parse_sem = asyncio.Semaphore(PARSE_CONCURRENCY)
         self._download_sem = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
+        self._backlog_sem = asyncio.Semaphore(DOWNLOAD_BACKLOG_LIMIT)
         self._parse_in_use = 0
         self._download_in_use = 0
+        self._backlog_in_use = 0
         logger.info(
             f"分道并发: 图片道 {bs.image_lane_concurrency}, 视频道 {bs.video_lane_concurrency}"
         )
@@ -81,33 +89,56 @@ class _LaneSemaphores:
             self._in_use[lane] -= 1
             self._sem(lane).release()
 
+    async def _acquire_named(self, name: str) -> None:
+        # 名额等待独立于步骤超时：调用方先 acquire 再进带超时的步骤，
+        # 批量排队时间不计入超时（审计第五批 #2）。
+        if getattr(self, f"_{name}_sem") is None:
+            self.init()
+        sem = getattr(self, f"_{name}_sem")
+        await sem.acquire()
+        setattr(self, f"_{name}_in_use", getattr(self, f"_{name}_in_use") + 1)
+
+    def _release_named(self, name: str) -> None:
+        if getattr(self, f"_{name}_in_use") > 0:
+            setattr(self, f"_{name}_in_use", getattr(self, f"_{name}_in_use") - 1)
+            getattr(self, f"_{name}_sem").release()
+
+    async def acquire_parse(self) -> None:
+        await self._acquire_named("parse")
+
+    def release_parse(self) -> None:
+        self._release_named("parse")
+
+    async def acquire_download(self) -> None:
+        await self._acquire_named("download")
+
+    def release_download(self) -> None:
+        self._release_named("download")
+
+    async def acquire_backlog(self) -> None:
+        """下载存量名额：下载前占、进处理道后放，防已下载堆积填磁盘。"""
+        await self._acquire_named("backlog")
+
+    def release_backlog(self) -> None:
+        self._release_named("backlog")
+
     @asynccontextmanager
     async def parse_slot(self) -> AsyncIterator[None]:
         """解析限流名额：批量链接不再无限并发打各平台。"""
-        if self._parse_sem is None:
-            self.init()
-        assert self._parse_sem is not None
-        await self._parse_sem.acquire()
-        self._parse_in_use += 1
+        await self.acquire_parse()
         try:
             yield
         finally:
-            self._parse_in_use -= 1
-            self._parse_sem.release()
+            self.release_parse()
 
     @asynccontextmanager
     async def download_slot(self) -> AsyncIterator[None]:
         """下载限流名额：下载在占道前进行，单独限并发防磁盘堆大文件。"""
-        if self._download_sem is None:
-            self.init()
-        assert self._download_sem is not None
-        await self._download_sem.acquire()
-        self._download_in_use += 1
+        await self.acquire_download()
         try:
             yield
         finally:
-            self._download_in_use -= 1
-            self._download_sem.release()
+            self.release_download()
 
     def status(self) -> dict[str, int]:
         return {
@@ -119,6 +150,8 @@ class _LaneSemaphores:
             "parse_limit": PARSE_CONCURRENCY,
             "download_in_use": self._download_in_use,
             "download_limit": DOWNLOAD_CONCURRENCY,
+            "backlog_in_use": self._backlog_in_use,
+            "backlog_limit": DOWNLOAD_BACKLOG_LIMIT,
         }
 
 

@@ -73,6 +73,7 @@ def setup_logging(debug: bool = False) -> None:
     logger.add(
         "logs/bot.log",
         rotation="10 MB",
+        retention="14 days",
         level="INFO",
         format=formatter,
         enqueue=True,

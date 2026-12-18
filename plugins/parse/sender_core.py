@@ -72,7 +72,10 @@ async def flood_retry[T](send_coro_fn: Callable[[], Awaitable[T]]) -> T:
             return await send_coro_fn()
         except (FloodWait, FloodPremiumWait, SlowmodeWait) as e:
             wait_seconds = float(e.seconds or 0.5)
-            _note_flood_wait(wait_seconds)
+            # SlowmodeWait 是单聊天慢速模式，不是 bot 全局限制，
+            # 不记全局冷却误伤其他聊天（审计第五批小项）。
+            if not isinstance(e, SlowmodeWait):
+                _note_flood_wait(wait_seconds)
             if wait_seconds > MAX_FLOOD_WAIT or attempt >= MAX_RETRIES - 1:
                 logger.warning(f"{e.ID} 等待 {wait_seconds}s 超上限/重试耗尽, 放弃")
                 raise

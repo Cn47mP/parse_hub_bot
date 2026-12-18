@@ -272,11 +272,9 @@ async def handle_plain_result(
         return True
 
     if req.mode == ParseMode.RAW:
-        await send_raw(sender, result, reporter, _t=req.t_, custom_content=req.custom_content)
-        return True
+        return await send_raw(sender, result, reporter, _t=req.t_, custom_content=req.custom_content)
     if req.mode == ParseMode.ZIP:
-        await send_zip(sender, result, reporter, _t=req.t_, custom_content=req.custom_content)
-        return True
+        return await send_zip(sender, result, reporter, _t=req.t_, custom_content=req.custom_content)
 
     if req.config.rich_media_mode and is_rich_media_result(parse_result):
         if await try_rich_media(req, sender, reporter, result, parse_result, raw_url):

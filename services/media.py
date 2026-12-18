@@ -11,7 +11,7 @@ from PIL import Image
 
 from core import bs
 from log import logger
-from utils.helpers import to_list
+from utils.helpers import gather_cancel_others, to_list
 from utils.media_processing_unit import MediaProcessingUnit
 from utils.media_transcode_runner import TranscodeLimiter, set_default_limiter
 
@@ -174,6 +174,7 @@ async def process_media_files(
             logger.debug(f"处理结果: output_paths={result.output_paths}")
             return ProcessedMedia(media_file, result.output_paths, result.temp_dir, result.as_photos)
 
-    processed_list = list(await asyncio.gather(*(process_one(m) for m in media_files)))
+    # 任一失败取消其余：不再与其余转码/目录清理竞态（审计第五批 #4）
+    processed_list = await gather_cancel_others(*(process_one(m) for m in media_files))
     logger.debug(f"媒体处理完成: 处理数={len(processed_list)}")
     return processed_list

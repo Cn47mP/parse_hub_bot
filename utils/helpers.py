@@ -57,6 +57,23 @@ async def run_cmd(*cmd: str, timeout: float = 30) -> str:
     return stdout.decode().strip()
 
 
+async def gather_cancel_others[T](*coros: Awaitable[T]) -> list[T]:
+    """gather 保序；任一失败/外层取消时取消其余并等它们收尾再抛。
+
+    裸 asyncio.gather 首个异常即返回、其余任务继续跑：会与调用方的
+    目录清理/重试竞态（图集一张失败其余还在转码占槽、下载还在写
+    已被删的目录，审计第五批 #4）。
+    """
+    tasks = [asyncio.ensure_future(c) for c in coros]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
 def to_list[T](v: T | Sequence[T]) -> Sequence[T]:
     return v if isinstance(v, Sequence) else [v]
 

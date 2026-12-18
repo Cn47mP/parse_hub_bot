@@ -180,11 +180,13 @@ def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     async def fake_send_cached(sender: Any, entry: Any, url: str, *, custom_content: str = "") -> None:
         send_calls["cached"].append((entry, url, custom_content))
 
-    async def fake_send_raw(sender: Any, result: Any, rep: Any, *, _t: Any, custom_content: str = "") -> None:
+    async def fake_send_raw(sender: Any, result: Any, rep: Any, *, _t: Any, custom_content: str = "") -> bool:
         send_calls["raw"].append(result)
+        return True
 
-    async def fake_send_zip(sender: Any, result: Any, rep: Any, *, _t: Any, custom_content: str = "") -> None:
+    async def fake_send_zip(sender: Any, result: Any, rep: Any, *, _t: Any, custom_content: str = "") -> bool:
         send_calls["zip"].append(result)
+        return True
 
     async def fake_send_media(sender: Any, parse_result: Any, processed: Any, caption: str, *, _t: Any, **kwargs: Any) -> Any:
         send_calls["media"].append((parse_result, processed, caption))

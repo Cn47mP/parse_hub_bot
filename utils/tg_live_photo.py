@@ -28,7 +28,7 @@ from pathlib import Path
 from pyrogram import Client, raw, utils
 
 from log import logger
-from utils.helpers import PartialSendError, run_subprocess
+from utils.helpers import PartialSendError, gather_cancel_others, run_subprocess
 
 logger = logger.bind(name="LivePhoto")
 
@@ -189,7 +189,7 @@ async def _build_media(
     height: int = 0,
     duration: int = 3,
 ) -> raw.types.InputMediaUploadedPhoto:
-    doc, photo_file = await asyncio.gather(
+    doc, photo_file = await gather_cancel_others(
         _upload_video(client, peer, video, width=width, height=height, duration=duration),
         client.save_file(str(photo)),
     )
@@ -214,7 +214,7 @@ async def _build_album_media(
         photo_ref = await _upload_photo(client, peer, photo)
         return raw.types.InputMediaPhoto(id=photo_ref)
     # 照片与视频段并行上传
-    photo_ref, doc = await asyncio.gather(
+    photo_ref, doc = await gather_cancel_others(
         _upload_photo(client, peer, photo),
         _upload_video(client, peer, video, width=width, height=height, duration=duration),
     )
@@ -278,7 +278,7 @@ async def send_live_photos(
         sent_items = 0
         for batch in _batched(items, 10):
             try:
-                medias = await asyncio.gather(*(build_one(item) for item in batch))
+                medias = await gather_cancel_others(*(build_one(item) for item in batch))
             except Exception as e:
                 if sent_items:
                     raise PartialSendError(f"实况相册部分发送后失败: {e}", sent_count=sent_items) from e

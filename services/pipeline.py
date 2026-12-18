@@ -137,6 +137,7 @@ class ParsePipeline:
         self._result: PipelineResult | None = None
         self._owns_inflight = False
         self._lane: Lane | None = None  # 已占用的处理道
+        self._backlog_held = False  # 已占下载存量名额（进道后释放）
 
     def __enter__(self) -> "ParsePipeline":
         return self
@@ -169,6 +170,7 @@ class ParsePipeline:
     def cleanup(self) -> None:
         """清理流水线输出资源"""
         self.release_lane()
+        self._release_backlog()
         if self._result is not None:
             self._result.cleanup()
 
@@ -177,6 +179,11 @@ class ParsePipeline:
         if self._lane is not None:
             lanes.release(self._lane)
             self._lane = None
+
+    def _release_backlog(self) -> None:
+        if self._backlog_held:
+            lanes.release_backlog()
+            self._backlog_held = False
 
     async def run(self) -> PipelineResult | None:
         """执行流水线，返回 PipelineResult 或 None（失败时已通知）"""
@@ -253,11 +260,13 @@ class ParsePipeline:
             return self._parse_result
         await self._reporter.report(self._t("解 析 中..."))
 
-        async def do_parse() -> AnyParseResult:
-            async with lanes.parse_slot():
-                return await ps.parse(self._url)
-
-        return await self._step("解析", do_parse, timeout=PARSE_STEP_TIMEOUT)
+        # 先占解析名额再进带超时的步骤：排队等名额不计入超时，
+        # 批量链接后面的任务不会还没开始干活就超时（审计第五批 #2）。
+        await lanes.acquire_parse()
+        try:
+            return await self._step("解析", lambda: ps.parse(self._url), timeout=PARSE_STEP_TIMEOUT)
+        finally:
+            lanes.release_parse()
 
     def _maybe_convert_slideshow(self, parse_result: AnyParseResult) -> AnyParseResult:
         """小红书轮播视频笔记：不保留音乐时改走 imageList 原图，不拆帧。"""
@@ -331,21 +340,39 @@ class ParsePipeline:
                 save_metadata=self._save_metadata,
             )
 
-        async def fn() -> DownloadResult:
-            async with lanes.download_slot():
-                return await download_once()
-
-        download_result = await self._step("下载", fn, timeout=60 * 30, retries=2)
+        # 存量名额先占：已下载等进道的总量封顶，防批量大视频填磁盘；
+        # 进处理道后在 _process_step 释放，失败路径这里释放。
+        await lanes.acquire_backlog()
+        self._backlog_held = True
+        try:
+            # 下载名额同样在超时外等（同解析步）。
+            await lanes.acquire_download()
+            try:
+                download_result = await self._step(
+                    "下载", download_once, timeout=60 * 30, retries=2
+                )
+            finally:
+                lanes.release_download()
+        except BaseException:
+            self._release_backlog()
+            raise
         if download_result is None:
+            self._release_backlog()
             return None
         logger.debug(f"下载完成: output_dir={download_result.output_dir}")
         total_size = 0
         for media_file in to_list(download_result.media):
-            try:
-                total_size += Path(media_file.path).stat().st_size
-            except OSError:
-                pass
+            # 实况照片的视频段不在 media.path 里，漏算会让上限形同虚设
+            paths = [media_file.path]
+            if video_path := getattr(media_file, "video_path", None):
+                paths.append(video_path)
+            for path in paths:
+                try:
+                    total_size += Path(path).stat().st_size
+                except OSError:
+                    pass
         if total_size > MAX_DOWNLOAD_TOTAL_BYTES:
+            self._release_backlog()
             shutil.rmtree(download_result.output_dir, ignore_errors=True)
             await self._reporter.report_error(
                 self._t("下载"), ValueError(f"下载内容过大: {total_size / 1024**3:.1f}GB")
@@ -364,9 +391,11 @@ class ParsePipeline:
         try:
             await lanes.acquire(lane)
         except BaseException:
+            self._release_backlog()
             shutil.rmtree(download_result.output_dir, ignore_errors=True)
             raise
         self._lane = lane
+        self._release_backlog()  # 已进道，存量名额让给下一个下载
         logger.debug(f"进入{lane.value}道: url={self._url}")
 
         await self._reporter.report(self._t("处 理 中..."))
