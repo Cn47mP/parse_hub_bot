@@ -22,6 +22,7 @@ fork 优先：这里的每一处修正都是对上游 parsehub 缺陷的修复�
    要不要跟着改；上游不会修这些问题，不要等上游。
 """
 
+import asyncio
 import re
 from typing import Self
 
@@ -30,8 +31,11 @@ from parsehub.errors import ParseHubError
 from parsehub.types import (
     AnyParseResult,
     ContentUnavailableError,
+    DownloadError,
     FallbackAttempt,
+    FallbackError,
     LivePhotoRef,
+    ParseError,
 )
 from urlextract import URLExtract
 
@@ -130,6 +134,32 @@ def is_blacklisted_url(url: str | None) -> bool:
     return any(text == blocked or text.startswith(blocked + "/") for blocked in URL_BLACKLIST)
 
 
+# 确定性失败标记：重试多少次结果都一样（风控/不存在/登录门禁），
+# 零间隔重试只会加重风控（审计第三批 #19）。
+_DETERMINISTIC_MARKERS = ("被风控拦截", "帖子不存在", "作品不存在", "需要登录", "链接无效", "不支持")
+
+
+def _is_retryable(e: BaseException) -> bool:
+    """只重试瞬时错误：网络/超时/429/5xx。确定性失败直接上抛。"""
+    if isinstance(e, ContentUnavailableError):
+        return False
+    if isinstance(e, FallbackError):
+        # 所有回退层都是确定性失败才不重试；有一层是网络类就值得再试
+        return any(_is_retryable(a.error) for a in e.attempts)
+    if isinstance(e, DownloadError) and e.status_code is not None:
+        return e.status_code == 429 or e.status_code >= 500
+    if isinstance(e, ParseError):
+        return not any(marker in str(e) for marker in _DETERMINISTIC_MARKERS)
+    if isinstance(e, (TimeoutError, ConnectionError, OSError)):
+        return True
+    # httpx 等第三方网络异常：按模块名识别，不硬依赖其异常层级
+    module = type(e).__module__.split(".")[0]
+    if module in {"httpx", "aiohttp", "requests"}:
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        return status is None or status == 429 or status >= 500
+    return False
+
+
 def _cookie_failure(pr: AnyParseResult) -> FallbackAttempt | None:
     return next((a for a in pr.fallback_errors if _used_cookie(a.error)), None)
 
@@ -170,6 +200,10 @@ class ParseService:
         p = self.get_platform(url)
 
         max_retries = 3
+        # cookie 失败按请求计数：同一 cookie 在一次请求内重试多次
+        # 只记一次，否则一次请求失败就撞 ALERT_FAIL_STREAK=3 误报失效。
+        cookie_failures: dict[str, Exception] = {}
+        last_error: Exception | None = None
         for attempt in range(1, max_retries + 1):
             cookie = pl_cfg.roll_cookie(p.id)
             cookie_value = cookie.get_secret_value() if cookie else None
@@ -184,19 +218,26 @@ class ParseService:
                     )
                 if cookie_value:
                     if failed := _cookie_failure(pr):
-                        cookie_health.record_failure(p.id, cookie_value, failed.error, url)
+                        cookie_failures[cookie_value] = failed.error
                     else:
                         cookie_health.record_success(cookie_value)
+                        cookie_failures.pop(cookie_value, None)
+                for value, error in cookie_failures.items():
+                    cookie_health.record_failure(p.id, value, error, url)
                 return normalize_parse_result(pr)
             except Exception as e:
+                last_error = e
                 logger.warning(f"解析失败, attempt={attempt}/{max_retries}, err={e}")
-                if isinstance(e, ContentUnavailableError):
-                    raise
                 if cookie_value and _used_cookie(e):
-                    cookie_health.record_failure(p.id, cookie_value, e, url)
-                if attempt >= max_retries:
-                    raise
-        raise
+                    cookie_failures[cookie_value] = e
+                if isinstance(e, ContentUnavailableError) or not _is_retryable(e):
+                    break
+                if attempt < max_retries:
+                    await asyncio.sleep(attempt)  # 退避 1s/2s，不零间隔打平台
+        for value, error in cookie_failures.items():
+            cookie_health.record_failure(p.id, value, error, url)
+        assert last_error is not None
+        raise last_error
 
     async def test_cookie(self, url: str, cookie: str) -> None:
         """用指定 cookie 解析一次, 结果计入该 cookie 的统计"""
@@ -227,6 +268,7 @@ class ParseService:
                 return str(raw_url)
             except Exception as e:
                 logger.warning(f"获取原始 URL 失败, attempt={attempt}/{max_retries}, err={e}")
-                if attempt >= max_retries:
+                if not _is_retryable(e) or attempt >= max_retries:
                     raise
+                await asyncio.sleep(attempt)
         raise

@@ -27,9 +27,11 @@ from plugins.parse.rich import RICH_MEDIA_LIMIT, rich_media_messages
 from plugins.parse.sender_core import MessageSender
 from plugins.parse.sender_media import build_gif_button, media_input
 from services import CacheMedia, CacheMediaType, PipelineResult, StatusReporter
-from utils.helpers import pack_dir_to_tar_gz, to_list
+from utils.helpers import PartialSendError, pack_dir_to_tar_gz, to_list
 
 logger = logger.bind(name="ParseSender")
+
+MAX_ZIP_BYTES = 2 * 1024**3
 
 
 async def send_raw(
@@ -115,6 +117,13 @@ async def send_zip(
         caption = build_caption(result.parse_result, config=sender.config, custom_content=custom_content)
         if result.output_dir is None:
             raise ValueError("缺少打包目录")
+        # 打包前预检总大小：超过 TG 2GB 上限打包了也发不出去，
+        # 先报错而不是白占磁盘/CPU（审计第三批 #21）。
+        total_size = sum(
+            f.stat().st_size for f in result.output_dir.rglob("*") if f.is_file()
+        )
+        if total_size > MAX_ZIP_BYTES:
+            raise ValueError(f"打包内容过大: {total_size / 1024**3:.1f}GB，超过发送上限")
         pack_path = await asyncio.to_thread(pack_dir_to_tar_gz, result.output_dir)
     except Exception as e:
         logger.opt(exception=e).debug("详细堆栈")
@@ -155,9 +164,17 @@ async def send_rich_media(
     slideshow_blocks = [b for b in blocks if not isinstance(b, InputRichBlockDocument)]
 
     media_list: list[CacheMedia] = []
+    sent_messages = 0
     for message in rich_media_messages(blocks, caption_blocks, slideshow=slideshow, limit=RICH_MEDIA_LIMIT):
         await sender.upload_photo()
-        sent = await sender.rich_message(message)
+        try:
+            sent = await sender.rich_message(message)
+        except Exception as e:
+            if sent_messages:
+                # 已发出一部分：上抛 PartialSendError，调用方不得整批重发
+                raise PartialSendError(f"富媒体部分发送后失败: {e}", sent_count=sent_messages) from e
+            raise
+        sent_messages += 1
         if sent:
             media_list.extend(cache_media_from_rich_message(sent))
 

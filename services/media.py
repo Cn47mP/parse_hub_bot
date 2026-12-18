@@ -21,6 +21,9 @@ from core import bs
 # 并设为默认 limiter，/queuestatus 的转码状态读的就是它。
 TRANSCODE_LIMITER = set_default_limiter(TranscodeLimiter(max_slots=1))
 
+# thumb 下载上限（审计第三批 #21）：封面原图再大也用不上，20MB 足够。
+MAX_THUMB_BYTES = 20 * 1024 * 1024
+
 
 @dataclass
 class ProcessedMedia:
@@ -90,15 +93,23 @@ async def fetch_thumb(
     PIL 处理放线程池不堵事件循环。
     """
     try:
+        # thumb 只需 ≤320px，响应超过上限必是异常/非图片，流式读并截断
+        content = b""
         if client is not None:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            content = resp.content
+            async with client.stream("GET", url) as resp:
+                resp.raise_for_status()
+                async for chunk in resp.aiter_bytes(64 * 1024):
+                    content += chunk
+                    if len(content) > MAX_THUMB_BYTES:
+                        raise ValueError("thumb 响应超过大小上限")
         else:
             async with httpx.AsyncClient(timeout=15, follow_redirects=True, trust_env=False) as own_client:
-                resp = await own_client.get(url)
-                resp.raise_for_status()
-                content = resp.content
+                async with own_client.stream("GET", url) as resp:
+                    resp.raise_for_status()
+                    async for chunk in resp.aiter_bytes(64 * 1024):
+                        content += chunk
+                        if len(content) > MAX_THUMB_BYTES:
+                            raise ValueError("thumb 响应超过大小上限")
         return await asyncio.to_thread(make_thumb, content, out_path, aspect=aspect)
     except Exception as e:
         logger.warning(f"缩略图获取失败, 跳过({url}): {e}")

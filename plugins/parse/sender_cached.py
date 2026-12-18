@@ -14,6 +14,7 @@ from plugins.parse.rich import cached_rich_media_blocks, rich_caption_blocks
 from plugins.parse.sender_core import MessageSender
 from plugins.parse.sender_modes import send_rich_media
 from services import CacheEntry, CacheMedia, CacheMediaType
+from utils.helpers import PartialSendError
 
 logger = logger.bind(name="ParseSender")
 
@@ -57,6 +58,9 @@ async def send_cached(sender: MessageSender, entry: CacheEntry, url: str, *, cus
             await send_rich_media(
                 sender, cached_rich_media_blocks(entry.media), caption_blocks, slideshow=sender.config.rich_slideshow
             )
+            return
+        except PartialSendError as e:
+            logger.warning(f"富文本缓存部分发送后失败（已发 {e.sent_count} 条）, 不退回重发: {e}")
             return
         except Exception as e:
             logger.warning(f"富文本缓存发送失败, 退回常规发送: {e}")

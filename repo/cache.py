@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import delete, func, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models.cache import Cache
@@ -15,22 +16,17 @@ class CacheRepo:
         cache = await self._session.scalar(select(Cache).where(Cache.key == key))
         return cache
 
-    async def upsert(self, *, key: str, url: str, entry_json: dict[str, Any], accessed_at: datetime) -> Cache:
-        cache = await self.get(key)
-        if cache is None:
-            cache = Cache(
-                key=key,
-                url=url,
-                entry_json=entry_json,
-                accessed_at=accessed_at,
-            )
-            self._session.add(cache)
-            return cache
-
-        cache.url = url
-        cache.entry_json = entry_json
-        cache.accessed_at = accessed_at
-        return cache
+    async def upsert(self, *, key: str, url: str, entry_json: dict[str, Any], accessed_at: datetime) -> None:
+        # on_conflict_do_update 原子 upsert：先查后插在并发写同一 key 时
+        # 会 IntegrityError（审计第三批 #22）。
+        stmt = sqlite_insert(Cache).values(
+            key=key, url=url, entry_json=entry_json, accessed_at=accessed_at
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[Cache.key],
+            set_={"url": url, "entry_json": entry_json, "accessed_at": accessed_at},
+        )
+        await self._session.execute(stmt)
 
     @staticmethod
     async def touch(cache: Cache, accessed_at: datetime) -> None:

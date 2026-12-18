@@ -9,18 +9,50 @@ from typing import Any
 from log import logger
 
 
-async def run_cmd(*cmd: str, timeout: float = 30) -> str:
-    """运行外部命令并异步读取输出"""
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
+class PartialSendError(Exception):
+    """多批发送已成功一部分后失败：调用方不得整批重发（会重复消息）。
+
+    sent_count 为已成功发出的条数；补发逻辑只处理剩余部分。
+    """
+
+    def __init__(self, message: str, *, sent_count: int = 0) -> None:
+        super().__init__(message)
+        self.sent_count = sent_count
+
+
+async def run_subprocess(
+    cmd: Sequence[str],
+    *,
+    timeout: float | None = None,
+    stdout: int = asyncio.subprocess.PIPE,
+    stderr: int = asyncio.subprocess.PIPE,
+) -> tuple[int, bytes, bytes]:
+    """运行子进程并等它结束，返回 (returncode, stdout, stderr)。
+
+    超时抛 TimeoutError；任务被取消（部署重启/队列取消）抛
+    CancelledError。两种情况都先 kill + wait 回收子进程再抛——
+    否则 ffmpeg 会变孤儿继续占 CPU，转码槽却已释放给下一个
+    （审计第三批 #16）。wait 用 shield 包住，避免取消状态下
+    回收本身又被立刻打断。
+    """
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=stdout, stderr=stderr)
     try:
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except BaseException:
+        if getattr(proc, "returncode", None) is None:
+            proc.kill()
+            await asyncio.shield(proc.wait())
+        raise
+    return proc.returncode or 0, out or b"", err or b""
+
+
+async def run_cmd(*cmd: str, timeout: float = 30) -> str:
+    """运行外部命令并异步读取输出；超时返回空串，取消照常上抛。"""
+    try:
+        _, stdout, _ = await run_subprocess(
+            list(cmd), timeout=timeout, stderr=asyncio.subprocess.DEVNULL
+        )
     except TimeoutError:
-        proc.kill()
-        await proc.wait()
         return ""
     return stdout.decode().strip()
 

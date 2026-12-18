@@ -340,11 +340,17 @@ class _HangingProc:
 
     def __init__(self) -> None:
         self.killed = False
+        self.returncode = None
         self._killed = asyncio.Event()
 
     async def wait(self) -> int:
         await self._killed.wait()
+        self.returncode = -9
         return -9
+
+    async def communicate(self):
+        await self.wait()
+        return b"", b""
 
     def kill(self) -> None:
         self.killed = True

@@ -58,6 +58,7 @@ from parsehub.types.media_file import AniFile
 from parsehub.utils.helpers import UA
 
 from log import logger
+from utils.helpers import run_subprocess
 
 
 logger = logger.bind(name="ForkPixiv")
@@ -73,6 +74,11 @@ _ILLUST_TYPE_UGOIRA = 2
 _UGOIRA_CRF = "16"
 _UGOIRA_PRESET = "slow"
 _UGOIRA_ENCODE_TIMEOUT = 600
+
+# ugoira 帧包上限（审计第三批 #21）：下载/解压都设限，防异常响应填满磁盘。
+MAX_UGOIRA_ZIP_BYTES = 500 * 1024 * 1024
+MAX_UGOIRA_FRAMES = 2000
+MAX_UGOIRA_EXTRACT_BYTES = 1024 * 1024 * 1024
 
 
 class _PixivPlatform:
@@ -253,11 +259,15 @@ class PixivUgoiraParseResult(ImageParseResult):
                     if response.status_code != 200:
                         raise DownloadError(f"ugoira 帧包下载失败: HTTP {response.status_code}")
                     total = int(response.headers.get("content-length") or 0)
+                    if total > MAX_UGOIRA_ZIP_BYTES:
+                        raise DownloadError("ugoira 帧包超过大小上限")
                     downloaded = 0
                     with dest.open("wb") as f:
                         async for chunk in response.aiter_bytes(1024 * 256):
-                            f.write(chunk)
                             downloaded += len(chunk)
+                            if downloaded > MAX_UGOIRA_ZIP_BYTES:
+                                raise DownloadError("ugoira 帧包超过大小上限")
+                            f.write(chunk)
                             if callback and total:
                                 await callback(
                                     downloaded, total, "bytes", *callback_args, **(callback_kwargs or {})
@@ -269,9 +279,14 @@ class PixivUgoiraParseResult(ImageParseResult):
 
     @staticmethod
     def _extract_frames(zip_path: Path, work_dir: Path, frames: list[tuple[str, int]]) -> list[Path]:
+        if len(frames) > MAX_UGOIRA_FRAMES:
+            raise DownloadError("ugoira 帧数超过上限")
         work_dir.mkdir(parents=True, exist_ok=True)
         try:
             with zipfile.ZipFile(zip_path) as zf:
+                # 解压总量预检（zip 炸弹防护）：按目录声明大小求和
+                if sum(info.file_size for info in zf.infolist()) > MAX_UGOIRA_EXTRACT_BYTES:
+                    raise DownloadError("ugoira 帧包解压后超过大小上限")
                 names = set(zf.namelist())
                 missing = [name for name, _ in frames if name not in names]
                 if missing:
@@ -323,19 +338,14 @@ class PixivUgoiraParseResult(ImageParseResult):
             "+faststart",
             str(mp4_path),
         ]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
         try:
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=_UGOIRA_ENCODE_TIMEOUT)
+            rc, _, stderr = await run_subprocess(
+                cmd, timeout=_UGOIRA_ENCODE_TIMEOUT, stdout=asyncio.subprocess.DEVNULL
+            )
         except TimeoutError:
-            proc.kill()
-            await proc.wait()
             raise DownloadError("ugoira 编码超时") from None
-        if proc.returncode != 0 or not mp4_path.exists() or mp4_path.stat().st_size == 0:
-            logger.warning(f"ugoira 编码失败(rc={proc.returncode}): {stderr.decode(errors='replace')[-300:]}")
+        if rc != 0 or not mp4_path.exists() or mp4_path.stat().st_size == 0:
+            logger.warning(f"ugoira 编码失败(rc={rc}): {stderr.decode(errors='replace')[-300:]}")
             raise DownloadError("ugoira 编码失败")
 
 

@@ -18,6 +18,10 @@ from parsehub.types import ImageFile, ImageRef
 
 _HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
+# 单图大小上限：微信原图 30MB 级已是大的，100MB 以上必是异常响应
+# （审计第三批 #21：整图入内存 + 无上限）。
+MAX_IMAGE_BYTES = 100 * 1024 * 1024
+
 
 async def download_images_parallel(
     refs: list[ImageRef],
@@ -47,11 +51,18 @@ async def download_images_parallel(
             async with semaphore:
                 for attempt in range(4):
                     try:
-                        resp = await client.get(ref.url)
-                        resp.raise_for_status()
-                        if not resp.content:
+                        # 流式落盘 + 上限：不整图进内存，超限立即断开
+                        size = 0
+                        async with client.stream("GET", ref.url) as resp:
+                            resp.raise_for_status()
+                            with path.open("wb") as f:
+                                async for chunk in resp.aiter_bytes(256 * 1024):
+                                    size += len(chunk)
+                                    if size > MAX_IMAGE_BYTES:
+                                        raise ValueError(f"图片超过大小上限 {MAX_IMAGE_BYTES} 字节")
+                                    f.write(chunk)
+                        if size == 0:
                             raise ValueError("空响应")
-                        path.write_bytes(resp.content)
                         results[i] = ImageFile(path=path, width=ref.width, height=ref.height)
                         return
                     except Exception as e:  # CDN 连接重置等瞬时错误，单图重试

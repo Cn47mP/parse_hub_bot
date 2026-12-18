@@ -51,6 +51,7 @@ from plugins.helpers import (
     create_richtext_telegraph,
 )
 from plugins.parse.reporters import InlineStatusReporter
+from plugins.parse.sender_core import flood_retry
 from repo.settings import SettingsConfig
 from services import ParseService, SettingsService, UserService
 from services.cache import CacheEntry, CacheMediaType, parse_cache, persistent_cache
@@ -104,7 +105,7 @@ async def inline_parse_tip(_: Client, inline_query: InlineQuery) -> None:
             thumb_url=SEARCH_ICON,
         )
     ]
-    await inline_query.answer(results=results, cache_time=1)
+    await flood_retry(lambda: inline_query.answer(results=results, cache_time=1))
 
 
 @Client.on_inline_query(platform_filter(False) & allowed_users_filter)
@@ -118,7 +119,7 @@ async def call_inline_parse(cli: Client, inline_query: InlineQuery) -> None:
     if cached := await persistent_cache.get(raw_url):
         logger.debug("inline: 缓存命中, 构建 cached 结果")
         results = build_cached_inline_results(cached, raw_url, lang, config)
-        await inline_query.answer(results[:50], cache_time=60)
+        await flood_retry(lambda: inline_query.answer(results[:50], cache_time=60))
         return
 
     parse_result = await parse_cache.get(raw_url)
@@ -128,7 +129,7 @@ async def call_inline_parse(cli: Client, inline_query: InlineQuery) -> None:
 
     results = await build_inline_results(parse_result, cli, lang, config)
     logger.debug(f"inline 查询完成, 返回 {len(results)} 个结果")
-    await inline_query.answer(results[:50], cache_time=0)
+    await flood_retry(lambda: inline_query.answer(results[:50], cache_time=0))
 
 
 @Client.on_chosen_inline_result()

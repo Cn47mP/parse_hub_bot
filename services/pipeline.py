@@ -19,7 +19,28 @@ from utils.helpers import to_list
 
 logger = logger.bind(name="Pipeline")
 
-_inflight: dict[str, asyncio.Event] = {}
+# 各步总超时（审计第三批 #20）：解析/媒体处理此前无超时，平台挂死
+# 或 ffmpeg 挂住能把请求无限期吊住。媒体处理含转码（上限 3h），
+# 给 4h；解析给 5 分钟（内部已有重试+退避）。
+PARSE_STEP_TIMEOUT = 300.0
+MEDIA_STEP_TIMEOUT = 4 * 3600.0
+# singleflight 等待上限：owner 异常挂死时等待者不无限等。
+SINGLEFLIGHT_WAIT_TIMEOUT = 1800.0
+# 主下载总量上限：上游下载器无大小限制，异常作品能把磁盘填满
+# 连环失败（审计第三批 #21）。单文件 TG 上限 2GB、视频可分割，
+# 总量给 8GB 余量。
+MAX_DOWNLOAD_TOTAL_BYTES = 8 * 1024**3
+
+
+@dataclass
+class _InflightEntry:
+    event: asyncio.Event = field(default_factory=asyncio.Event)
+    # owner 结果：True=成功（等待者查缓存即可），False=失败
+    # （只允许一个等待者接手重跑，其余继续等新 owner）。
+    succeeded: bool = False
+
+
+_inflight: dict[str, _InflightEntry] = {}
 
 
 class StatusReporter(Protocol):
@@ -131,13 +152,15 @@ class ParsePipeline:
         """是否因 singleflight 而等待了其他流水线"""
         return self._waited
 
-    def finish(self) -> None:
-        """释放等待同一 URL 的 singleflight 调用方"""
+    def finish(self, *, succeeded: bool | None = None) -> None:
+        """释放等待同一 URL 的 singleflight 调用方，并告知 owner 成败。"""
         if not self._owns_inflight:
             return
-        event = _inflight.pop(self._raw_url, None)
-        if event is not None:
-            event.set()
+        entry = _inflight.pop(self._raw_url, None)
+        if entry is not None:
+            if succeeded is not None:
+                entry.succeeded = succeeded
+            entry.event.set()
         self._owns_inflight = False
 
     def cleanup(self) -> None:
@@ -158,30 +181,51 @@ class ParsePipeline:
         """执行流水线，返回 PipelineResult 或 None（失败时已通知）"""
         if self._singleflight:
             key = self._raw_url
-            existing = _inflight.get(key)
-
-            if existing is not None:
+            while True:
+                existing = _inflight.get(key)
+                if existing is None:
+                    _inflight[key] = _InflightEntry()
+                    self._owns_inflight = True
+                    break
+                # 等待者：等 owner 结束（有上限）；owner 成功则返回 None
+                # 让调用方查缓存；owner 失败只允许一个等待者接手成为
+                # 新 owner 重跑，其余继续等——不再 N 个等待者各全量重跑。
                 self._waited = True
                 logger.debug(f"Singleflight 命中, 等待已有流水线: url={key}")
                 await self._reporter.report(self._t("已有相同任务正在解析, 等待解析完成..."))
-                await existing.wait()
-                await self._reporter.dismiss()
-                return None
-
-            event = asyncio.Event()
-            _inflight[key] = event
-            self._owns_inflight = True
+                try:
+                    await asyncio.wait_for(existing.event.wait(), timeout=SINGLEFLIGHT_WAIT_TIMEOUT)
+                except TimeoutError:
+                    logger.warning(f"Singleflight 等待超时, 放弃等待: url={key}")
+                    await self._reporter.dismiss()
+                    return None
+                if existing.succeeded:
+                    await self._reporter.dismiss()
+                    return None
+                # owner 失败：尝试接手（无 await 的检查+占位是原子的）
+                if key not in _inflight:
+                    _inflight[key] = _InflightEntry()
+                    self._owns_inflight = True
+                    logger.debug(f"Singleflight owner 失败, 接手重跑: url={key}")
+                    break
+                # 已有其他等待者接手，继续等新 owner
 
         try:
             result = await self._execute()
             self._result = result
             if result is None:
                 logger.debug("流水线失败, 立即释放等待者")
-                self.finish()
+                self.finish(succeeded=False)
+            else:
+                # 成功结果先不释放：等 dispatch 写完缓存再 finish，
+                # 等待者醒来查缓存才查得到（调用方 with 退出时 finish）。
+                entry = _inflight.get(self._raw_url)
+                if entry is not None:
+                    entry.succeeded = True
             return result
         except BaseException:
             logger.debug("流水线异常, 立即释放等待者")
-            self.finish()
+            self.finish(succeeded=False)
             raise
 
     async def _execute(self) -> PipelineResult | None:
@@ -201,7 +245,7 @@ class ParsePipeline:
                 async with lanes.parse_slot():
                     return await ps.parse(self._url)
 
-            parse_result = await self._step("解析", do_parse)
+            parse_result = await self._step("解析", do_parse, timeout=PARSE_STEP_TIMEOUT)
             if parse_result is None:
                 return None
 
@@ -288,6 +332,18 @@ class ParsePipeline:
         if download_result is None:
             return None
         logger.debug(f"下载完成: output_dir={download_result.output_dir}")
+        total_size = 0
+        for media_file in to_list(download_result.media):
+            try:
+                total_size += Path(media_file.path).stat().st_size
+            except OSError:
+                pass
+        if total_size > MAX_DOWNLOAD_TOTAL_BYTES:
+            shutil.rmtree(download_result.output_dir, ignore_errors=True)
+            await self._reporter.report_error(
+                self._t("下载"), ValueError(f"下载内容过大: {total_size / 1024**3:.1f}GB")
+            )
+            return None
 
         # ── 2.5 分道：下载完才占道，占道只管处理段 ──
         try:
@@ -313,6 +369,7 @@ class ParsePipeline:
             "媒体处理",
             lambda: process_media_files(download_result, slideshow_keep_music=self._slideshow_keep_music),
             cleanup=lambda: shutil.rmtree(download_result.output_dir, ignore_errors=True),
+            timeout=MEDIA_STEP_TIMEOUT,
         )
         if maybe_processed_list is None:
             return None

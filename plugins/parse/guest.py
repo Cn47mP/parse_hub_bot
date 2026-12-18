@@ -31,6 +31,7 @@ from plugins.parse.rich import (
     rich_caption_blocks,
     rich_media_messages,
 )
+from plugins.parse.sender_core import flood_retry
 from repo.settings import SettingsConfig
 from services import ParseService, SettingsService, UserService
 from services.cache import CacheEntry, parse_cache, persistent_cache
@@ -129,8 +130,12 @@ class _GuestResponder:
                 logger.warning(f"guest 文本兜底构建失败({type(e2).__name__}): {e2}")
                 return
         try:
-            r = await self._cli.invoke(
-                raw.functions.messages.SetBotGuestChatResult(query_id=int(self._query_id), result=written)
+            # FloodWait 时 query_id 未被消耗，可等冷却后重试（上限内）；
+            # 其他异常仍按失败处理，不重复消耗。
+            r = await flood_retry(
+                lambda: self._cli.invoke(
+                    raw.functions.messages.SetBotGuestChatResult(query_id=int(self._query_id), result=written)
+                )
             )
             logger.debug(f"guest 回复成功: {r}")
         except Exception as e:

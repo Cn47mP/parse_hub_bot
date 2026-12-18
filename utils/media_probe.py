@@ -18,7 +18,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from utils.helpers import run_cmd
+from utils.helpers import run_cmd, run_subprocess
 
 # ffmpeg/ffprobe 可执行文件路径。
 # Windows 的 winloop 不解析 PATH 中的命令名（子进程报 WinError 3），必须给完整路径；
@@ -275,26 +275,12 @@ async def _encoder_really_works(encoder: str) -> bool:
         "-",
     ]
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+        rc, _, stderr = await run_subprocess(cmd, timeout=30, stdout=asyncio.subprocess.DEVNULL)
     except Exception:
-        # 超时也要杀掉试跑子进程再返回：否则超时的 ffmpeg 会在后台继续占 CPU。
-        # proc 可能还没建出来（create_subprocess_exec 本身抛错），先取一下。
-        proc = locals().get("proc")
-        if proc is not None:
-            try:
-                proc.kill()
-                await proc.wait()
-            except Exception:
-                pass
         return False
-    if proc.returncode != 0:
+    if rc != 0:
         logger.debug(
-            f"硬件编码器 {encoder} 实测不可用(rc={proc.returncode}): "
+            f"硬件编码器 {encoder} 实测不可用(rc={rc}): "
             f"{stderr.decode(errors='replace')[-200:]}"
         )
         return False

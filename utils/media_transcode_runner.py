@@ -27,10 +27,14 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from utils.helpers import run_subprocess
 from utils.media_probe import FFMPEG, get_audio_codec
 
 # 默认转码槽位数：与生产实测的并行转码数一致。
 DEFAULT_TRANSCODE_SLOTS = 2
+
+# 单次转码超时绝对上限（秒）：再长的视频也不许占死转码槽超过 3 小时。
+TRANSCODE_TIMEOUT_CAP = 3 * 3600
 
 # ffmpeg 执行器：跑一条命令，返回 (退出码, stderr 尾部)。
 # 默认走真实子进程；测试注入假执行器（sleep 一下即返回），不跑真实长转码。
@@ -39,22 +43,13 @@ Executor = Callable[[list[str], float], Awaitable[tuple[int, str]]]
 
 
 async def _default_executor(cmd: list[str], timeout: float) -> tuple[int, str]:
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
-    )
     try:
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        rc, _, stderr = await run_subprocess(cmd, timeout=timeout, stdout=asyncio.subprocess.DEVNULL)
     except TimeoutError:
-        # 超时后必须杀掉子进程再返回：否则超时的 ffmpeg 会在后台继续占 CPU，
-        # 直到它自己跑完（长转码可达数十分钟），且无人回收。
-        # 与 utils.helpers.run_cmd 的超时处理一致：kill + wait。
-        proc.kill()
-        await proc.wait()
+        # 超时已由 run_subprocess kill+wait 回收，不留孤儿 ffmpeg。
         return -1, ""
-    if proc.returncode != 0:
-        return proc.returncode, stderr.decode(errors="replace")[-200:]
+    if rc != 0:
+        return rc, stderr.decode(errors="replace")[-200:]
     return 0, ""
 
 
@@ -163,9 +158,10 @@ async def run_transcode(
 ) -> bool:
     """在转码槽位内运行转码命令，按源时长估算超时；超时/失败视为失败（不卡死 bot）。
 
-    超时规则与原来一致：max(600, duration * 30) 秒。
+    超时规则：max(600, duration * 30) 秒，绝对上限 TRANSCODE_TIMEOUT_CAP
+    ——2 小时视频按旧规则能占死唯一转码槽 60 小时（审计第三批 #17）。
     """
-    timeout = max(600, int(duration * 30))
+    timeout = min(TRANSCODE_TIMEOUT_CAP, max(600, int(duration * 30)))
     run = executor or _default_executor
     lim = limiter or get_default_limiter()
     name = job_name or (Path(cmd[cmd.index("-y") + 1]).name if "-y" in cmd else "transcode")
@@ -207,21 +203,9 @@ async def remux_to_mp4(file_path: Path, output_dir: Path, *, logger) -> Path:
         "-y",
         str(out),
     ]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=600)
-    except TimeoutError:
-        # 超时也要先杀掉 remux 子进程再往上抛：否则超时的 ffmpeg 会在后台继续占 CPU。
-        # 异常本身照常往上抛（调用方行为不变），只是不留一个没人管的子进程。
-        proc.kill()
-        await proc.wait()
-        raise
-    if proc.returncode != 0 or not out.exists() or out.stat().st_size == 0:
-        logger(f"remux 失败(rc={proc.returncode}): {stderr.decode(errors='replace')[-300:]}")
+    rc, _, stderr = await run_subprocess(cmd, timeout=600, stdout=asyncio.subprocess.DEVNULL)
+    if rc != 0 or not out.exists() or out.stat().st_size == 0:
+        logger(f"remux 失败(rc={rc}): {stderr.decode(errors='replace')[-300:]}")
         raise RuntimeError(f"remux to mp4 failed: {file_path}")
     return out
 
@@ -251,18 +235,8 @@ async def merge_av_tracks(video_path: Path, audio_path: Path, output_dir: Path, 
         "+faststart",
         str(out),
     ]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=600)
-    except TimeoutError:
-        proc.kill()
-        await proc.wait()
-        raise
-    if proc.returncode != 0 or not out.exists() or out.stat().st_size == 0:
-        logger(f"音视频合并失败(rc={proc.returncode}): {stderr.decode(errors='replace')[-300:]}")
+    rc, _, stderr = await run_subprocess(cmd, timeout=600, stdout=asyncio.subprocess.DEVNULL)
+    if rc != 0 or not out.exists() or out.stat().st_size == 0:
+        logger(f"音视频合并失败(rc={rc}): {stderr.decode(errors='replace')[-300:]}")
         raise RuntimeError(f"merge av tracks failed: {video_path} + {audio_path}")
     return out

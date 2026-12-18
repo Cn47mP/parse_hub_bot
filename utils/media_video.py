@@ -16,6 +16,7 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 
+from utils.helpers import run_subprocess
 from utils.media_probe import (
     FFMPEG,
     audio_can_copy,
@@ -48,6 +49,11 @@ TG_MAX_VIDEO_SIZE = 2000 * 1000**2
 # 超时说明 ffmpeg 已挂住，不能让 worker 永远等下去（与转码/ remux 的
 # wait_for + kill + 回收模式一致，见 utils/media_transcode_runner.py）。
 SPLIT_SEGMENT_TIMEOUT = 600
+
+# 分割段数上限：防异常时长/产物让循环切出成百上千段（审计 #17/#21）。
+MAX_SPLIT_PARTS = 100
+# 轮播拆帧上限：2fps×1h 能拆 7200 张；超过就不是轮播图集了（审计 #21）。
+MAX_SLIDESHOW_FRAMES = 300
 
 
 class VideoProcessor:
@@ -184,14 +190,20 @@ class VideoProcessor:
         """轮播视频逐帧拆图（JPG 质量 100），相邻重复帧去重。"""
         frames_dir = self.output_dir / (file_path.stem + "_frames")
         frames_dir.mkdir(parents=True, exist_ok=True)
-        cmd = [FFMPEG, "-i", str(file_path), "-q:v", "1", "-y", str(frames_dir / "%04d.jpg")]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
-        )
+        cmd = [
+            FFMPEG, "-i", str(file_path),
+            "-frames:v", str(MAX_SLIDESHOW_FRAMES),
+            "-q:v", "1", "-y", str(frames_dir / "%04d.jpg"),
+        ]
         try:
-            await asyncio.wait_for(proc.wait(), timeout=600)
+            rc, _, _ = await run_subprocess(
+                cmd, timeout=600,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
         except TimeoutError:
-            proc.kill()
+            return []
+        if rc != 0:
+            self.logger(f"轮播拆帧 ffmpeg 失败 rc={rc}")
             return []
         frames = sorted(frames_dir.glob("*.jpg"))
         # 相邻帧感知去重：同一张图停留多帧时重编码噪声使文件大小不同，
@@ -343,8 +355,9 @@ class VideoProcessor:
 
         cur, part, output_paths = 0, 1, []
         while cur < total_duration:
+            if part > MAX_SPLIT_PARTS:
+                raise RuntimeError(f"split video 超过段数上限 {MAX_SPLIT_PARTS}: {file_path}")
             out_file = split_dir / f"{base}_part_{part:03d}.{ext}"
-            output_paths.append(out_file)
             cmd = [
                 FFMPEG,
                 "-ss",
@@ -357,28 +370,27 @@ class VideoProcessor:
                 "-y",
                 str(out_file),
             ]
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
             try:
-                await asyncio.wait_for(proc.wait(), timeout=segment_timeout)
+                rc, _, _ = await run_subprocess(
+                    cmd, timeout=segment_timeout,
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                )
             except TimeoutError:
-                # 超时后必须先杀掉子进程再往上抛：否则挂住的 ffmpeg 会在后台
-                # 继续占资源，且无人回收（与转码/ remux 的超时处理一致）。
-                self.logger(f"分割 part {part} 超时（>{segment_timeout:g}s），杀掉 ffmpeg，分割失败")
-                proc.kill()
-                await proc.wait()
-                raise RuntimeError(f"split video timed out: {file_path} (part {part})")
+                self.logger(f"分割 part {part} 超时（>{segment_timeout:g}s），分割失败")
+                raise RuntimeError(f"split video timed out: {file_path} (part {part})") from None
+            if rc != 0 or not out_file.exists() or out_file.stat().st_size == 0:
+                raise RuntimeError(f"split video failed: {file_path} (part {part}, rc={rc})")
 
             new_dur = int(await get_duration(out_file))
             self.logger(f"分割 part {part}: offset={cur}s, duration={new_dur}s, file={out_file}")
             if new_dur <= 0:
-                break
-            cur += new_dur
-            if cur < total_duration:
-                cur = max(cur - int(keep_sec), 0)
+                raise RuntimeError(f"split video 产物时长为 0: {file_path} (part {part})")
+            output_paths.append(out_file)
+            # 前进量必须为正：new_dur <= keep_sec 时 cur 不前进会无限循环切同一段。
+            advance = new_dur - int(keep_sec) if cur + new_dur < total_duration else new_dur
+            if advance <= 0:
+                raise RuntimeError(f"split video 无法前进: {file_path} (part {part}, duration={new_dur}s)")
+            cur += advance
             part += 1
 
         self.logger(f"视频分割完成: {len(output_paths)} 段")

@@ -5,13 +5,21 @@
 
 import asyncio
 import os
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, BinaryIO, cast
 
 from pyrogram import Client, enums
-from pyrogram.errors import FloodWait, Forbidden, SlowmodeWait, WebpageCurlFailed, WebpageMediaEmpty
+from pyrogram.errors import (
+    FloodPremiumWait,
+    FloodWait,
+    Forbidden,
+    SlowmodeWait,
+    WebpageCurlFailed,
+    WebpageMediaEmpty,
+)
 from pyrogram.types import (
     InlineKeyboardMarkup as Ikm,
 )
@@ -30,6 +38,47 @@ from utils.helpers import to_list
 
 logger = logger.bind(name="ParseSender")
 MAX_RETRIES = 5
+# FloodWait 等待上限（秒）：超过就直接失败，不占着发送锁睡几小时。
+MAX_FLOOD_WAIT = 120.0
+
+# 全局冷却：FloodWait 是 bot 全局限制，一个聊天撞上后其他聊天/
+# inline/guest 继续撞只会延长限制。记录冷却截止时刻（monotonic），
+# 所有发送在尝试前先等冷却结束（同样受 MAX_FLOOD_WAIT 上限约束，
+# 超过上限的冷却不阻塞、直接尝试并按失败处理）。
+_flood_cooldown_until = 0.0
+
+
+def _note_flood_wait(seconds: float) -> None:
+    global _flood_cooldown_until
+    _flood_cooldown_until = max(_flood_cooldown_until, time.monotonic() + seconds)
+
+
+async def _wait_flood_cooldown() -> None:
+    remaining = _flood_cooldown_until - time.monotonic()
+    if 0 < remaining <= MAX_FLOOD_WAIT:
+        await asyncio.sleep(remaining)
+
+
+async def flood_retry[T](send_coro_fn: Callable[[], Awaitable[T]]) -> T:
+    """带 FloodWait 处理的发送重试：等待有上限 + 全局冷却。
+
+    inline/guest 的 answer/invoke 也走这里（审计第三批 #15）。
+    FloodPremiumWait 与 FloodWait 同等处理；等待超过上限直接上抛，
+    不占发送锁/不挂死请求。
+    """
+    for attempt in range(MAX_RETRIES):
+        await _wait_flood_cooldown()
+        try:
+            return await send_coro_fn()
+        except (FloodWait, FloodPremiumWait, SlowmodeWait) as e:
+            wait_seconds = float(e.seconds or 0.5)
+            _note_flood_wait(wait_seconds)
+            if wait_seconds > MAX_FLOOD_WAIT or attempt >= MAX_RETRIES - 1:
+                logger.warning(f"{e.ID} 等待 {wait_seconds}s 超上限/重试耗尽, 放弃")
+                raise
+            logger.warning(f"{e.ID} 重试 ({attempt + 1}/{MAX_RETRIES})，等待 {wait_seconds}s")
+            await asyncio.sleep(wait_seconds)
+    raise RuntimeError("消息发送失败")
 
 
 type ReplyMediaGroupItem = InputMediaPhoto | InputMediaVideo | InputMediaDocument
@@ -74,27 +123,22 @@ class MessageSender:
 
     @staticmethod
     async def _send[T](send_coro_fn: Callable[[], Awaitable[T]]) -> T:
-        for attempt in range(MAX_RETRIES):
-            try:
-                return await send_coro_fn()
-            except (FloodWait, SlowmodeWait) as e:
-                if attempt < MAX_RETRIES - 1:
-                    wait_seconds = e.seconds or 0.5
-                    logger.warning(f"{e.ID} 重试 ({attempt + 1}/{MAX_RETRIES})，等待 {wait_seconds}s")
-                    await asyncio.sleep(float(wait_seconds))
-                else:
-                    raise
-            except Forbidden as e:
-                logger.warning(f"消息发送失败, Bot 无权限: {e}")
-                raise
-            except Exception as e:
-                logger.warning(f"消息发送失败: {e}")
-                raise
-            await asyncio.sleep(0.5)
-        raise RuntimeError("消息发送失败")
+        try:
+            return await flood_retry(send_coro_fn)
+        except Forbidden as e:
+            logger.warning(f"消息发送失败, Bot 无权限: {e}")
+            raise
+        except Exception as e:
+            logger.warning(f"消息发送失败: {e}")
+            raise
 
     async def chat_action(self, action: enums.ChatAction) -> None:
-        await self.msg.reply_chat_action(action)
+        # chat_action 只是"正在上传"提示，失败（FloodWait 等）绝不能
+        # 吞掉正文发送（审计第三批 #15）。
+        try:
+            await self.msg.reply_chat_action(action)
+        except Exception as e:
+            logger.debug(f"chat_action 失败, 忽略: {e}")
 
     async def typing(self) -> None:
         await self.chat_action(enums.ChatAction.TYPING)

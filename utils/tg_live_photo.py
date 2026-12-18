@@ -28,6 +28,7 @@ from pathlib import Path
 from pyrogram import Client, raw, utils
 
 from log import logger
+from utils.helpers import PartialSendError, run_subprocess
 
 logger = logger.bind(name="LivePhoto")
 
@@ -64,8 +65,8 @@ async def _mux_silent_audio(src: str | Path, dst: str | Path) -> bool:
     成功返回 True；失败返回 False（调用方原样返回源文件，绝不阻断发送）。
     """
     try:
-        proc = await asyncio.create_subprocess_exec(
-            _FFMPEG,
+        rc, _, stderr = await run_subprocess(
+            [_FFMPEG,
             "-y",
             "-v",
             "error",
@@ -86,19 +87,15 @@ async def _mux_silent_audio(src: str | Path, dst: str | Path) -> bool:
             "aac",
             "-movflags",
             "+faststart",
-            str(dst),
+            str(dst)],
+            timeout=120,
             stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
         )
-        try:
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return False
+    except TimeoutError:
+        return False
     except OSError:
         return False
-    if proc.returncode != 0:
+    if rc != 0:
         logger.warning(f"补静音音轨失败(原样发送): src={src}, error={stderr.decode(errors='ignore').strip()}")
         return False
     return Path(dst).exists()
@@ -278,8 +275,14 @@ async def send_live_photos(
                     client, peer, photo, video, width=width, height=height, duration=_duration_seconds(duration)
                 )
 
+        sent_items = 0
         for batch in _batched(items, 10):
-            medias = await asyncio.gather(*(build_one(item) for item in batch))
+            try:
+                medias = await asyncio.gather(*(build_one(item) for item in batch))
+            except Exception as e:
+                if sent_items:
+                    raise PartialSendError(f"实况相册部分发送后失败: {e}", sent_count=sent_items) from e
+                raise
             multi: list[raw.types.InputSingleMedia] = []
             for media in medias:
                 multi.append(
@@ -291,9 +294,15 @@ async def send_live_photos(
                     )
                 )
                 first = False
-            result = await client.invoke(
-                raw.functions.messages.SendMultiMedia(peer=peer, multi_media=multi)
-            )
+            try:
+                result = await client.invoke(
+                    raw.functions.messages.SendMultiMedia(peer=peer, multi_media=multi)
+                )
+            except Exception as e:
+                if sent_items:
+                    raise PartialSendError(f"实况相册部分发送后失败: {e}", sent_count=sent_items) from e
+                raise
+            sent_items += len(batch)
             for update in result.updates:
                 message = getattr(update, "message", None)
                 if message is not None and getattr(message, "id", None):

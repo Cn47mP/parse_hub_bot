@@ -31,7 +31,7 @@ from plugins.parse.sender import (
 from repo.settings import ParseMode
 from services import CacheEntry, CacheParseResult, ParsePipeline, ParseService
 from services.cache import parse_cache, persistent_cache
-from utils.helpers import to_list
+from utils.helpers import PartialSendError, to_list
 from utils.rate_limit import ParseRateLimitExceeded
 
 if TYPE_CHECKING:
@@ -39,6 +39,23 @@ if TYPE_CHECKING:
     from services.pipeline import PipelineResult
 
 logger = logger.bind(name="Parse")
+
+
+async def _best_effort(coro, what: str) -> None:
+    """收尾动作 best-effort：发送已成功时，写缓存/删状态消息失败
+    不得把成功翻转成失败（用户会重发导致重复，审计第三批 #22）。"""
+    try:
+        await coro
+    except Exception as e:
+        logger.warning(f"收尾失败（忽略）: {what}: {e}")
+
+
+async def _best_effort_dismiss(reporter: MessageStatusReporter) -> None:
+    await _best_effort(reporter.dismiss(), "dismiss")
+
+
+async def _best_effort_cache_set(key: str, entry: CacheEntry) -> None:
+    await _best_effort(persistent_cache.set(key, entry), "persistent_cache.set")
 
 
 def cache_key_url(raw_url: str, req: ParseRequest) -> str:
@@ -139,7 +156,7 @@ async def dispatch_result(
     # token 从 raw_url 清掉，点开就是风控页（2026-12-17 用户反馈）。
     if getattr(parse_result.platform, "id", None) == "xhs":
         parse_result.raw_url = req.url
-    await parse_cache.set(raw_url, result.source_parse_result or parse_result)
+    await _best_effort(parse_cache.set(raw_url, result.source_parse_result or parse_result), "parse_cache.set")
 
     if isinstance(parse_result, RichTextParseResult):
         async with send_lock(req.chat_id):
@@ -181,7 +198,7 @@ async def handle_rich_text(
             await sender.rich_message(
                 rich_message=InputRichMessage(markdown=caption),
             )
-            await persistent_cache.set(
+            await _best_effort_cache_set(
                 cache_key_url(raw_url, req),
                 CacheEntry(
                     parse_result=CacheParseResult(
@@ -190,7 +207,7 @@ async def handle_rich_text(
                     rich=True,
                 ),
             )
-            await reporter.dismiss()
+            await _best_effort_dismiss(reporter)
             return True
 
     # Telegraph 发送
@@ -210,14 +227,14 @@ async def handle_rich_text(
         custom_content=req.custom_content,
     )
     await sender.text_with_preview_above(caption)
-    await persistent_cache.set(
+    await _best_effort_cache_set(
         cache_key_url(raw_url, req),
         CacheEntry(
             parse_result=CacheParseResult(title=parse_result.title, content=parse_result.content),
             telegraph_url=ph_url,
         ),
     )
-    await reporter.dismiss()
+    await _best_effort_dismiss(reporter)
     return True
 
 
@@ -240,7 +257,7 @@ async def handle_plain_result(
     ):
         await sender.typing()
         await sender.text_no_preview(caption, reply_markup=build_gif_button(to_list(parse_result.media)))
-        await reporter.dismiss()
+        await _best_effort_dismiss(reporter)
         return True
 
     if not result.processed_list:
@@ -250,8 +267,8 @@ async def handle_plain_result(
         cache_entry = CacheEntry(
             parse_result=CacheParseResult(title=parse_result.title, content=parse_result.content)
         )
-        await persistent_cache.set(cache_key_url(raw_url, req), cache_entry)
-        await reporter.dismiss()
+        await _best_effort_cache_set(cache_key_url(raw_url, req), cache_entry)
+        await _best_effort_dismiss(reporter)
         return True
 
     if req.mode == ParseMode.RAW:
@@ -272,8 +289,8 @@ async def handle_plain_result(
             sender, parse_result, result.processed_list, caption, _t=req.t_, prepared_covers=prepared_covers
         )
         if media_cache_entry:
-            await persistent_cache.set(cache_key_url(raw_url, req), media_cache_entry)
-        await reporter.dismiss()
+            await _best_effort_cache_set(cache_key_url(raw_url, req), media_cache_entry)
+        await _best_effort_dismiss(reporter)
         return True
     except Exception as e:
         logger.exception(e)
@@ -307,6 +324,10 @@ async def try_rich_media(
             custom_content=req.custom_content,
         )
         media_list = await send_rich_media(sender, blocks, caption_blocks, slideshow=req.config.rich_slideshow)
+    except PartialSendError as e:
+        logger.warning(f"富媒体部分发送后失败（已发 {e.sent_count} 条）, 不退回重发: {e}")
+        await _best_effort_dismiss(reporter)
+        return True
     except Exception as e:
         logger.warning(f"富文本媒体发送失败, 退回常规媒体发送: {e}")
         return False
@@ -316,7 +337,7 @@ async def try_rich_media(
             reply_markup=build_gif_button(to_list(parse_result.media)),
         )
     elif media_list is not None:
-        await persistent_cache.set(
+        await _best_effort_cache_set(
             cache_key_url(raw_url, req),
             CacheEntry(
                 parse_result=CacheParseResult(title=parse_result.title, content=parse_result.content),
@@ -324,7 +345,7 @@ async def try_rich_media(
                 rich_media=True,
             ),
         )
-    await reporter.dismiss()
+    await _best_effort_dismiss(reporter)
     return True
 
 

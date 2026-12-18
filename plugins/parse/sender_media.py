@@ -44,7 +44,7 @@ from plugins.parse.sender_cover import _prefetch_covers
 from plugins.parse.sender_live import build_live_photo_items, send_as_live_photos
 from services import CacheEntry, CacheMedia, CacheMediaType, CacheParseResult
 from services.media import ProcessedMedia, fetch_thumb, resolve_media_info
-from utils.helpers import to_list
+from utils.helpers import PartialSendError, to_list
 
 logger = logger.bind(name="ParseSender")
 
@@ -93,6 +93,10 @@ async def send_media(
         if live_items:
             try:
                 await send_as_live_photos(sender, live_items, caption)
+            except PartialSendError as e:
+                # 已发出一部分，不整批回退重发（重复消息）；剩余部分放弃并记录
+                logger.warning(f"实况照片部分发送后失败（已发 {e.sent_count} 条）, 不重发: {e}")
+                return None
             except Exception as e:
                 logger.warning(f"实况照片发送失败 {e}, 回退为视频")
             else:
@@ -312,6 +316,7 @@ async def send_multi(
                 elif sent and sent.animation:
                     media_list.append(CacheMedia(type=CacheMediaType.ANIMATION, file_id=sent.animation.file_id))
 
+    sent_count = 0
     try:
         for batch in batched(photos_videos, 10):
             if batch[-1] == photos_videos[-1]:
@@ -319,13 +324,17 @@ async def send_multi(
 
             await sender.upload_photo()
             sent_msgs = await sender.media_group(list(batch))
+            sent_count += len(batch)
             for m in sent_msgs:
                 if cm := cache_media_from_message(m):
                     media_list.append(cm)
     except Exception as e:
-        logger.warning(f"上传失败 {e}, 使用兼容模式上传")
+        # 只补发未成功批次，已发出的不重发（审计第三批 #18：整批重发
+        # 会让用户收到重复消息）。
+        remaining = photos_videos[sent_count:]
+        logger.warning(f"上传失败 {e}, 兼容模式补发剩余 {len(remaining)}/{len(photos_videos)} 个")
         input_documents: list[InputMediaDocument] = [
-            InputMediaDocument(media=media_input(item.media)) for item in photos_videos
+            InputMediaDocument(media=media_input(item.media)) for item in remaining
         ]
         for document_batch in batched(input_documents, 10):
             if document_batch[-1] == input_documents[-1]:
