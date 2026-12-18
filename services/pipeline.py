@@ -244,8 +244,15 @@ class ParsePipeline:
         async def fn() -> DownloadResult:
             proxy = pl_cfg.roll_downloader_proxy(p.id)
             logger.debug(f"使用配置: proxy={proxy}")
+            # 小红书 CDN 并行下载会连接重置（2026-12-18 实测 15 图 4 并发必挂、串行全过）
+            dl_kwargs = {"concurrency": 1, "connections": 1} if p.id == "xhs" else {}
             return await parse_result.download(
-                bs.download_dir, callback=progress_cb, callback_args=(), proxy=proxy, save_metadata=self._save_metadata
+                bs.download_dir,
+                callback=progress_cb,
+                callback_args=(),
+                proxy=proxy,
+                save_metadata=self._save_metadata,
+                **dl_kwargs,
             )
 
         download_result = await self._step(
