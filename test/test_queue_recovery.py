@@ -12,7 +12,7 @@ import plugins.parse.queue as queue_mod
 from db.base import Base
 from db.models.queue import ParseQueuePending
 from plugins.parse.context import ParseRequest
-from plugins.parse.queue import ParseQueue
+from plugins.parse.queue import ParseQueue, dedupe_key
 from repo.settings import ParseMode, SettingsConfig
 
 
@@ -92,8 +92,8 @@ def test_submit_persists_pending_and_record_result_deletes(monkeypatch: Any) -> 
     assert asyncio.run(_pending_urls(maker)) == urls
 
     # 成功与失败都结束任务：待处理行都应删除。
-    asyncio.run(q._record_result(urls[0], succeeded=True, user_id=777))
-    asyncio.run(q._record_result(urls[1], succeeded=False, user_id=777))
+    asyncio.run(q._record_result(_req(msg, urls[0]), succeeded=True))
+    asyncio.run(q._record_result(_req(msg, urls[1]), succeeded=False))
     assert asyncio.run(_pending_urls(maker)) == [urls[2]]
 
 
@@ -149,7 +149,7 @@ def test_recover_reenqueues_and_filters_done_and_missing(monkeypatch: Any) -> No
     monkeypatch.setattr("plugins.context.get_config_target", lambda m: None)
 
     q2 = _started_queue()
-    q2._done_urls = {(777, urls[0])}  # 已成功的残行应被过滤
+    q2._done_urls = {dedupe_key(_req(msg, urls[0]))}  # 已成功的残行应被过滤
     enqueued = asyncio.run(q2.recover(FakeCli()))
 
     assert enqueued == 1

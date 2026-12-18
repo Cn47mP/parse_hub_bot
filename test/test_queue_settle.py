@@ -9,7 +9,7 @@ from typing import Any, cast
 import pytest
 
 from plugins.parse.context import ParseRequest
-from plugins.parse.queue import ParseQueue, message_batch_key, parse_user_key
+from plugins.parse.queue import ParseQueue, dedupe_key, message_batch_key, parse_user_key
 from repo.settings import ParseMode, SettingsConfig
 
 
@@ -58,10 +58,10 @@ def _no_persist(q: ParseQueue) -> list:
 
 def _enqueued_reqs(q: ParseQueue, reqs: list[ParseRequest], user_id: int = 777) -> list[ParseRequest]:
     """实际入队的请求（按用户+链接去重：队列内重复的请求不会产生 worker 任务，也就不会被结算）。"""
-    seen: set[tuple[int, str]] = set()
+    seen: set = set()
     out = []
     for r in reqs:
-        key = (user_id, r.url)
+        key = dedupe_key(r)
         if key in q._pending_urls and key not in seen:
             seen.add(key)
             out.append(r)
@@ -71,7 +71,7 @@ def _enqueued_reqs(q: ParseQueue, reqs: list[ParseRequest], user_id: int = 777) 
 async def _complete_all(q: ParseQueue, reqs: list[ParseRequest], *, succeeded: bool = True) -> None:
     """模拟 worker：先从待处理集合摘掉（与 _worker_loop 一致），再逐条结算。"""
     for req in reqs:
-        q._pending_urls.discard((parse_user_key(req), req.url))
+        q._pending_urls.discard(dedupe_key(req))
         await q._settle_message(req, succeeded=succeeded)
 
 
@@ -105,7 +105,7 @@ def test_msg8213_tail_skipped_counted_as_done() -> None:
     persist_calls = _no_persist(q)
     msg = FakeMsg(msg_id=8213)
     urls = _urls(14)
-    q._done_urls = {(777, u) for u in urls[9:]}  # 尾部 5 条已完成
+    q._done_urls = {dedupe_key(_req(msg, u)) for u in urls[9:]}  # 尾部 5 条已完成
     reqs = [_req(msg, u) for u in urls]
 
     enqueued = asyncio.run(q.submit(reqs))
@@ -123,7 +123,7 @@ def test_head_skipped_counted_as_done() -> None:
     _no_persist(q)
     msg = FakeMsg(msg_id=8214)
     urls = _urls(14)
-    q._done_urls = {(777, u) for u in urls[:5]}  # 头部 5 条已完成
+    q._done_urls = {dedupe_key(_req(msg, u)) for u in urls[:5]}  # 头部 5 条已完成
     reqs = [_req(msg, u) for u in urls]
 
     enqueued = asyncio.run(q.submit(reqs))
@@ -140,7 +140,7 @@ def test_all_skipped_message_settles_once() -> None:
     persist_calls = _no_persist(q)
     msg = FakeMsg(msg_id=8215)
     urls = _urls(3)
-    q._done_urls = {(777, u) for u in urls}
+    q._done_urls = {dedupe_key(_req(msg, u)) for u in urls}
     reqs = [_req(msg, u) for u in urls]
 
     enqueued = asyncio.run(q.submit(reqs))
@@ -207,14 +207,14 @@ def test_skip_is_per_user() -> None:
     msg_a = FakeMsg(msg_id=8219, user_id=777)
     msg_b = FakeMsg(msg_id=8220, user_id=888)
     url = "https://example.com/0"
-    q._done_urls = {(777, url)}
+    q._done_urls = {dedupe_key(_req(msg_a, url))}
     reqs = [_req(msg_a, url), _req(msg_b, url)]
 
     enqueued = asyncio.run(q.submit(reqs))
 
     # 两条请求分属不同消息；A 的跳过，B 的入队。
     assert enqueued == 1
-    assert (888, url) in q._pending_urls
+    assert dedupe_key(reqs[1]) in q._pending_urls
 
 
 def test_pause_resume_and_clear_pending() -> None:

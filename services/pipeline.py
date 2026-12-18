@@ -37,6 +37,9 @@ class PipelineResult:
     parse_result: AnyParseResult
     processed_list: list[ProcessedMedia] = field(default_factory=list)
     output_dir: Path | None = None
+    # 转换前（如轮播改原图前）的解析结果；解析缓存存它，切换配置后重发
+    # 才能按新配置重新转换，而不是拿到旧形态。
+    source_parse_result: AnyParseResult | None = None
 
     def cleanup(self) -> None:
         if bs.debug_skip_cleanup:
@@ -195,6 +198,7 @@ class ParsePipeline:
             if parse_result is None:
                 return None
 
+        source_parse_result = parse_result
         # 小红书轮播视频笔记：不保留音乐时改走 imageList 原图，不拆帧
         slideshow_urls = getattr(parse_result, "slideshow_image_urls", None)
         if slideshow_urls and not self._slideshow_keep_music and not self._skip_media_processing:
@@ -212,13 +216,13 @@ class ParsePipeline:
 
         if self._richtext_skip_download and parse_result.type == PostType.RICHTEXT:
             logger.debug("富文本跳过下载")
-            return PipelineResult(parse_result=parse_result)
+            return PipelineResult(parse_result=parse_result, source_parse_result=source_parse_result)
 
         if self._skip_download_threshold and len(to_list(parse_result.media)) > self._skip_download_threshold:
             logger.debug(
                 f"媒体数量({len(to_list(parse_result.media))})大于设定值({self._skip_download_threshold}), 跳过下载"
             )
-            return PipelineResult(parse_result=parse_result)
+            return PipelineResult(parse_result=parse_result, source_parse_result=source_parse_result)
 
         gif_count = len([i for i in to_list(parse_result.media) if isinstance(i, AniRef)])
         if (
@@ -227,7 +231,7 @@ class ParsePipeline:
             and gif_count == len(to_list(parse_result.media))
         ):
             logger.debug(f"GIF ({gif_count})大于设定值({self._gif_only_skip_download_count_threshold}), 跳过下载")
-            return PipelineResult(parse_result=parse_result)
+            return PipelineResult(parse_result=parse_result, source_parse_result=source_parse_result)
 
         # ── 1.5 分道：解析出类型后占道，下载/处理在道内进行 ──
         from plugins.parse.lanes import classify_lane, lanes
@@ -283,7 +287,10 @@ class ParsePipeline:
             logger.debug(f"流水线完成: download_result={download_result}")
             processed_list = [ProcessedMedia(i, [Path(i.path)]) for i in to_list(download_result.media)]
             return PipelineResult(
-                parse_result=parse_result, processed_list=processed_list, output_dir=download_result.output_dir
+                parse_result=parse_result,
+                processed_list=processed_list,
+                output_dir=download_result.output_dir,
+                source_parse_result=source_parse_result,
             )
         maybe_processed_list = await self._step(
             "媒体处理",
@@ -299,6 +306,7 @@ class ParsePipeline:
             parse_result=parse_result,
             processed_list=processed_list,
             output_dir=download_result.output_dir,
+            source_parse_result=source_parse_result,
         )
 
     async def _step[T](

@@ -9,12 +9,20 @@ from db.base import Base
 
 
 class ParseQueueDone(Base):
-    """已完成解析的 URL 记录（按用户隔离），用于重启后断点续跑时跳过。"""
+    """已完成解析的 URL 记录，用于重启后断点续跑时跳过。
+
+    去重键 (user_id, chat_id, mode, bypass_cache, url)：同一链接在不同
+    聊天/模式下是不同任务，不能互相吞（2026-12-19 审计第一批）。
+    """
 
     __tablename__ = "parse_queue_done"
 
     user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, default=0)
     """请求用户 ID(req.msg.from_user.id)；无 from_user 时回退 chat_id，再回退 0。"""
+
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, default=0)
+    mode: Mapped[str] = mapped_column(String(32), primary_key=True, default="preview")
+    bypass_cache: Mapped[bool] = mapped_column(Boolean, primary_key=True, default=False)
 
     url: Mapped[str] = mapped_column(Text, primary_key=True)
     """用户原始分享链接(req.url), 不是 raw_url"""
@@ -48,4 +56,8 @@ class ParseQueuePending(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
     )
 
-    __table_args__ = (UniqueConstraint("user_id", "url", name="uq_parse_queue_pending_user_url"),)
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id", "chat_id", "mode", "bypass_cache", "url", name="uq_parse_queue_pending_dedupe"
+        ),
+    )

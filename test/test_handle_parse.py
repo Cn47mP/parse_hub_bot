@@ -68,6 +68,7 @@ class FakeCache:
         self._get_results = list(get_results or [])
         self.get_calls: list[str] = []
         self.set_calls: list[tuple[str, Any]] = []
+        self.remove_calls: list[str] = []
 
     async def get(self, key: str) -> Any:
         self.get_calls.append(key)
@@ -75,6 +76,9 @@ class FakeCache:
 
     async def set(self, key: str, value: Any) -> None:
         self.set_calls.append((key, value))
+
+    async def remove(self, key: str) -> None:
+        self.remove_calls.append(key)
 
 
 class FakeParseService:
@@ -237,16 +241,19 @@ def test_persistent_cache_hit_sends_cached(env: dict) -> None:
     assert env["parse_cache"].get_calls == []  # 缓存命中不再查解析缓存
 
 
-def test_persistent_cache_hit_send_failure_returns_false(env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_persistent_cache_hit_send_failure_falls_back_to_parse(env: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    """毒缓存：缓存发送失败删条目并回退解析，不再让同一链接永远失败。"""
     msg = FakeMessage()
     env["persistent"]._get_results.append(_cached_entry())
+    _PIPELINE_BEHAVIORS.append({"result": _text_result(), "waited": False})
 
     async def failing_send_cached(*args: Any, **kwargs: Any) -> None:
         raise RuntimeError("send boom")
 
     monkeypatch.setattr(parse_flow, "send_cached", failing_send_cached)
 
-    assert _run(_req(msg)) is False
+    assert _run(_req(msg)) is True
+    assert env["persistent"].remove_calls == ["https://raw.example/1"]
 
 
 def test_bypass_cache_skips_both_caches(env: dict) -> None:

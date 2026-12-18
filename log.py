@@ -1,6 +1,8 @@
 import inspect
 import logging
+import re
 import sys
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from typing import TYPE_CHECKING, Any
 
 import loguru
@@ -9,6 +11,33 @@ if TYPE_CHECKING:
     from loguru import Logger
 
 logger: "Logger" = loguru.logger.bind(name="Main")
+
+_SENSITIVE_PARAM_RE = re.compile(
+    r"token|cookie|session|secret|password|passwd|auth|credential|sign|key", re.I
+)
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
+
+
+def redact_url(url: str) -> str:
+    """脱敏 URL 中的敏感查询参数（如 xsec_token），供日志使用。"""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    if not parts.query:
+        return url
+    query = urlencode(
+        [
+            (k, "***" if _SENSITIVE_PARAM_RE.search(k) else v)
+            for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        ]
+    )
+    return urlunsplit(parts._replace(query=query))
+
+
+def _redact_record(record: Any) -> None:
+    """loguru patcher：所有日志消息里的 URL 敏感参数统一脱敏。"""
+    record["message"] = _URL_RE.sub(lambda m: redact_url(m.group(0)), record["message"])
 
 
 def formatter(record: Any) -> str:
@@ -36,8 +65,10 @@ def formatter(record: Any) -> str:
 def setup_logging(debug: bool = False) -> None:
     logger.remove()
 
+    # diagnose 默认开会把异常帧内变量（cookie 等）明文写进日志，必须关。
+    logger.configure(patcher=_redact_record)
     level = "DEBUG" if debug else "INFO"
-    logger.add(sys.stderr, level=level, format=formatter)
+    logger.add(sys.stderr, level=level, format=formatter, diagnose=False, backtrace=False)
 
     logger.add(
         "logs/bot.log",
@@ -45,6 +76,8 @@ def setup_logging(debug: bool = False) -> None:
         level="INFO",
         format=formatter,
         enqueue=True,
+        diagnose=False,
+        backtrace=False,
     )
 
     if debug:

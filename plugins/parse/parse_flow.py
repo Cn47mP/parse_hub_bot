@@ -39,6 +39,14 @@ if TYPE_CHECKING:
 logger = logger.bind(name="Parse")
 
 
+def cache_key_url(raw_url: str, req: ParseRequest) -> str:
+    """持久缓存键：轮播保留音乐与否产物形态不同（视频 vs 原图集），
+    必须分开缓存，否则切换 /cfg 开关后重发同一链接拿到旧形态。"""
+    if getattr(getattr(req, "config", None), "slideshow_keep_music", False):
+        return f"{raw_url}#slideshow_keep_music=1"
+    return raw_url
+
+
 async def resolve_raw_url(req: ParseRequest, reporter: MessageStatusReporter) -> str | None:
     """取原始链接；失败时上报并返回 None。"""
     try:
@@ -54,19 +62,30 @@ async def try_cached_send(
 ) -> bool | None:
     """命中 file_id 缓存则直接发送。
 
-    返回 True=已发送（终结）、False=缓存发送失败（终结）、None=未命中（继续走解析）。
+    返回 True=已发送（终结）、None=未命中或缓存失效（继续走解析）。
+    缓存发送失败（file_id 失效等）删条目并回退解析，不让同一链接永远失败；
+    缓存读取异常（DB locked 等）降级为未命中。
     """
     if req.bypass_cache:
         return None
-    cached = await persistent_cache.get(raw_url)
+    key = cache_key_url(raw_url, req)
+    try:
+        cached = await persistent_cache.get(key)
+    except Exception as e:
+        logger.warning(f"缓存读取失败, 降级为未命中继续解析: {e}")
+        return None
     if cached is None:
         return None
     try:
         await send_cached(sender, cached, raw_url, custom_content=req.custom_content)
     except Exception as e:
         logger.exception(e)
-        logger.error("从缓存发送失败, 以上为错误信息")
-        return False
+        logger.error("从缓存发送失败, 删除缓存条目并回退解析")
+        try:
+            await persistent_cache.remove(key)
+        except Exception as remove_error:
+            logger.warning(f"删除失效缓存条目失败: {remove_error}")
+        return None
     return True
 
 
@@ -118,7 +137,7 @@ async def dispatch_result(
     # token 从 raw_url 清掉，点开就是风控页（2026-12-17 用户反馈）。
     if getattr(parse_result.platform, "id", None) == "xhs":
         parse_result.raw_url = req.url
-    await parse_cache.set(raw_url, parse_result)
+    await parse_cache.set(raw_url, result.source_parse_result or parse_result)
 
     if isinstance(parse_result, RichTextParseResult):
         return await handle_rich_text(req, sender, reporter, parse_result, raw_url)
@@ -147,7 +166,7 @@ async def handle_rich_text(
                 rich_message=InputRichMessage(markdown=caption),
             )
             await persistent_cache.set(
-                raw_url,
+                cache_key_url(raw_url, req),
                 CacheEntry(
                     parse_result=CacheParseResult(
                         title=parse_result.title, content=parse_result.markdown_content
@@ -176,7 +195,7 @@ async def handle_rich_text(
     )
     await sender.text_with_preview_above(caption)
     await persistent_cache.set(
-        raw_url,
+        cache_key_url(raw_url, req),
         CacheEntry(
             parse_result=CacheParseResult(title=parse_result.title, content=parse_result.content),
             telegraph_url=ph_url,
@@ -214,7 +233,7 @@ async def handle_plain_result(
         cache_entry = CacheEntry(
             parse_result=CacheParseResult(title=parse_result.title, content=parse_result.content)
         )
-        await persistent_cache.set(raw_url, cache_entry)
+        await persistent_cache.set(cache_key_url(raw_url, req), cache_entry)
         await reporter.dismiss()
         return True
 
@@ -234,7 +253,7 @@ async def handle_plain_result(
     try:
         media_cache_entry = await send_media(sender, parse_result, result.processed_list, caption, _t=req.t_)
         if media_cache_entry:
-            await persistent_cache.set(raw_url, media_cache_entry)
+            await persistent_cache.set(cache_key_url(raw_url, req), media_cache_entry)
         await reporter.dismiss()
         return True
     except Exception as e:
@@ -279,7 +298,7 @@ async def try_rich_media(
         )
     elif media_list is not None:
         await persistent_cache.set(
-            raw_url,
+            cache_key_url(raw_url, req),
             CacheEntry(
                 parse_result=CacheParseResult(title=parse_result.title, content=parse_result.content),
                 media=media_list,
