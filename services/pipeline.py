@@ -244,15 +244,27 @@ class ParsePipeline:
         async def fn() -> DownloadResult:
             proxy = pl_cfg.roll_downloader_proxy(p.id)
             logger.debug(f"使用配置: proxy={proxy}")
-            # 小红书 CDN 并行下载会连接重置（2026-12-18 实测 15 图 4 并发必挂、串行全过）
-            dl_kwargs = {"concurrency": 1, "connections": 1} if p.id == "xhs" else {}
+            # 小红书纯图片：并行 + 单图重试（CDN 并行会连接重置，上游全有全无）
+            from parsehub.types import ImageParseResult, ImageRef
+
+            media_refs = to_list(parse_result.media)
+            if (
+                p.id == "xhs"
+                and isinstance(parse_result, ImageParseResult)
+                and media_refs
+                and all(isinstance(m, ImageRef) for m in media_refs)
+            ):
+                from services.image_download import download_images_parallel
+
+                return await download_images_parallel(
+                    media_refs, bs.download_dir, parse_result.name, proxy=proxy
+                )
             return await parse_result.download(
                 bs.download_dir,
                 callback=progress_cb,
                 callback_args=(),
                 proxy=proxy,
                 save_metadata=self._save_metadata,
-                **dl_kwargs,
             )
 
         download_result = await self._step(
