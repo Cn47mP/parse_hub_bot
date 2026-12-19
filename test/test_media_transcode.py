@@ -64,18 +64,21 @@ def _mpu(tmp_path: Path, **kwargs) -> MediaProcessingUnit:
 @pytest.mark.parametrize(
     "duration,height,has_audio,preset,crf,scale",
     [
-        (10, 1080, True, "slow", "18", False),  # <=30s：慢速高画质
-        (30, 1080, True, "slow", "18", False),  # 边界 30s 仍 slow
-        (31, 1080, True, "medium", "20", False),
-        (60, 1080, False, "medium", "20", False),
+        (10, 1080, True, "fast", "18", False),  # <=30s：preset 封顶 fast，CRF 18
+        (30, 1080, True, "fast", "18", False),  # 边界 30s 仍 CRF 18 档
+        (31, 1080, True, "fast", "20", False),  # medium 档同样封顶 fast
+        (60, 1080, False, "fast", "20", False),
         (61, 1080, True, "fast", "23", False),
         (600, 1080, True, "fast", "23", False),  # 边界 600s 仍 fast
         (601, 1080, True, "veryfast", "26", False),
         (1800, 1080, True, "veryfast", "26", False),  # 边界 1800s 仍 veryfast
         (1801, 1080, True, "ultrafast", "28", True),  # >1800s 且 >720p：降到 720p
         (1801, 480, True, "ultrafast", "28", False),  # 已是低分辨率：不缩放
-        (10, 2160, True, "fast", "18", False),  # >1080 高：preset 封顶 fast，CRF 不变
-        (45, 1920, True, "fast", "20", False),  # medium 档同样封顶
+        (10, 2160, True, "fast", "18", False),  # >1080 高同样封顶
+        (45, 1920, True, "fast", "20", False),
+        (10, 720, True, "fast", "18", False),  # 720 高封顶（实测同意）
+        (10, 480, True, "slow", "18", False),  # 720 以下没测过，保持 slow
+        (45, 480, True, "medium", "20", False),
     ],
 )
 def test_sw_transcode_tiers(duration, height, has_audio, preset, crf, scale) -> None:

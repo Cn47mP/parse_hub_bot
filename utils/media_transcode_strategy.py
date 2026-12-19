@@ -5,8 +5,10 @@ test/test_media_transcode.py::test_sw_transcode_tiers / test_hw_transcode_cmd �
 
 - 软件五档：<=30s slow/18；<=60s medium/20；<=600s fast/23；
   <=1800s veryfast/26；>1800s ultrafast/28。
-- height > 1080 时 preset 封顶 fast（CRF 不变）：同 CRF 画质差
-  0.007dB 实测不可见，速度快约 1.4 倍（2026-12-19 用户同意）。
+- height >= 720 时 preset 封顶 fast（CRF 不变）：>1080 高同 CRF
+  画质差 0.007dB、快约 1.4 倍；1080p/720p 实测 PSNR 差约
+  0.4dB、体积 +5~6%、快 1.6~2 倍，用户看样本后同意
+  （2026-12-19）。720 以下没测过，保持 slow/medium 不动。
 - 只有 >1800s 且 height > 720 时才降到 720p（scale=-2:720）；4K 输出保留。
 - 奇数宽高偶数化（trunc/2*2）：yuv420p 要求偶数尺寸，奇数源必转码失败。
 - 硬件两档：<=600s p5/23；>600s p4/26（nvenc/qsv/videotoolbox 同表）。
@@ -36,7 +38,7 @@ def build_sw_transcode_cmd(
     else:
         preset, crf = "ultrafast", "28"
 
-    if height > 1080 and preset in ("slow", "medium"):
+    if height >= 720 and preset in ("slow", "medium"):
         preset = "fast"
 
     scale = [
