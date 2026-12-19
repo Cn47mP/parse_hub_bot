@@ -428,9 +428,20 @@ class ForkDouyinParser(DouyinParser, register=False):
         if result.article_markdown:
             # 长文章按富文本处理，和微信公众号文章同一条路
             # （rich_mode 发 TG 富文本，否则建 Telegraph 页面）。
+            # 配图同时挂 media：/cfg 关「文章富文本模式」时走
+            # 配图+文本发送，需要图片引用下载成相册。
+            # 配图语法带尺寸后缀：![图](url width=1279 height=1706)
+            images = re.findall(
+                r"!\[[^\]]*\]\((https?://[^\s)]+)(?:\s+width=(\d+)\s+height=(\d+))?\)",
+                result.article_markdown,
+            )
+            refs = [
+                ImageRef(url=url, width=int(w or 0), height=int(h or 0))
+                for url, w, h in dict.fromkeys(images)
+            ]
             return RichTextParseResult(
                 title=result.article_title or result.desc,
-                media=None,
+                media=refs or None,
                 markdown_content=result.article_markdown,
             )
         match result.type:

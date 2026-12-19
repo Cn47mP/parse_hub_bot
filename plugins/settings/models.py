@@ -224,6 +224,18 @@ BOOL_SWITCHES = (
         patch=lambda settings, target, value: settings.patch_config(target, rich_mode=value),
     ),
     BoolSwitchDTO(
+        field="article_rich_text",
+        code="ar",
+        label=t_("文章富文本模式"),
+        desc=t_(
+            "文章类内容（抖音长文章、微信公众号等）使用富文本发送"
+            "（Telegram 富文本或 Telegraph，由「文章使用富文本发送」决定）；"
+            "关闭则配图+文本发送。"
+        ),
+        get_value=lambda config: config.article_rich_text,
+        patch=lambda settings, target, value: settings.patch_config(target, article_rich_text=value),
+    ),
+    BoolSwitchDTO(
         field="rich_media_mode",
         code="rr",
         label=t_("图文/多媒体使用富文本发送"),
@@ -252,7 +264,7 @@ BOOL_SWITCHES = (
 BOOL_SWITCH_MAP = {switch.code: switch for switch in BOOL_SWITCHES}
 
 SWITCH_GROUPS = (
-    SwitchGroupDTO(t_("内容显示"), ("ht", "hd", "hs", "vc", "cc", "ri", "rr", "rs", "sm")),
+    SwitchGroupDTO(t_("内容显示"), ("ht", "hd", "hs", "vc", "cc", "ar", "ri", "rr", "rs", "sm")),
     SwitchGroupDTO(t_("消息行为"), ("rm", "ad", "np", "ir")),
     SwitchGroupDTO(t_("错误日志"), ("el", "he")),
 )

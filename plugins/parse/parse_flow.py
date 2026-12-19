@@ -61,10 +61,15 @@ async def _best_effort_cache_set(key: str, entry: CacheEntry) -> None:
 
 def cache_key_url(raw_url: str, req: ParseRequest) -> str:
     """持久缓存键：轮播保留音乐与否产物形态不同（视频 vs 原图集），
-    必须分开缓存，否则切换 /cfg 开关后重发同一链接拿到旧形态。"""
-    if getattr(getattr(req, "config", None), "slideshow_keep_music", False):
-        return f"{raw_url}#slideshow_keep_music=1"
-    return raw_url
+    必须分开缓存，否则切换 /cfg 开关后重发同一链接拿到旧形态。
+    文章富文本/配图+文本同理。"""
+    config = getattr(req, "config", None)
+    suffix = ""
+    if getattr(config, "slideshow_keep_music", False):
+        suffix += "#slideshow_keep_music=1"
+    if not getattr(config, "article_rich_text", True):
+        suffix += "#article_plain=1"
+    return f"{raw_url}{suffix}"
 
 
 async def resolve_raw_url(req: ParseRequest, reporter: MessageStatusReporter) -> str | None:
@@ -134,6 +139,8 @@ async def run_pipeline(
         gif_only_skip_download_count_threshold=options.gif_only_skip_download_count_threshold,
         save_metadata=options.save_metadata,
         slideshow_keep_music=getattr(getattr(req, "config", None), "slideshow_keep_music", False),
+        # 文章富文本模式跳过下载；关则下载配图走配图+文本发送
+        richtext_skip_download=getattr(getattr(req, "config", None), "article_rich_text", True),
         # 封面与下载并行预下载（仅预览模式且开封面开关；raw/zip 不需要）
         prefetch_covers_enabled=(
             getattr(req, "mode", None) == ParseMode.PREVIEW
@@ -168,7 +175,10 @@ async def dispatch_result(
     if isinstance(parse_result, RichTextParseResult):
         async with send_lock(req.chat_id):
             t_send = time.monotonic()
-            sent = await handle_rich_text(req, sender, reporter, parse_result, raw_url)
+            if getattr(req.config, "article_rich_text", True):
+                sent = await handle_rich_text(req, sender, reporter, parse_result, raw_url)
+            else:
+                sent = await handle_article_plain(req, sender, reporter, result, parse_result, raw_url)
         logger.info(f"分段耗时: 发送={time.monotonic() - t_send:.2f}s")
         return sent
 
@@ -248,6 +258,64 @@ async def handle_rich_text(
             telegraph_url=ph_url,
         ),
     )
+    await _best_effort_dismiss(reporter)
+    return True
+
+
+def _split_article_text(text: str, limit: int = 3500) -> list[str]:
+    """文章全文按段落切成 TG 单条消息能装下的块。"""
+    chunks: list[str] = []
+    current = ""
+    for para in text.split("\n\n"):
+        para = para.strip()
+        if not para:
+            continue
+        while len(para) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(para[:limit])
+            para = para[limit:]
+        if len(current) + len(para) + 2 > limit:
+            chunks.append(current)
+            current = para
+        else:
+            current = f"{current}\n\n{para}" if current else para
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+async def handle_article_plain(
+    req: ParseRequest,
+    sender: MessageSender,
+    reporter: MessageStatusReporter,
+    result: PipelineResult,
+    parse_result: RichTextParseResult,
+    raw_url: str,
+) -> bool:
+    """文章非富文本模式（/cfg 关「文章富文本模式」）：配图相册 + 全文文本。"""
+    title = (parse_result.title or "").strip()
+    caption = f"**{title}**" if title and not req.config.hide_title else ""
+    if result.processed_list:
+        await reporter.report(req.t_("上 传 中..."))
+        try:
+            media_cache_entry = await send_media(
+                sender, parse_result, result.processed_list, caption, _t=req.t_
+            )
+        except Exception as e:
+            logger.exception(e)
+            await reporter.report_error(req.t_("上传"), e)
+            return False
+        if media_cache_entry:
+            await _best_effort_cache_set(cache_key_url(raw_url, req), media_cache_entry)
+    text = (parse_result.content or "").strip()
+    if title and text.startswith(title):
+        text = text[len(title) :].strip()
+    for chunk in _split_article_text(text):
+        await sender.text_no_preview(chunk)
+    if not result.processed_list and not text:
+        await sender.text_no_preview(caption or raw_url)
     await _best_effort_dismiss(reporter)
     return True
 

@@ -489,6 +489,9 @@ class ParsePipeline:
             logger.debug("富文本跳过下载")
             return True
         media_count = len(to_list(parse_result.media))
+        if parse_result.type == PostType.RICHTEXT and media_count == 0:
+            # 文章非富文本模式但无配图：只发文本，不下载
+            return True
         if self._skip_download_threshold and media_count > self._skip_download_threshold:
             logger.debug(f"媒体数量({media_count})大于设定值({self._skip_download_threshold}), 跳过下载")
             return True

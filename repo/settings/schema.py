@@ -123,6 +123,12 @@ class SettingsConfig(BaseModel):
         ConfigMetadata(ALL_SCOPES, MergeStrategy.PREFERENCE),
     ] = False
 
+    article_rich_text: Annotated[
+        bool,
+        Field(description="文章使用富文本发送，关闭则配图+文本"),
+        ConfigMetadata(ALL_SCOPES, MergeStrategy.PREFERENCE),
+    ] = True
+
     rich_media_mode: Annotated[
         bool,
         Field(description="图文/多媒体使用 Telegram 富文本发送"),
@@ -174,6 +180,7 @@ class ConfigPatch(TypedDict, total=False):
     hide_desc: bool
     hide_title: bool
     rich_mode: bool
+    article_rich_text: bool
     rich_media_mode: bool
     rich_slideshow: bool
     hide_error: bool

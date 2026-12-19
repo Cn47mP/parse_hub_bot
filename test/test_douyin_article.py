@@ -20,7 +20,7 @@ def _article_response():
             "article_info": {
                 "article_title": "文章标题",
                 "article_content": json.dumps(
-                    {"long_article_abstract": "摘要", "markdown": "正文第一段\n\n![图](https://example.com/a.heic)"}
+                    {"long_article_abstract": "摘要", "markdown": "正文第一段\n\n![图](https://example.com/a.heic width=1279 height=1706)"}
                 ),
             },
         }
@@ -54,3 +54,32 @@ def test_article_do_parse_returns_richtext(monkeypatch):
     assert isinstance(result, RichTextParseResult)
     assert result.title == "文章标题"
     assert "正文第一段" in result.markdown_content
+
+
+
+def test_article_result_carries_image_refs(monkeypatch):
+    parser = ForkDouyinParser()
+
+    async def fake_fetch(raw_url):
+        return ForkDouyinApiResult.parse(_article_response())
+
+    monkeypatch.setattr(parser, "_fetch_api_result", fake_fetch)
+    result = asyncio.run(parser._do_parse("https://www.douyin.com/video/123"))
+    assert [m.url for m in result.media] == ["https://example.com/a.heic"]
+
+
+def test_article_rich_text_setting_default_on():
+    from repo.settings import SettingsConfig
+
+    assert SettingsConfig().article_rich_text is True
+    assert SettingsConfig(article_rich_text=False).article_rich_text is False
+
+
+def test_split_article_text_chunks():
+    from plugins.parse.parse_flow import _split_article_text
+
+    text = "\n\n".join(["段" * 1000] * 8)
+    chunks = _split_article_text(text)
+    assert len(chunks) >= 3
+    assert all(len(c) <= 3500 for c in chunks)
+    assert "".join(chunks).replace("\n\n", "") == text.replace("\n\n", "")
