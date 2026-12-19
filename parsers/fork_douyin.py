@@ -278,6 +278,49 @@ class ForkDouyinParser(DouyinParser, register=False):
     这样 ParseHub().get_platforms() 不会把抖音列两遍。
     """
 
+    async def get_raw_url(
+        self, url: str, *, clean_all: bool = False, headers: dict | None = None
+    ) -> str:
+        # v.douyin.com 短链无 AAAA（ECS 查也无），生产机走 NAT64
+        # 重定向解析超时（2026-12-19 实测 20s 无响应），报「获取
+        # 原始链接错误」；本机 WARP 代理 1.06s 解析成功。短链先
+        # 经 WARP 拿重定向目标，再交上游清洗参数；失败回退原路径。
+        from urllib.parse import urlparse
+
+        if not self.proxy and urlparse(url).hostname == "v.douyin.com":
+            resolved = await self._resolve_short_url_via_warp(url)
+            if resolved:
+                # iesdouyin 同样是上游重定向关键词，交回上游会再走
+                # NAT64 跟重定向；直接拼成 www 视频页 URL 绕开。
+                import re
+
+                match = re.search(r"/(?:share/)?(?:video|note)/(\d+)", resolved)
+                if match:
+                    return f"https://www.douyin.com/video/{match.group(1)}"
+                url = resolved
+        return await super().get_raw_url(url, clean_all=clean_all, headers=headers)
+
+    @staticmethod
+    async def _resolve_short_url_via_warp(url: str) -> str | None:
+        import httpx
+
+        from parsers.fork_pixiv import _pixiv_proxy
+
+        proxy = _pixiv_proxy()
+        if not proxy:
+            return None
+        try:
+            async with httpx.AsyncClient(proxy=proxy, timeout=15) as client:
+                response = await client.get(
+                    url, follow_redirects=False, headers={"User-Agent": UA}
+                )
+            location = response.headers.get("location")
+            if location and "douyin.com" in location:
+                return location
+        except Exception as e:  # WARP 不可用回退原路径
+            logger.debug(f"抖音短链 WARP 解析失败，回退直连: {e}")
+        return None
+
     @staticmethod
     def _build_video_result(result: ForkDouyinApiResult) -> ForkDouyinVideoParseResult:
         if result.video is None:

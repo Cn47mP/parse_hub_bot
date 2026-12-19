@@ -144,6 +144,20 @@ def test_douyin_pinned_failure_falls_back_plain(monkeypatch, tmp_path):
     assert "https://v3-dy-o.zjcdn.com/a.mp4" not in calls
 
 
+def test_short_url_resolved_via_warp(monkeypatch):
+    from parsers.fork_douyin import ForkDouyinParser
+
+    async def fake_warp(url):
+        return "https://www.iesdouyin.com/share/video/123/?utm_source=copy"
+
+    monkeypatch.setattr(
+        ForkDouyinParser, "_resolve_short_url_via_warp", staticmethod(fake_warp)
+    )
+    parser = ForkDouyinParser()
+    raw = asyncio.run(parser.get_raw_url("https://v.douyin.com/FhzjanuSbr0/"))
+    assert raw == "https://www.douyin.com/video/123"
+
+
 def test_swap_hosts_in_attempt_pool(monkeypatch):
     from parsers.fork_douyin import _douyin_download_attempts
 
