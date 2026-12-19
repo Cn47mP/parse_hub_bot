@@ -8,6 +8,8 @@ from typing import Any, cast
 import pytest
 
 from services.pipeline import (
+    DOWNLOAD_MIN_RATE_BYTES,
+    DOWNLOAD_RATE_WINDOW,
     DownloadStallError,
     PipelineProgressCallback,
     run_with_stall_watchdog,
@@ -232,3 +234,9 @@ def test_douyin_range_failure_falls_back_upstream(monkeypatch, tmp_path):
     out = asyncio.run(result._do_download(output_dir=tmp_path))
     assert fell_back
     assert out == "upstream-result"
+
+
+def test_rate_watchdog_defaults_lenient():
+    """NAT64 正常速率低：默认只掐真挂死（20KB/s、120s 窗口）。"""
+    assert DOWNLOAD_MIN_RATE_BYTES == 20 * 1024
+    assert DOWNLOAD_RATE_WINDOW == 120.0

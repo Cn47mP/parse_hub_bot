@@ -45,11 +45,12 @@ MAX_DOWNLOAD_TOTAL_BYTES = 8 * 1024**3
 DOWNLOAD_STALL_TIMEOUT = 60.0
 DOWNLOAD_STALL_POLL_INTERVAL = 5.0
 # 吞吐看门狗（2026-12-19 追加）：NAT64 到 zjcdn 数据滴着来，有进展
-# 所以无进展看门狗不触发，队列 16 条 10 分钟没完成。60 秒窗口平均
-# 速率 <100KB/s 判定滴速卡死取消重试；已知总大小且已下载 ≥90%
-# 时不判（快下完了，掐掉重来更亏），不知总大小直接判。
-DOWNLOAD_MIN_RATE_BYTES = 100 * 1024
-DOWNLOAD_RATE_WINDOW = 60.0
+# 所以无进展看门狗不触发，队列 16 条 10 分钟没完成。初版 60 秒窗口
+# <100KB/s 把抖音全掐死了——NAT64 正常速率本来就低。放宽为 120 秒
+# 窗口平均速率 <20KB/s，只掐真挂死不掐慢；已知总大小且已下载
+# ≥90% 时不判（快下完了，掐掉重来更亏），不知总大小直接判。
+DOWNLOAD_MIN_RATE_BYTES = 20 * 1024
+DOWNLOAD_RATE_WINDOW = 120.0
 DOWNLOAD_RATE_NEAR_COMPLETE = 0.9
 
 
