@@ -30,7 +30,7 @@ from plugins.parse.sender import MessageSender
 from repo.settings import ParseMode
 from services import ParseService, SettingsService, UserService
 from services.cache import parse_cache
-from services.lanes import send_lock
+from services.lanes import send_lock, url_parse_priority
 from services.parser import is_blacklisted_url
 from utils.helpers import with_request_id
 from utils.rate_limit import ParseRateLimitExceeded, parse_rate_limit
@@ -243,7 +243,7 @@ async def handle_parse(req: ParseRequest) -> bool:
 
     if options.use_caching:
         # 发送保序：同一聊天串行发送，作品之间不穿插（§15.12）。
-        async with send_lock(req.chat_id):
+        async with send_lock(req.chat_id, priority=url_parse_priority(req.url)):
             cached = await try_cached_send(sender, raw_url, req)
         if cached is not None:
             return cached
@@ -256,7 +256,7 @@ async def handle_parse(req: ParseRequest) -> bool:
         if result is None:
             if waited:
                 logger.debug("Singleflight 等待完成, 重新检查缓存")
-                async with send_lock(req.chat_id):
+                async with send_lock(req.chat_id, priority=url_parse_priority(req.url)):
                     sent = await try_cached_send(sender, raw_url, req)
                 if sent is not None:
                     return sent

@@ -78,3 +78,61 @@ def test_downscale_jpeg_quality_100(tmp_path: Path) -> None:
     with Image.open(out) as resized:
         resized.save(ref, format="JPEG", quality=75)
     assert out.stat().st_size > ref.stat().st_size * 1.5
+
+
+
+def test_url_parse_priority() -> None:
+    from services.lanes import url_parse_priority
+
+    assert url_parse_priority("https://mp.weixin.qq.com/s/abc")
+    assert url_parse_priority("https://www.xiaohongshu.com/explore/abc")
+    assert url_parse_priority("https://www.douyin.com/article/123")
+    assert url_parse_priority("https://www.douyin.com/note/123")
+    assert url_parse_priority("https://www.pixiv.net/artworks/123")
+    assert not url_parse_priority("https://www.douyin.com/video/123")
+    assert not url_parse_priority("https://www.bilibili.com/video/BV123")
+
+
+def test_priority_gate_jumps_queue() -> None:
+    from services.lanes import _PriorityGate
+
+    async def run() -> None:
+        gate = _PriorityGate(1)
+        await gate.acquire()  # 占满
+        order: list[str] = []
+
+        async def waiter(name: str, priority: bool) -> None:
+            await gate.acquire(priority=priority)
+            order.append(name)
+            gate.release()
+
+        video = asyncio.ensure_future(waiter("video", False))
+        await asyncio.sleep(0.01)
+        article = asyncio.ensure_future(waiter("article", True))
+        await asyncio.sleep(0.01)
+        gate.release()
+        await asyncio.gather(video, article)
+        assert order == ["article", "video"]
+        assert gate.in_use == 0
+
+    asyncio.run(run())
+
+
+def test_send_lock_priority() -> None:
+    async def run() -> None:
+        order: list[str] = []
+
+        async def send(name: str, delay: float, priority: bool = False) -> None:
+            async with send_lock(987654, priority=priority):
+                order.append(name)
+                await asyncio.sleep(delay)
+
+        first = asyncio.ensure_future(send("video1", 0.05))
+        await asyncio.sleep(0.01)
+        video2 = asyncio.ensure_future(send("video2", 0.0))
+        await asyncio.sleep(0.01)
+        article = asyncio.ensure_future(send("article", 0.0, priority=True))
+        await asyncio.gather(first, video2, article)
+        assert order == ["video1", "article", "video2"]
+
+    asyncio.run(run())

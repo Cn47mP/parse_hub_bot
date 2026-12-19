@@ -18,7 +18,7 @@ from log import logger
 from parsers.fork_xhs import ForkXhsVideoParseResult
 from services import ParseService
 from services.covers import prefetch_covers
-from services.lanes import Lane, classify_lane, lanes
+from services.lanes import Lane, classify_lane, lanes, url_parse_priority
 from services.media import ProcessedMedia, process_media_files, process_slideshow_only
 from services.media import progress as fmt_progress
 from utils.helpers import to_list
@@ -459,7 +459,7 @@ class ParsePipeline:
 
         # 先占解析名额再进带超时的步骤：排队等名额不计入超时，
         # 批量链接后面的任务不会还没开始干活就超时（审计第五批 #2）。
-        await lanes.acquire_parse()
+        await lanes.acquire_parse(priority=url_parse_priority(self._url))
         try:
             return await self._step("解析", lambda: ps.parse(self._url), timeout=PARSE_STEP_TIMEOUT)
         finally:
@@ -556,11 +556,13 @@ class ParsePipeline:
 
         # 存量名额先占：已下载等进道的总量封顶，防批量大视频填磁盘；
         # 进处理道后在 _process_step 释放，失败路径这里释放。
-        await lanes.acquire_backlog()
+        # 非视频内容下载插队：文章配图/相册/笔记不等视频下载名额
+        priority = classify_lane(parse_result) is Lane.IMAGE
+        await lanes.acquire_backlog(priority=priority)
         self._backlog_held = True
         try:
             # 下载名额同样在超时外等（同解析步）。
-            await lanes.acquire_download()
+            await lanes.acquire_download(priority=priority)
             try:
                 download_result = await self._step(
                     "下载", download_once, timeout=60 * 30, retries=2

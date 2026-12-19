@@ -8,6 +8,9 @@
   占道只管处理段——一个转码一个等槽时第三个视频也能先下载。
 - 发送锁：按聊天串行，一个作品完整发完下一个才开始发，作品之间不穿插；
   处理顺序不管，谁先处理完谁先抢锁（允许插队）。
+- 非视频插队（2026-12-19 用户要求）：文章/图片相册/小红书笔记/
+  微信图文/公众号等不含视频的内容，在解析/下载/存量闸门和发送锁
+  上插到等待中的视频任务前面；正在运行的视频不打断。
 """
 
 from __future__ import annotations
@@ -47,16 +50,79 @@ def classify_lane(parse_result: object) -> Lane:
     return Lane.IMAGE
 
 
+def url_parse_priority(url: str) -> bool:
+    """解析前按链接形态判断是否非视频优先：文章/图文/笔记类插队。
+
+    小红书笔记可能是视频，但用户要求笔记插队，解析阶段先优先；
+    解析后下载/发送按实际媒体类型再分（视频则恢复普通优先级）。
+    """
+    text = (url or "").lower()
+    if "mp.weixin.qq.com" in text:  # 公众号文章/图文
+        return True
+    if "xiaohongshu.com" in text or "xhslink.com" in text or "rednote.com" in text:
+        return True
+    if "pixiv.net" in text:  # 插画/漫画/小说/ugoira
+        return True
+    if "douyin.com/article/" in text or "douyin.com/note/" in text:
+        return True
+    if "iesdouyin.com/share/note/" in text or "iesdouyin.com/share/article/" in text:
+        return True
+    return False
+
+
+class _PriorityGate:
+    """带优先级的并发闸门：优先等待者插到普通等待者前面。
+
+    名额释放时直接转交下一个等待者（优先组内 FIFO），in_use 不变；
+    无等待者才真正归还。取消等待时从队列摘除，不吞名额。
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._in_use = 0
+        self._seq = 0
+        self._waiters: list[tuple[int, int, asyncio.Future[None]]] = []
+
+    @property
+    def in_use(self) -> int:
+        return self._in_use
+
+    async def acquire(self, *, priority: bool = False) -> None:
+        if self._in_use < self._limit and not self._waiters:
+            self._in_use += 1
+            return
+        self._seq += 1
+        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        entry = (0 if priority else 1, self._seq, fut)
+        self._waiters.append(entry)
+        try:
+            await fut
+        except BaseException:
+            if entry in self._waiters:
+                self._waiters.remove(entry)
+            elif fut.done() and not fut.cancelled():
+                # 名额已转交但任务被取消：把名额传给下一个
+                self.release()
+            raise
+
+    def release(self) -> None:
+        while self._waiters:
+            entry = min(self._waiters)
+            self._waiters.remove(entry)
+            if not entry[2].done():
+                entry[2].set_result(None)
+                return
+        if self._in_use > 0:
+            self._in_use -= 1
+
+
 class _LaneSemaphores:
     def __init__(self) -> None:
         self._sems: dict[Lane, asyncio.Semaphore] = {}
         self._in_use: dict[Lane, int] = {Lane.IMAGE: 0, Lane.VIDEO: 0}
-        self._parse_sem: asyncio.Semaphore | None = None
-        self._download_sem: asyncio.Semaphore | None = None
-        self._backlog_sem: asyncio.Semaphore | None = None
-        self._parse_in_use = 0
-        self._download_in_use = 0
-        self._backlog_in_use = 0
+        self._parse_gate: _PriorityGate | None = None
+        self._download_gate: _PriorityGate | None = None
+        self._backlog_gate: _PriorityGate | None = None
 
     def init(self) -> None:
         """队列启动时按配置重建信号量（事件循环绑定在首次等待时）。"""
@@ -65,12 +131,9 @@ class _LaneSemaphores:
             Lane.VIDEO: asyncio.Semaphore(bs.video_lane_concurrency),
         }
         self._in_use = {Lane.IMAGE: 0, Lane.VIDEO: 0}
-        self._parse_sem = asyncio.Semaphore(PARSE_CONCURRENCY)
-        self._download_sem = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
-        self._backlog_sem = asyncio.Semaphore(DOWNLOAD_BACKLOG_LIMIT)
-        self._parse_in_use = 0
-        self._download_in_use = 0
-        self._backlog_in_use = 0
+        self._parse_gate = _PriorityGate(PARSE_CONCURRENCY)
+        self._download_gate = _PriorityGate(DOWNLOAD_CONCURRENCY)
+        self._backlog_gate = _PriorityGate(DOWNLOAD_BACKLOG_LIMIT)
         logger.info(
             f"分道并发: 图片道 {bs.image_lane_concurrency}, 视频道 {bs.video_lane_concurrency}"
         )
@@ -89,38 +152,33 @@ class _LaneSemaphores:
             self._in_use[lane] -= 1
             self._sem(lane).release()
 
-    async def _acquire_named(self, name: str) -> None:
+    def _gate(self, name: str) -> _PriorityGate:
         # 名额等待独立于步骤超时：调用方先 acquire 再进带超时的步骤，
         # 批量排队时间不计入超时（审计第五批 #2）。
-        if getattr(self, f"_{name}_sem") is None:
+        gate = getattr(self, f"_{name}_gate")
+        if gate is None:
             self.init()
-        sem = getattr(self, f"_{name}_sem")
-        await sem.acquire()
-        setattr(self, f"_{name}_in_use", getattr(self, f"_{name}_in_use") + 1)
+            gate = getattr(self, f"_{name}_gate")
+        return gate
 
-    def _release_named(self, name: str) -> None:
-        if getattr(self, f"_{name}_in_use") > 0:
-            setattr(self, f"_{name}_in_use", getattr(self, f"_{name}_in_use") - 1)
-            getattr(self, f"_{name}_sem").release()
-
-    async def acquire_parse(self) -> None:
-        await self._acquire_named("parse")
+    async def acquire_parse(self, *, priority: bool = False) -> None:
+        await self._gate("parse").acquire(priority=priority)
 
     def release_parse(self) -> None:
-        self._release_named("parse")
+        self._gate("parse").release()
 
-    async def acquire_download(self) -> None:
-        await self._acquire_named("download")
+    async def acquire_download(self, *, priority: bool = False) -> None:
+        await self._gate("download").acquire(priority=priority)
 
     def release_download(self) -> None:
-        self._release_named("download")
+        self._gate("download").release()
 
-    async def acquire_backlog(self) -> None:
+    async def acquire_backlog(self, *, priority: bool = False) -> None:
         """下载存量名额：下载前占、进处理道后放，防已下载堆积填磁盘。"""
-        await self._acquire_named("backlog")
+        await self._gate("backlog").acquire(priority=priority)
 
     def release_backlog(self) -> None:
-        self._release_named("backlog")
+        self._gate("backlog").release()
 
     @asynccontextmanager
     async def parse_slot(self) -> AsyncIterator[None]:
@@ -146,25 +204,34 @@ class _LaneSemaphores:
             "image_limit": bs.image_lane_concurrency,
             "video_in_use": self._in_use[Lane.VIDEO],
             "video_limit": bs.video_lane_concurrency,
-            "parse_in_use": self._parse_in_use,
+            "parse_in_use": self._gate("parse").in_use,
             "parse_limit": PARSE_CONCURRENCY,
-            "download_in_use": self._download_in_use,
+            "download_in_use": self._gate("download").in_use,
             "download_limit": DOWNLOAD_CONCURRENCY,
-            "backlog_in_use": self._backlog_in_use,
+            "backlog_in_use": self._gate("backlog").in_use,
             "backlog_limit": DOWNLOAD_BACKLOG_LIMIT,
         }
 
 
 lanes = _LaneSemaphores()
 
-_send_locks: dict[int, asyncio.Lock] = {}
+_send_gates: dict[int, _PriorityGate] = {}
 
 
-def send_lock(chat_id: int | None) -> asyncio.Lock:
-    """同一聊天的发送锁；无 chat_id 时用 0 号锁兜底串行。"""
+@asynccontextmanager
+async def send_lock(chat_id: int | None, *, priority: bool = False) -> AsyncIterator[None]:
+    """同一聊天的发送锁；无 chat_id 时用 0 号锁兜底串行。
+
+    priority=True（非视频内容）插到等待发送的视频前面；
+    正在发送的作品不打断，作品之间仍不穿插。
+    """
     key = chat_id or 0
-    lock = _send_locks.get(key)
-    if lock is None:
-        lock = asyncio.Lock()
-        _send_locks[key] = lock
-    return lock
+    gate = _send_gates.get(key)
+    if gate is None:
+        gate = _PriorityGate(1)
+        _send_gates[key] = gate
+    await gate.acquire(priority=priority)
+    try:
+        yield
+    finally:
+        gate.release()

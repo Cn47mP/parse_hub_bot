@@ -31,7 +31,7 @@ from plugins.parse.sender import (
 from repo.settings import ParseMode
 from services import CacheEntry, CacheParseResult, ParsePipeline, ParseService
 from services.cache import parse_cache, persistent_cache
-from services.lanes import send_lock
+from services.lanes import Lane, classify_lane, send_lock
 from utils.helpers import PartialSendError, to_list
 from utils.rate_limit import ParseRateLimitExceeded
 
@@ -173,7 +173,7 @@ async def dispatch_result(
     await _best_effort(parse_cache.set(raw_url, result.source_parse_result or parse_result), "parse_cache.set")
 
     if isinstance(parse_result, RichTextParseResult):
-        async with send_lock(req.chat_id):
+        async with send_lock(req.chat_id, priority=True):
             t_send = time.monotonic()
             if getattr(req.config, "article_rich_text", True):
                 sent = await handle_rich_text(req, sender, reporter, parse_result, raw_url)
@@ -194,7 +194,9 @@ async def dispatch_result(
     if prepared_covers is None and result.processed_list and getattr(req, "mode", None) == ParseMode.PREVIEW:
         prepared_covers, cover_dir = await prepare_covers(sender, parse_result, result.processed_list)
     try:
-        async with send_lock(req.chat_id):
+        async with send_lock(
+            req.chat_id, priority=classify_lane(parse_result) is Lane.IMAGE
+        ):
             t_send = time.monotonic()
             sent = await handle_plain_result(
                 req, sender, reporter, result, parse_result, caption, raw_url,
