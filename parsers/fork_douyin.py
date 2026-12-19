@@ -40,9 +40,23 @@ from log import logger
 logger = logger.bind(name="ForkDouyin")
 
 
+# zjcdn 节点从生产机连上不回 HTTP、下载挂死占名额（2026-12-19 实测），
+# 用户要求以后不用：有其他节点时排到最后，只剩它时保留兜底。
+_SLOW_CDN_SUFFIX = ".zjcdn.com"
+
+
+def reorder_download_urls(urls: list[str]) -> list[str]:
+    """慢 CDN（zjcdn）沉底，其余保持原顺序；全是慢节点则原样保留。"""
+    from urllib.parse import urlparse
+
+    fast = [u for u in urls if not (urlparse(u).hostname or "").endswith(_SLOW_CDN_SUFFIX)]
+    slow = [u for u in urls if (urlparse(u).hostname or "").endswith(_SLOW_CDN_SUFFIX)]
+    return fast + slow if fast else urls
+
+
 def _pick_image_url(image: dict[str, Any]) -> str:
     """从 url_list 里挑最优图片地址, 优先 jpeg(部分作品首个是 heic)。"""
-    urls = [u for u in (image.get("url_list") or []) if u]
+    urls = reorder_download_urls([u for u in (image.get("url_list") or []) if u])
     for u in urls:
         low = u.lower()
         if ".jpeg" in low or ".jpg" in low:
@@ -52,6 +66,14 @@ def _pick_image_url(image: dict[str, Any]) -> str:
 
 class ForkDouyinApiResult(DouyinApiResult):
     """项目自有的抖音 API 解析结果：实况照片用原图 url_list。"""
+
+    @classmethod
+    def _parse_video(cls, data: dict, desc: str) -> Self:
+        result = super()._parse_video(data, desc)
+        if result.video is not None:
+            urls = reorder_download_urls([result.video.url, *result.video.backup_urls])
+            result.video.url, result.video.backup_urls = urls[0], urls[1:]
+        return result
 
     @classmethod
     def _parse_images(cls, images: list[dict], desc: str) -> Self:

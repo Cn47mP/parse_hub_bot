@@ -2,6 +2,7 @@ import asyncio
 import shutil
 import tempfile
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,6 +37,77 @@ SINGLEFLIGHT_WAIT_TIMEOUT = 1800.0
 # 连环失败（审计第三批 #21）。单文件 TG 上限 2GB、视频可分割，
 # 总量给 8GB 余量。
 MAX_DOWNLOAD_TOTAL_BYTES = 8 * 1024**3
+# 下载无进展看门狗：CDN TCP 连上不回 HTTP 时单次下载能挂约 2 分钟、
+# 重试 2 次共 6 分钟，下载名额全被挂死任务占住、队列塞死而机器
+# 空转（2026-12-19 抖音 zjcdn 实测）。60 秒无任何进展（进度回调 /
+# 落盘文件大小或 mtime 变化）即取消本次下载按可重试错误处理；
+# 有进展的大文件不受影响，总超时仍为 30 分钟。
+DOWNLOAD_STALL_TIMEOUT = 60.0
+DOWNLOAD_STALL_POLL_INTERVAL = 5.0
+
+
+class DownloadStallError(Exception):
+    """下载长时间无进展（连接挂死），可重试。"""
+
+
+def _dir_progress_snapshot(watch_dir: Path) -> tuple[int, int, int]:
+    """(文件数, 总字节, 最大 mtime_ns)：任一变化都算有进展。
+    B站 DASH 预分配文件大小不变，靠 pwrite 更新的 mtime 判定。"""
+    count = total = latest = 0
+    for path in watch_dir.rglob("*"):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if path.is_file():
+            count += 1
+            total += st.st_size
+            latest = max(latest, st.st_mtime_ns)
+    return count, total, latest
+
+
+async def run_with_stall_watchdog[T](
+    action: Callable[[], Awaitable[T]],
+    watch_dir: Path,
+    progress_cb: "PipelineProgressCallback | None" = None,
+    *,
+    stall_timeout: float = DOWNLOAD_STALL_TIMEOUT,
+    poll_interval: float = DOWNLOAD_STALL_POLL_INTERVAL,
+) -> T:
+    """跑下载协程，stall_timeout 秒无进展则取消并抛 DownloadStallError。
+
+    进展信号三路任一：progress_cb 被调用、watch_dir 内文件数/总大小/
+    mtime 变化。progress_cb 多文件时只有计数回调、部分 fork 下载器
+    不回调，单靠它会误杀，故以落盘变化为主、回调为辅。
+    """
+    task = asyncio.ensure_future(action())
+    last_progress_at = time.monotonic()
+    if progress_cb is not None:
+        progress_cb.last_progress_at = last_progress_at
+    snapshot = await asyncio.to_thread(_dir_progress_snapshot, watch_dir)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=poll_interval)
+            if task in done:
+                return task.result()
+            now = time.monotonic()
+            current = await asyncio.to_thread(_dir_progress_snapshot, watch_dir)
+            if current != snapshot:
+                snapshot = current
+                last_progress_at = now
+            if progress_cb is not None and progress_cb.last_progress_at > last_progress_at:
+                last_progress_at = progress_cb.last_progress_at
+            if now - last_progress_at >= stall_timeout:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise DownloadStallError(
+                    f"下载 {stall_timeout:.0f}s 无进展，判定连接挂死并取消"
+                )
+    except BaseException:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        raise
 
 
 @dataclass
@@ -92,8 +164,11 @@ class PipelineProgressCallback:
         self._reporter = reporter
         self._last_text: str | None = None
         self._t = _t
+        # 最近一次被调用的时刻，供下载无进展看门狗判定（文本去重前先记）
+        self.last_progress_at = time.monotonic()
 
     async def __call__(self, current: int, total: int, unit: ProgressUnit, *args: Any, **kwargs: Any) -> None:
+        self.last_progress_at = time.monotonic()
         text = fmt_progress(current, total, unit, self._t)
         if not text or text == self._last_text:
             return
@@ -154,6 +229,7 @@ class ParsePipeline:
         self._owns_inflight = False
         self._lane: Lane | None = None  # 已占用的处理道
         self._backlog_held = False  # 已占下载存量名额（进道后释放）
+        self._staging_dirs: list[Path] = []  # 下载 staging 目录，cleanup 时清
 
     def __enter__(self) -> "ParsePipeline":
         return self
@@ -195,6 +271,9 @@ class ParsePipeline:
             self._cover_dir = None
         if self._result is not None:
             self._result.cleanup()
+        for staging in self._staging_dirs:
+            shutil.rmtree(staging, ignore_errors=True)
+        self._staging_dirs.clear()
 
     def release_lane(self) -> None:
         """释放处理道名额（发送前调用，发送由发送锁串行，不占道）。"""
@@ -390,28 +469,42 @@ class ParsePipeline:
         async def download_once() -> DownloadResult:
             proxy = pl_cfg.roll_downloader_proxy(platform.id)
             logger.debug(f"使用配置: proxy={proxy}")
-            # 小红书纯图片：并行 + 单图重试（CDN 并行会连接重置，上游全有全无）
-            from parsehub.types import ImageParseResult, ImageRef
+            # 每尝试一个独立 staging 目录：看门狗只盯本任务落盘变化，
+            # 不被其他并发下载的进展误导；失败即删，成功 cleanup 时清。
+            staging = bs.download_dir / f".dl-{uuid.uuid4().hex[:12]}"
+            staging.mkdir(parents=True, exist_ok=True)
 
-            media_refs = to_list(parse_result.media)
-            if (
-                platform.id == "xhs"
-                and isinstance(parse_result, ImageParseResult)
-                and media_refs
-                and all(isinstance(m, ImageRef) for m in media_refs)
-            ):
-                from services.image_download import download_images_parallel
+            async def _download() -> DownloadResult:
+                # 小红书纯图片：并行 + 单图重试（CDN 并行会连接重置，上游全有全无）
+                from parsehub.types import ImageParseResult, ImageRef
 
-                return await download_images_parallel(
-                    media_refs, bs.download_dir, parse_result.name, proxy=proxy
+                media_refs = to_list(parse_result.media)
+                if (
+                    platform.id == "xhs"
+                    and isinstance(parse_result, ImageParseResult)
+                    and media_refs
+                    and all(isinstance(m, ImageRef) for m in media_refs)
+                ):
+                    from services.image_download import download_images_parallel
+
+                    return await download_images_parallel(
+                        media_refs, staging, parse_result.name, proxy=proxy
+                    )
+                return await parse_result.download(
+                    staging,
+                    callback=progress_cb,
+                    callback_args=(),
+                    proxy=proxy,
+                    save_metadata=self._save_metadata,
                 )
-            return await parse_result.download(
-                bs.download_dir,
-                callback=progress_cb,
-                callback_args=(),
-                proxy=proxy,
-                save_metadata=self._save_metadata,
-            )
+
+            try:
+                result = await run_with_stall_watchdog(_download, staging, progress_cb)
+            except BaseException:
+                shutil.rmtree(staging, ignore_errors=True)
+                raise
+            self._staging_dirs.append(staging)
+            return result
 
         # 存量名额先占：已下载等进道的总量封顶，防批量大视频填磁盘；
         # 进处理道后在 _process_step 释放，失败路径这里释放。
