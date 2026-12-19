@@ -28,6 +28,9 @@ parse_video_info 内部读哪些字段（cover.url_list[-1]、play_addr 宽高�
 
 from __future__ import annotations
 
+import json
+import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 from urllib.parse import urlparse
@@ -42,7 +45,14 @@ from parsehub.parsers.parser.douyin import (
     parse_video_info,
 )
 from parsehub.provider_api.douyin import DouyinMobileCrawler, DouyinMobileDevice, DouyinWebCrawler
-from parsehub.types import DownloadResult, ImageRef, LivePhotoRef, ProgressCallback, VideoRef
+from parsehub.types import (
+    DownloadResult,
+    ImageRef,
+    LivePhotoRef,
+    ProgressCallback,
+    RichTextParseResult,
+    VideoRef,
+)
 from parsehub.types.media_file import VideoFile
 from parsehub.utils.helpers import UA
 
@@ -76,8 +86,46 @@ def _pick_image_url(image: dict[str, Any]) -> str:
     return urls[-1] if urls else ""
 
 
+def _extract_article(detail: dict) -> tuple[str, str] | None:
+    """长文章作品（aweme_type=163）：article_info 里有 markdown 全文。
+
+    上游不认识文章形态，会把空壳 video（duration=0、play_addr 是
+    封面图）当视频解析，下载必失败（2026-12-19 生产实测）。有
+    markdown 就按富文本处理，和微信公众号文章同一条路。
+    """
+    info = detail.get("article_info")
+    if not isinstance(info, dict):
+        return None
+    try:
+        content = json.loads(info.get("article_content") or "{}")
+    except (ValueError, TypeError):
+        return None
+    markdown = str(content.get("markdown") or "").strip()
+    if not markdown:
+        return None
+    title = str(info.get("article_title") or "").strip()
+    return title, markdown
+
+
+@dataclass
 class ForkDouyinApiResult(DouyinApiResult):
-    """项目自有的抖音 API 解析结果：实况照片用原图 url_list。"""
+    """项目自有的抖音 API 解析结果：实况照片用原图 url_list，长文章带 markdown。"""
+
+    article_title: str = ""
+    article_markdown: str = ""
+
+    @classmethod
+    def parse(cls, json_dict: dict) -> Self:
+        detail = json_dict.get("aweme_detail") or {}
+        if article := _extract_article(detail):
+            title, markdown = article
+            return cls(
+                type=DouyinMediaType.VIDEO,
+                desc=str(detail.get("desc") or ""),
+                article_title=title,
+                article_markdown=markdown,
+            )
+        return super().parse(json_dict)
 
     @classmethod
     def _parse_video(cls, data: dict, desc: str) -> Self:
@@ -363,13 +411,33 @@ class ForkDouyinParser(DouyinParser, register=False):
             if resolved:
                 # iesdouyin 同样是上游重定向关键词，交回上游会再走
                 # NAT64 跟重定向；直接拼成 www 视频页 URL 绕开。
-                import re
-
-                match = re.search(r"/(?:share/)?(?:video|note)/(\d+)", resolved)
+                match = re.search(r"/(?:share/)?(?:video|note|article)/(\d+)", resolved)
                 if match:
                     return f"https://www.douyin.com/video/{match.group(1)}"
                 url = resolved
+        # 长文章链接 www.douyin.com/article/<id>：上游只认
+        # video/note/modal_id 提取 aweme_id，article 路径直接报
+        # 「链接无效」；文章 id 本身就是 aweme_id，改写成视频页
+        # 路径让提取过关，文章形态在解析结果里再识别。
+        if match := re.search(r"douyin\.com/(?:share/)?article/(\d+)", url):
+            return f"https://www.douyin.com/video/{match.group(1)}"
         return await super().get_raw_url(url, clean_all=clean_all, headers=headers)
+
+    async def _do_parse(self, raw_url: str):
+        result = await self._fetch_api_result(raw_url)
+        if result.article_markdown:
+            # 长文章按富文本处理，和微信公众号文章同一条路
+            # （rich_mode 发 TG 富文本，否则建 Telegraph 页面）。
+            return RichTextParseResult(
+                title=result.article_title or result.desc,
+                media=None,
+                markdown_content=result.article_markdown,
+            )
+        match result.type:
+            case DouyinMediaType.VIDEO:
+                return self._build_video_result(result)
+            case DouyinMediaType.IMAGE:
+                return self._build_image_result(result)
 
     @staticmethod
     async def _resolve_short_url_via_warp(url: str) -> str | None:
