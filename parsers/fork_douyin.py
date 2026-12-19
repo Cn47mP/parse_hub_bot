@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Self
+from urllib.parse import urlparse
 
 from parsehub.errors import DownloadError
 from parsehub.parsers.base.base import FallbackStage
@@ -151,11 +152,28 @@ def _douyin_range_headers() -> dict[str, str]:
 _DOUYIN_SWAP_HOSTS = ("v3-web.douyinvod.com", "v3.douyinvod.com")
 
 
+def _order_douyin_urls(urls: list[str]) -> list[str]:
+    """Range 下载的地址顺序：直连 CDN 在前，跳转地址垫底。
+
+    解析结果的主地址是 www.douyin.com/aweme/v1/play/，只回 302 跳到
+    zjcdn，分片下载不跟跳转、探活必失败（2026-12-19 生产机实测）；
+    backup_urls 里的 zjcdn 直连地址才是能下的。去重保序，跳转地址
+    保留垫底（全失败后还有上游下载跟跳转兜底）。
+    """
+    from urllib.parse import urlparse
+
+    unique = list(dict.fromkeys(urls))
+    direct = [u for u in unique if "/aweme/v1/play" not in urlparse(u).path]
+    redirect = [u for u in unique if "/aweme/v1/play" in urlparse(u).path]
+    return direct + redirect
+
+
 async def _douyin_download_attempts(
     url: str, proxy: str | None
 ) -> list[tuple[str, dict[str, str], dict | None]]:
     """一个下载地址的尝试顺序：原host v6直连 → 换节点 v6直连 →
     换节点原域名 → 原域名。走代理时只原域名（不钉 IP、不换节点）。"""
+    import asyncio
     from urllib.parse import urlparse, urlunparse
 
     if proxy:
@@ -169,16 +187,46 @@ async def _douyin_download_attempts(
     if host.endswith(_SLOW_CDN_SUFFIX):
         candidates += [urlunparse(parsed._replace(netloc=h)) for h in _DOUYIN_SWAP_HOSTS]
 
+    # 三个候选 host 的 DoH 并行查（串行每个 0.4~0.7s，首任务/缓存
+    # 过期时白等）；每 host 只钉第一个 IP——同节点第二个 IP 挂死时
+    # 很少能救，换节点才是真多样性，尝试总数也少一半。
+    resolved = await asyncio.gather(
+        *(resolve_aaaa(urlparse(c).hostname or "") for c in candidates)
+    )
     pinned: list[tuple[str, dict[str, str], dict | None]] = []
     plain: list[tuple[str, dict[str, str], dict | None]] = []
-    for candidate in candidates:
-        cand_host = urlparse(candidate).hostname or ""
-        for ipv6 in (await resolve_aaaa(cand_host))[:2]:
-            new_url, orig_host, extensions = pinned_url(candidate, ipv6)
+    for candidate, ipv6_list in zip(candidates, resolved, strict=True):
+        if ipv6_list:
+            new_url, orig_host, extensions = pinned_url(candidate, ipv6_list[0])
             pinned.append((new_url, {**_douyin_range_headers(), "Host": orig_host}, extensions))
         plain.append((candidate, _douyin_range_headers(), None))
     # 换节点原域名排在原域名之前（zjcdn 原域名 NAT64 最慢，垫底）
     return pinned + plain[1:] + plain[:1]
+
+
+async def _probe_douyin_attempt(
+    url: str, headers: dict[str, str], extensions: dict | None, proxy: str | None
+) -> bool:
+    """下载前探活一个尝试地址：Range 0-0，10s（连接 5s）内回
+    200/206 才算活。挂死的 CDN 节点（TCP 连上不回 HTTP，
+    2026-12-19 zjcdn 实测）在这里快速失败换下一个尝试，不能拖到
+    下载看门狗 60s 无进展才掐——掐掉的是整步重试，还会从同一个
+    坏节点重来。只做在抖音侧，不动 B站共用的分片下载函数。"""
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(
+            proxy=proxy, timeout=httpx.Timeout(10.0, connect=5.0)
+        ) as client:
+            async with client.stream(
+                "GET",
+                url,
+                headers={**headers, "Range": "bytes=0-0"},
+                **({"extensions": extensions} if extensions else {}),
+            ) as response:
+                return response.status_code in (200, 206)
+    except Exception:
+        return False
 
 
 class ForkDouyinVideoParseResult(DouyinVideoParseResult):
@@ -239,14 +287,28 @@ class ForkDouyinVideoParseResult(DouyinVideoParseResult):
             if callback is not None:
                 await callback(current, total, "bytes", *callback_args, **(callback_kwargs or {}))
 
-        urls = list(dict.fromkeys([ref.url, *ref.backup_urls]))
+        urls = _order_douyin_urls([ref.url, *ref.backup_urls])
         last_error: Exception | None = None
+        tried = 0
         for url in urls:
             # IPv6 直连优先：国内 DoH 查真实 AAAA 指定 IP 下载
             # （NAT64 到 zjcdn 22KB/s vs v6 直连 1.69MB/s，2026-12-19
             # 实测）；查不到/直连失败回退换节点/原域名路径。
             attempts = await _douyin_download_attempts(url, proxy)
             for attempt_url, attempt_headers, attempt_extensions in attempts:
+                tried += 1
+                # 只记 host 不记完整 URL（签名参数不进日志）；没有这行
+                # 日志时钉 IP 生没生效只能靠猜（2026-12-19 教训）。
+                via = attempt_headers.get("Host") or urlparse(attempt_url).hostname
+                pinned = "Host" in attempt_headers
+                if not await _probe_douyin_attempt(
+                    attempt_url, attempt_headers, attempt_extensions, proxy
+                ):
+                    last_error = DownloadError(f"抖音下载探活失败 host={via}")
+                    logger.warning(
+                        f"抖音下载探活失败 host={via} pinned={pinned} 第{tried}次，换下一个尝试"
+                    )
+                    continue
                 try:
                     await _download_range_file(
                         attempt_url,
@@ -258,10 +320,19 @@ class ForkDouyinVideoParseResult(DouyinVideoParseResult):
                         headers=attempt_headers,
                         extensions=attempt_extensions,
                     )
-                    break
                 except Exception as e:
                     last_error = e
+                    logger.warning(
+                        f"抖音下载尝试失败 host={via} pinned={pinned} "
+                        f"第{tried}次: {type(e).__name__}: {e}"
+                    )
                     dest.unlink(missing_ok=True)
+                    continue
+                logger.info(
+                    f"抖音下载完成 host={via} pinned={pinned} 尝试={tried}次 "
+                    f"大小={dest.stat().st_size / 1e6:.2f}MB"
+                )
+                break
             else:
                 continue
             break

@@ -15,6 +15,15 @@ def clear_cache():
     doh_ipv6._cache.clear()
 
 
+@pytest.fixture(autouse=True)
+def probe_always_alive(monkeypatch):
+    # 下载前探活默认放行，探活本身的行为在专门的测试里覆盖
+    async def alive(url, headers, extensions, proxy):
+        return True
+
+    monkeypatch.setattr("parsers.fork_douyin._probe_douyin_attempt", alive)
+
+
 def _doh_client(payload, calls=None):
     def handler(request):
         if calls is not None:
@@ -173,3 +182,100 @@ def test_swap_hosts_in_attempt_pool(monkeypatch):
         "https://v3.douyinvod.com/a.mp4?sign=1",
         "https://v3-dy-o.zjcdn.com/a.mp4?sign=1",
     ]
+
+
+def test_order_douyin_urls_direct_cdn_before_play_redirect():
+    # 主地址 www.../aweme/v1/play/ 只回 302，分片下载不跟跳转，
+    # 必须排在 zjcdn 直连地址后面（2026-12-19 生产机实测）
+    from parsers.fork_douyin import _order_douyin_urls
+
+    play = "https://www.douyin.com/aweme/v1/play/?video_id=1"
+    cdn = "https://v3-dy-o.zjcdn.com/a.mp4?sign=1"
+    assert _order_douyin_urls([play, cdn, cdn]) == [cdn, play]
+    assert _order_douyin_urls([cdn]) == [cdn]
+
+
+def test_douyin_download_skips_play_redirect_first(monkeypatch, tmp_path):
+    from parsehub.types import VideoRef
+
+    from parsers.fork_douyin import ForkDouyinVideoParseResult
+
+    async def fake_resolve(host):
+        return ["240e:946:6002:235:3::e", "240e:946:6002:235:3::f"]
+
+    monkeypatch.setattr("utils.doh_ipv6.resolve_aaaa", fake_resolve)
+    calls = []
+
+    async def fake_range(url, dest, **kwargs):
+        calls.append(url)
+        dest.write_bytes(b"v" * 16)
+        return dest
+
+    monkeypatch.setattr("parsers.fork_bilibili._download_range_file", fake_range)
+    result = ForkDouyinVideoParseResult(
+        title="t",
+        video=VideoRef(
+            url="https://www.douyin.com/aweme/v1/play/?video_id=1",
+            backup_urls=["https://v3-dy-o.zjcdn.com/a.mp4?sign=1"],
+            width=720,
+            height=1280,
+            duration=15,
+        ),
+    )
+    out = asyncio.run(result._do_download(output_dir=tmp_path))
+    assert out.media.path.read_bytes() == b"v" * 16
+    # 第一尝试就是 zjcdn 钉 IP，不先白试 play 跳转地址
+    assert calls == ["https://[240e:946:6002:235:3::e]/a.mp4?sign=1"]
+
+
+def test_attempt_pool_one_pinned_ip_per_host(monkeypatch):
+    from parsers.fork_douyin import _douyin_download_attempts
+
+    async def two_aaaa(host):
+        return ["240e:946:6002:235:3::e", "240e:946:6002:235:3::f"]
+
+    monkeypatch.setattr("utils.doh_ipv6.resolve_aaaa", two_aaaa)
+    attempts = asyncio.run(
+        _douyin_download_attempts("https://v3-dy-o.zjcdn.com/a.mp4?sign=1", None)
+    )
+    pinned = [a for a in attempts if "Host" in a[1]]
+    # zjcdn + 两个换节点各钉 1 个 IP，不是每 host 2 个
+    assert [a[1]["Host"] for a in pinned] == [
+        "v3-dy-o.zjcdn.com",
+        "v3-web.douyinvod.com",
+        "v3.douyinvod.com",
+    ]
+    assert len(attempts) == 6
+
+
+
+def test_douyin_probe_dead_attempt_skipped(monkeypatch, tmp_path):
+    # 探活不过的尝试（挂死节点）直接跳过，不进分片下载
+    from parsehub.types import VideoRef
+
+    from parsers.fork_douyin import ForkDouyinVideoParseResult
+
+    async def fake_resolve(host):
+        return ["240e:946:6002:235:3::e"]
+
+    monkeypatch.setattr("utils.doh_ipv6.resolve_aaaa", fake_resolve)
+
+    async def probe(url, headers, extensions, proxy):
+        return not url.startswith("https://[")
+
+    monkeypatch.setattr("parsers.fork_douyin._probe_douyin_attempt", probe)
+    calls = []
+
+    async def fake_range(url, dest, **kwargs):
+        calls.append(url)
+        dest.write_bytes(b"v" * 16)
+        return dest
+
+    monkeypatch.setattr("parsers.fork_bilibili._download_range_file", fake_range)
+    result = ForkDouyinVideoParseResult(
+        title="t",
+        video=VideoRef(url="https://v3-dy-o.zjcdn.com/a.mp4", width=720, height=1280, duration=15),
+    )
+    out = asyncio.run(result._do_download(output_dir=tmp_path))
+    assert out.media.path.read_bytes() == b"v" * 16
+    assert calls == ["https://v3-web.douyinvod.com/a.mp4"]

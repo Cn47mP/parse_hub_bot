@@ -193,6 +193,12 @@ def test_douyin_video_range_download(monkeypatch, tmp_path):
         return dest
 
     monkeypatch.setattr("parsers.fork_bilibili._download_range_file", fake_range)
+
+    async def probe_alive(url, headers, extensions, proxy):
+        return True
+
+    monkeypatch.setattr("parsers.fork_douyin._probe_douyin_attempt", probe_alive)
+
     async def no_aaaa(host):
         return []
 
@@ -225,6 +231,12 @@ def test_douyin_range_failure_falls_back_upstream(monkeypatch, tmp_path):
         raise RuntimeError("cdn down")
 
     monkeypatch.setattr("parsers.fork_bilibili._download_range_file", boom)
+
+    async def probe_alive(url, headers, extensions, proxy):
+        return True
+
+    monkeypatch.setattr("parsers.fork_douyin._probe_douyin_attempt", probe_alive)
+
     async def no_aaaa(host):
         return []
 
