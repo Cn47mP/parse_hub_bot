@@ -27,11 +27,11 @@ logger = logger.bind(name="Lanes")
 
 
 PARSE_CONCURRENCY = 12
-DOWNLOAD_CONCURRENCY = 3
+DOWNLOAD_CONCURRENCY = 8
 # 已下载等进道的存量上限（下载中+已下载未处理）：下载出道后批量大视频
 # 下载快于转码会无限堆积填磁盘（审计第五批 #3）。处理道总并发 8，
 # 存量超过它纯占磁盘，封顶 8。
-DOWNLOAD_BACKLOG_LIMIT = 8
+DOWNLOAD_BACKLOG_LIMIT = 24
 
 
 class Lane(Enum):
