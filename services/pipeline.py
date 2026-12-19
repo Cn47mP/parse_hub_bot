@@ -44,6 +44,13 @@ MAX_DOWNLOAD_TOTAL_BYTES = 8 * 1024**3
 # 有进展的大文件不受影响，总超时仍为 30 分钟。
 DOWNLOAD_STALL_TIMEOUT = 60.0
 DOWNLOAD_STALL_POLL_INTERVAL = 5.0
+# 吞吐看门狗（2026-12-19 追加）：NAT64 到 zjcdn 数据滴着来，有进展
+# 所以无进展看门狗不触发，队列 16 条 10 分钟没完成。60 秒窗口平均
+# 速率 <100KB/s 判定滴速卡死取消重试；已知总大小且已下载 ≥90%
+# 时不判（快下完了，掐掉重来更亏），不知总大小直接判。
+DOWNLOAD_MIN_RATE_BYTES = 100 * 1024
+DOWNLOAD_RATE_WINDOW = 60.0
+DOWNLOAD_RATE_NEAR_COMPLETE = 0.9
 
 
 class DownloadStallError(Exception):
@@ -73,18 +80,29 @@ async def run_with_stall_watchdog[T](
     *,
     stall_timeout: float = DOWNLOAD_STALL_TIMEOUT,
     poll_interval: float = DOWNLOAD_STALL_POLL_INTERVAL,
+    rate_window: float = DOWNLOAD_RATE_WINDOW,
+    min_rate_bytes: float = DOWNLOAD_MIN_RATE_BYTES,
 ) -> T:
     """跑下载协程，stall_timeout 秒无进展则取消并抛 DownloadStallError。
 
     进展信号三路任一：progress_cb 被调用、watch_dir 内文件数/总大小/
     mtime 变化。progress_cb 多文件时只有计数回调、部分 fork 下载器
     不回调，单靠它会误杀，故以落盘变化为主、回调为辅。
+
+    另有吞吐判定：rate_window 秒窗口平均速率 <min_rate_bytes 判定
+    滴速卡死同样取消。字节数取落盘总大小增长与 progress_cb 字节
+    进度增长的较大者（B站预分配文件大小不变，靠回调；不回调的
+    下载器靠落盘）。已知总大小且已下载 ≥90% 时不判。
     """
     task = asyncio.ensure_future(action())
-    last_progress_at = time.monotonic()
+    started_at = last_progress_at = time.monotonic()
     if progress_cb is not None:
         progress_cb.last_progress_at = last_progress_at
+        progress_cb.last_current = 0
+        progress_cb.last_total = 0
     snapshot = await asyncio.to_thread(_dir_progress_snapshot, watch_dir)
+    # 吞吐采样：(时刻, 落盘总字节, 回调已下载字节)
+    samples: list[tuple[float, int, int]] = [(started_at, snapshot[1], 0)]
     try:
         while True:
             done, _ = await asyncio.wait({task}, timeout=poll_interval)
@@ -95,6 +113,8 @@ async def run_with_stall_watchdog[T](
             if current != snapshot:
                 snapshot = current
                 last_progress_at = now
+            cb_current = progress_cb.last_current if progress_cb is not None else 0
+            cb_total = progress_cb.last_total if progress_cb is not None else 0
             if progress_cb is not None and progress_cb.last_progress_at > last_progress_at:
                 last_progress_at = progress_cb.last_progress_at
             if now - last_progress_at >= stall_timeout:
@@ -103,6 +123,24 @@ async def run_with_stall_watchdog[T](
                 raise DownloadStallError(
                     f"下载 {stall_timeout:.0f}s 无进展，判定连接挂死并取消"
                 )
+            samples.append((now, current[1], cb_current))
+            # 只留窗口起点前最后一个采样 + 窗口内采样
+            while len(samples) > 2 and samples[1][0] <= now - rate_window:
+                samples.pop(0)
+            base_at, base_dir, base_cb = samples[0]
+            elapsed = now - base_at
+            if elapsed >= rate_window:
+                near_complete = (
+                    cb_total > 0 and cb_current >= cb_total * DOWNLOAD_RATE_NEAR_COMPLETE
+                )
+                delta = max(current[1] - base_dir, cb_current - base_cb)
+                if not near_complete and delta / elapsed < min_rate_bytes:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    raise DownloadStallError(
+                        f"下载 {rate_window:.0f}s 平均速率 {delta / elapsed / 1024:.0f}KB/s"
+                        f" 低于 {min_rate_bytes / 1024:.0f}KB/s，判定滴速卡死并取消"
+                    )
     except BaseException:
         if not task.done():
             task.cancel()
@@ -166,9 +204,15 @@ class PipelineProgressCallback:
         self._t = _t
         # 最近一次被调用的时刻，供下载无进展看门狗判定（文本去重前先记）
         self.last_progress_at = time.monotonic()
+        # 最近一次字节进度，供吞吐看门狗算速率/完成比例（计数单位不记）
+        self.last_current = 0
+        self.last_total = 0
 
     async def __call__(self, current: int, total: int, unit: ProgressUnit, *args: Any, **kwargs: Any) -> None:
         self.last_progress_at = time.monotonic()
+        if unit == "bytes":
+            self.last_current = current
+            self.last_total = total
         text = fmt_progress(current, total, unit, self._t)
         if not text or text == self._last_text:
             return

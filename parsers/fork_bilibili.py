@@ -108,7 +108,10 @@ def _dash_range_headers() -> dict[str, str]:
 
 
 async def _probe_range_total(
-    client: httpx.AsyncClient, url: str, cookies: dict[str, str] | None = None
+    client: httpx.AsyncClient,
+    url: str,
+    cookies: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> int | None:
     """对一个 httpx 客户端发 Range: bytes=0-0 探一条流的总量。
 
@@ -119,7 +122,7 @@ async def _probe_range_total(
         async with client.stream(
             "GET",
             url,
-            headers={**_dash_range_headers(), "Range": "bytes=0-0"},
+            headers={**(headers or _dash_range_headers()), "Range": "bytes=0-0"},
             cookies=cookies,
         ) as response:
             if response.status_code == 206:
@@ -139,6 +142,7 @@ async def _fetch_range(
     end: int,
     *,
     max_retries: int = _DASH_RANGE_RETRIES,
+    headers: dict[str, str] | None = None,
 ) -> bytes:
     """拿一段 Range 字节；只重试网络抖动/429/5xx，4xx 等系统性失败直接抛。"""
     expected = end - start + 1
@@ -148,7 +152,7 @@ async def _fetch_range(
             async with client.stream(
                 "GET",
                 url,
-                headers={**_dash_range_headers(), "Range": f"bytes={start}-{end}"},
+                headers={**(headers or _dash_range_headers()), "Range": f"bytes={start}-{end}"},
             ) as response:
                 status = response.status_code
                 if status == 429 or 500 <= status < 600:
@@ -176,6 +180,7 @@ async def _download_range_file(
     progress: ProgressCallback | None = None,
     chunk_size: int = _DASH_RANGE_CHUNK,
     concurrency: int = _DASH_RANGE_CONCURRENCY,
+    headers: dict[str, str] | None = None,
 ) -> Path:
     """用 Range 分片并行下载一条 DASH 流（.m4s），写到 dest。
 
@@ -188,7 +193,7 @@ async def _download_range_file(
     async with httpx.AsyncClient(
         proxy=proxy, timeout=httpx.Timeout(120.0, connect=15.0)
     ) as client:
-        total = await _probe_range_total(client, url)
+        total = await _probe_range_total(client, url, headers=headers)
         if not total:
             raise DownloadError(f"DASH 流大小探测失败: {url}")
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -205,7 +210,7 @@ async def _download_range_file(
             async def fetch_one(start: int, end: int) -> None:
                 nonlocal downloaded
                 async with semaphore:
-                    data = await _fetch_range(client, url, start, end)
+                    data = await _fetch_range(client, url, start, end, headers=headers)
                 # pwrite 带偏移写，并行段互不干扰；写盘是同步 IO 但 4MB 量级可接受
                 os.pwrite(fd, data, start)
                 downloaded += len(data)

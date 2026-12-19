@@ -108,3 +108,127 @@ def test_zjcdn_urls_demoted():
     # 只剩慢节点时保留兜底
     assert reorder_download_urls(urls[:1]) == urls[:1]
     assert reorder_download_urls([]) == []
+
+
+def test_drip_rate_cancelled(tmp_path):
+    # 有进展但滴速：每 0.1s 写 1KB，窗口 0.6s 平均 ~10KB/s < 100KB/s
+    cancelled = False
+
+    async def drip():
+        nonlocal cancelled
+        f = tmp_path / "v.mp4"
+        try:
+            while True:
+                with f.open("ab") as fh:
+                    fh.write(b"x" * 1024)
+                await asyncio.sleep(0.1)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    async def main():
+        start = time.monotonic()
+        with pytest.raises(DownloadStallError, match="滴速"):
+            await run_with_stall_watchdog(
+                drip, tmp_path, stall_timeout=60, poll_interval=0.05,
+                rate_window=0.6, min_rate_bytes=100 * 1024,
+            )
+        return time.monotonic() - start
+
+    elapsed = asyncio.run(main())
+    assert cancelled
+    assert elapsed < 5
+
+
+def test_normal_rate_not_killed(tmp_path):
+    async def fast():
+        f = tmp_path / "v.mp4"
+        for _i in range(10):
+            with f.open("ab") as fh:
+                fh.write(b"x" * 64 * 1024)
+            await asyncio.sleep(0.1)
+        return "done"
+
+    result = asyncio.run(
+        run_with_stall_watchdog(
+            fast, tmp_path, stall_timeout=60, poll_interval=0.05,
+            rate_window=0.6, min_rate_bytes=100 * 1024,
+        )
+    )
+    assert result == "done"
+
+
+def test_near_complete_exempt_from_rate_check(tmp_path):
+    # 已下载 ≥90% 后滴速收尾，不掐
+    cb = PipelineProgressCallback(cast(Any, SimpleNamespace()), _t=cast(Any, lambda s: s))
+
+    async def drip_tail():
+        await cb(950_000, 1_000_000, "bytes")
+        for _i in range(10):
+            await asyncio.sleep(0.1)
+        return "done"
+
+    result = asyncio.run(
+        run_with_stall_watchdog(
+            drip_tail, tmp_path, cb, stall_timeout=60, poll_interval=0.05,
+            rate_window=0.6, min_rate_bytes=100 * 1024,
+        )
+    )
+    assert result == "done"
+
+
+def test_douyin_video_range_download(monkeypatch, tmp_path):
+    from parsehub.types import VideoRef
+
+    from parsers.fork_douyin import ForkDouyinVideoParseResult
+
+    calls = []
+
+    async def fake_range(url, dest, **kwargs):
+        calls.append((url, kwargs))
+        dest.write_bytes(b"v" * 2048)
+        await kwargs["progress"](2048, 2048)
+        return dest
+
+    monkeypatch.setattr("parsers.fork_bilibili._download_range_file", fake_range)
+    result = ForkDouyinVideoParseResult(
+        title="t",
+        video=VideoRef(url="https://v26-web.douyinvod.com/a.mp4", width=720, height=1280, duration=15),
+    )
+    seen = []
+
+    async def cb(current, total, unit):
+        seen.append((current, total, unit))
+
+    out = asyncio.run(result._do_download(output_dir=tmp_path, callback=cb))
+    assert out.media.path.read_bytes() == b"v" * 2048
+    assert out.media.width == 720
+    assert calls[0][1]["concurrency"] == 4
+    assert calls[0][1]["headers"]["Referer"] == "https://www.douyin.com/"
+    assert seen == [(2048, 2048, "bytes")]
+
+
+def test_douyin_range_failure_falls_back_upstream(monkeypatch, tmp_path):
+    from parsehub.parsers.parser.douyin import DouyinVideoParseResult
+    from parsehub.types import VideoRef
+
+    from parsers.fork_douyin import ForkDouyinVideoParseResult
+
+    async def boom(url, dest, **kwargs):
+        raise RuntimeError("cdn down")
+
+    monkeypatch.setattr("parsers.fork_bilibili._download_range_file", boom)
+    fell_back = False
+
+    async def fake_super(self, **kwargs):
+        nonlocal fell_back
+        fell_back = True
+        return "upstream-result"
+
+    monkeypatch.setattr(DouyinVideoParseResult, "_do_download", fake_super)
+    result = ForkDouyinVideoParseResult(
+        title="t", video=VideoRef(url="https://v3-dy-o.zjcdn.com/a.mp4")
+    )
+    out = asyncio.run(result._do_download(output_dir=tmp_path))
+    assert fell_back
+    assert out == "upstream-result"

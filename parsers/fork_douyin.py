@@ -28,14 +28,25 @@ parse_video_info 内部读哪些字段（cover.url_list[-1]、play_addr 宽高�
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Self
 
+from parsehub.errors import DownloadError
 from parsehub.parsers.base.base import FallbackStage
-from parsehub.parsers.parser.douyin import DouyinApiResult, DouyinMediaType, DouyinParser, parse_video_info
+from parsehub.parsers.parser.douyin import (
+    DouyinApiResult,
+    DouyinMediaType,
+    DouyinParser,
+    DouyinVideoParseResult,
+    parse_video_info,
+)
 from parsehub.provider_api.douyin import DouyinMobileCrawler, DouyinMobileDevice, DouyinWebCrawler
-from parsehub.types import ImageRef, LivePhotoRef
+from parsehub.types import DownloadResult, ImageRef, LivePhotoRef, ProgressCallback, VideoRef
+from parsehub.types.media_file import VideoFile
+from parsehub.utils.helpers import UA
 
 from log import logger
+from utils.helpers import to_list
 
 logger = logger.bind(name="ForkDouyin")
 
@@ -117,12 +128,118 @@ class ForkDouyinApiResult(DouyinApiResult):
         return cls(type=DouyinMediaType.IMAGE, image_list=image_list, desc=desc)
 
 
+# 抖音视频 Range 分片：上游下载器 ≥10MB 才多连接分片，抖音视频多半
+# 小于这个门槛走单连接，NAT64 到 zjcdn 滴速时整条队列陪葬
+#（2026-12-19 实测）。自有下载路径一律 4 路 Range 并行（1MB 分片，
+# 小视频也能拆开），复用 B站的 _download_range_file；任一地址失败
+# 换备用地址，全失败回退上游下载。
+_DOUYIN_RANGE_CHUNK = 1024 * 1024
+_DOUYIN_RANGE_CONCURRENCY = 4
+
+
+def _douyin_range_headers() -> dict[str, str]:
+    return {
+        "Referer": "https://www.douyin.com/",
+        "User-Agent": UA,
+        "Accept-Encoding": "identity",
+    }
+
+
+class ForkDouyinVideoParseResult(DouyinVideoParseResult):
+    """抖音视频解析结果（项目自有）：视频 Range 分片并行下载。"""
+
+    async def _do_download(
+        self,
+        *,
+        output_dir: Path,
+        callback: ProgressCallback | None = None,
+        callback_args: tuple = (),
+        callback_kwargs: dict | None = None,
+        proxy: str | None = None,
+        headers: dict | None = None,
+        connections: int = 4,
+        concurrency: int = 4,
+    ) -> DownloadResult:
+        refs = to_list(self.media)
+        if len(refs) == 1 and isinstance(refs[0], VideoRef):
+            try:
+                return await self._do_download_range(
+                    refs[0],
+                    output_dir=Path(output_dir),
+                    callback=callback,
+                    callback_args=callback_args,
+                    callback_kwargs=callback_kwargs,
+                    proxy=proxy,
+                )
+            except Exception as e:
+                logger.warning(f"抖音 Range 分片下载失败，回退上游下载: {e}")
+        return await super()._do_download(
+            output_dir=output_dir,
+            callback=callback,
+            callback_args=callback_args,
+            callback_kwargs=callback_kwargs,
+            proxy=proxy,
+            headers=headers,
+            connections=connections,
+            concurrency=concurrency,
+        )
+
+    async def _do_download_range(
+        self,
+        ref: VideoRef,
+        *,
+        output_dir: Path,
+        callback: ProgressCallback | None,
+        callback_args: tuple,
+        callback_kwargs: dict | None,
+        proxy: str | None,
+    ) -> DownloadResult:
+        from parsers.fork_bilibili import _download_range_file
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        dest = output_dir / f"{self.name}.{ref.ext or 'mp4'}"
+
+        async def dl_progress(current: int, total: int) -> None:
+            if callback is not None:
+                await callback(current, total, "bytes", *callback_args, **(callback_kwargs or {}))
+
+        urls = list(dict.fromkeys([ref.url, *ref.backup_urls]))
+        last_error: Exception | None = None
+        for url in urls:
+            try:
+                await _download_range_file(
+                    url,
+                    dest,
+                    proxy=proxy,
+                    progress=dl_progress,
+                    chunk_size=_DOUYIN_RANGE_CHUNK,
+                    concurrency=_DOUYIN_RANGE_CONCURRENCY,
+                    headers=_douyin_range_headers(),
+                )
+                break
+            except Exception as e:
+                last_error = e
+                dest.unlink(missing_ok=True)
+        else:
+            raise DownloadError(f"抖音 Range 分片下载全部地址失败: {last_error}")
+        mf = VideoFile(path=dest, width=ref.width, height=ref.height, duration=ref.duration)
+        return DownloadResult(mf, output_dir, [])
+
+
 class ForkDouyinParser(DouyinParser, register=False):
     """项目自有的抖音解析器，用项目自有的 DouyinApiResult 解析，其余行为与上游一致。
 
     register=False：不进 parsehub 的全局 registry，由 ForkParseHub 显式优先选用，
     这样 ParseHub().get_platforms() 不会把抖音列两遍。
     """
+
+    @staticmethod
+    def _build_video_result(result: ForkDouyinApiResult) -> ForkDouyinVideoParseResult:
+        if result.video is None:
+            from parsehub.types import ContentUnavailableError
+
+            raise ContentUnavailableError("未获取到视频")
+        return ForkDouyinVideoParseResult(title=result.desc, video=result.video)
 
     async def _fetch_api_result(self, raw_url: str) -> ForkDouyinApiResult:
         # 项目自己的取数流程：与上游 _fetch_api_result 一致的回退级联
