@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from core import bs
@@ -14,6 +15,12 @@ from log import logger
 from plugins.parse.context import ParseRequest
 
 logger = logger.bind(name="ParseQueue")
+
+# 失败自动重试：下载 stall/网络类失败别真掐死，退避重入队。
+# attempt 记已重试次数，失败且 attempt < MAX_AUTO_RETRIES 时按
+# RETRY_DELAYS[attempt] 秒后重跑；成功或超次才删 pending 行、结算消息。
+MAX_AUTO_RETRIES = 3
+RETRY_DELAYS: tuple[float, ...] = (60, 300, 900)  # 1min / 5min / 15min
 
 # 去重键：同一链接在不同聊天/模式/绕缓存下是不同任务，不能互相吞。
 DedupeKey = tuple[int, int, str, bool, str]  # (user_id, chat_id, mode, bypass_cache, url)
@@ -59,6 +66,8 @@ class ParseQueue:
         self._queue: asyncio.Queue[ParseRequest] = asyncio.Queue()
         self._dispatcher: asyncio.Task[None] | None = None
         self._running: set[asyncio.Task[None]] = set()
+        # 退避等待中的自动重试：dkey -> (延迟任务, 请求)
+        self._retry_waiting: dict[DedupeKey, tuple[asyncio.Task[None], ParseRequest]] = {}
         self._resume_event = asyncio.Event()
         self._resume_event.set()
         self._started = False
@@ -96,7 +105,7 @@ class ParseQueue:
 
     @property
     def pending(self) -> int:
-        return self._queue.qsize() + len(self._running)
+        return self._queue.qsize() + len(self._running) + len(self._retry_waiting)
 
     async def start(self) -> None:
         """启动 worker 池，并从数据库载入成功完成的 URL。"""
@@ -125,11 +134,15 @@ class ParseQueue:
             self._dispatcher.cancel()
         for task in list(self._running):
             task.cancel()
+        for task, _req in list(self._retry_waiting.values()):
+            task.cancel()
         await asyncio.gather(
             *([self._dispatcher] if self._dispatcher else []),
             *self._running,
+            *(task for task, _req in list(self._retry_waiting.values())),
             return_exceptions=True,
         )
+        self._retry_waiting.clear()
         self._dispatcher = None
         self._running.clear()
         self._started = False
@@ -338,6 +351,12 @@ class ParseQueue:
                 cleared_keys.append(key)
                 self._queue.task_done()
                 cleared += 1
+        for key, (task, _req) in list(self._retry_waiting.items()):
+            task.cancel()
+            self._retry_waiting.pop(key, None)
+            self._pending_urls.discard(key)
+            cleared_keys.append(key)
+            cleared += 1
         if cleared_keys:
             try:
                 asyncio.get_running_loop()
@@ -382,6 +401,7 @@ class ParseQueue:
                 "bypass_cache": req.bypass_cache,
                 "delete_share_url_msg": req.delete_share_url_msg,
                 "custom_content": req.custom_content,
+                "attempts": req.attempt,
             }
             for req in requests
             if req.chat_id is not None
@@ -494,6 +514,7 @@ class ParseQueue:
                             bypass_cache=bool(row.bypass_cache),
                             delete_share_url_msg=bool(row.delete_share_url_msg),
                             custom_content=row.custom_content or "",
+                            attempt=int(row.attempts or 0),
                         )
                     )
             except Exception as e:
@@ -590,8 +611,55 @@ class ParseQueue:
             self._pending_urls.discard(dedupe_key(req))
             logger.info(f"停机打断未完成任务, 保留待处理记录待重启恢复: url={req.url}, mode={req.mode}")
             return
+        if not succeeded and req.attempt < MAX_AUTO_RETRIES:
+            # 失败自动重试：pending 行与去重键保留（重发同链接不双发），
+            # 消息结算推迟到最终成功/超次；退避后整任务重跑。
+            await self._schedule_retry(req)
+            return
         await self._record_result(req, succeeded=succeeded)
         await self._settle_message(req, succeeded=succeeded)
+
+    async def _schedule_retry(self, req: ParseRequest) -> None:
+        delay = RETRY_DELAYS[min(req.attempt, len(RETRY_DELAYS) - 1)]
+        retry_req = replace(req, attempt=req.attempt + 1)
+        key = dedupe_key(req)
+        next_at = datetime.now(tz=UTC) + timedelta(seconds=delay)
+        logger.info(
+            f"任务失败, {delay:.0f}s 后自动重试 ({retry_req.attempt}/{MAX_AUTO_RETRIES}): "
+            f"url={req.url}, mode={req.mode}"
+        )
+        try:
+            async with get_session() as session:
+                async with session.begin():
+                    await session.execute(
+                        update(ParseQueuePending)
+                        .where(
+                            ParseQueuePending.user_id == key[0],
+                            ParseQueuePending.chat_id == key[1],
+                            ParseQueuePending.mode == key[2],
+                            ParseQueuePending.bypass_cache == key[3],
+                            ParseQueuePending.url == key[4],
+                        )
+                        .values(attempts=retry_req.attempt, next_retry_at=next_at)
+                    )
+        except Exception as e:
+            logger.warning(f"重试计数落库失败(进程内仍重试): url={req.url}, error={e}")
+        task = asyncio.ensure_future(self._retry_after(delay, retry_req))
+        self._retry_waiting[key] = (task, retry_req)
+
+    async def _retry_after(self, delay: float, req: ParseRequest) -> None:
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            # 停机/清队列打断退避：pending 行保留，重启 recover 整任务重跑
+            # （clear_pending 已另行删行）。
+            raise
+        finally:
+            self._retry_waiting.pop(dedupe_key(req), None)
+        if self._stopping:
+            return
+        # 阶段计数沿用首次登记（结算推迟至今），不重复登记。
+        self._queue.put_nowait(req)
 
     def _finish_batch_if_idle(self) -> None:
         if self._batch_active and self.pending == 0 and self._batch_processed >= self._batch_total:

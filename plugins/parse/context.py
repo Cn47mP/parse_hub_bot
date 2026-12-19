@@ -26,6 +26,8 @@ class ParseRequest:
     bypass_cache: bool = False
     delete_share_url_msg: bool = False
     custom_content: str = ""
+    attempt: int = 0
+    """已自动重试次数（队列失败退避重入队时递增，上限见 queue.MAX_AUTO_RETRIES）。"""
 
     @property
     def chat_id(self) -> int | None:

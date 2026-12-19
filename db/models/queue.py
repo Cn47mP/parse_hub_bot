@@ -52,6 +52,10 @@ class ParseQueuePending(Base):
     bypass_cache: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     delete_share_url_msg: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     custom_content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    """已自动重试次数（失败退避重入队时 +1，成功或超次删行）。"""
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    """下次自动重试时间；重启恢复时据此判断是否仍在退避期。"""
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
     )
