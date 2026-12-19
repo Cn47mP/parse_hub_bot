@@ -47,6 +47,19 @@ def test_resolve_aaaa_parses_and_caches():
     assert len(calls) == 1  # TTL 内走缓存
 
 
+def test_resolve_aaaa_sends_ecs_subnet():
+    # 海外源 IP 不带 ECS 查不到 AAAA（生产机实测），必须模拟国内子网
+    calls = []
+    payload = {"Answer": [{"type": 28, "TTL": 60, "data": "240e:b1:9801:418:3::1c"}]}
+
+    async def run():
+        async with _doh_client(payload, calls) as client:
+            return await doh_ipv6.resolve_aaaa("v3-dy-o.zjcdn.com", client=client)
+
+    assert asyncio.run(run()) == ["240e:b1:9801:418:3::1c"]
+    assert "edns_client_subnet=240e%3A940%3A%3A%2F32" in calls[0]
+
+
 def test_resolve_aaaa_no_answer_returns_empty():
     async def run():
         async with _doh_client({"Answer": []}) as client:

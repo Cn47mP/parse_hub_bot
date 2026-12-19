@@ -5,11 +5,18 @@
 AAAA，但国内 DNS 按线路返回真实 AAAA（三大运营商段），指定该
 IPv6 直连 1.69MB/s，快约 75 倍。
 
-做法：下载前用国内 DoH（doh.pub / 阿里，application/dns-json）
+做法：下载前用国内 DoH（阿里 / doh.pub，application/dns-json）
 查下载域名的 AAAA，拿到真实 v6 后由调用方把 URL 主机改写为该
 IP、保留 Host 头并用 httpx 的 sni_hostname extension 保留 TLS
 SNI 与证书校验主机名。查不到/失败返回空列表，调用方回退原路径。
 不硬编码任何 IP；解析结果按 TTL 缓存。
+
+关键（2026-12-19 生产机复测）：CDN 权威按查询来源线路分流，
+生产机海外源 IP 直接查国内 DoH 只回 CNAME、无 AAAA，钉 IP
+从未生效、下载仍走 NAT64 挂死。必须带 edns_client_subnet
+模拟国内运营商 v6 子网（240e 电信段实测可回 AAAA），权威才
+返回真实 AAAA；该 IP 生产机直连实测 ~1.0MB/s。doh.pub 从
+生产机连接超时，阿里优先。
 """
 
 from __future__ import annotations
@@ -24,9 +31,12 @@ from log import logger
 logger = logger.bind(name="DohIpv6")
 
 _DOH_ENDPOINTS = (
-    "https://doh.pub/dns-query",
     "https://dns.alidns.com/resolve",
+    "https://doh.pub/dns-query",
 )
+# ECS 模拟国内运营商 v6 子网，否则海外源 IP 查不到 AAAA（见模块说明）。
+# 电信/联通/移动段依次尝试，任一回 AAAA 即用。
+_ECS_SUBNETS = ("240e:940::/32", "2408:8000::/32", "2409:8000::/32")
 _DOH_TIMEOUT = httpx.Timeout(5.0, connect=3.0)
 _MAX_CACHE_TTL = 600.0
 _MIN_CACHE_TTL = 30.0
@@ -81,21 +91,26 @@ async def resolve_aaaa(
         client = httpx.AsyncClient(timeout=_DOH_TIMEOUT)
     try:
         for endpoint in endpoints:
-            try:
-                response = await client.get(
-                    endpoint,
-                    params={"name": host, "type": "AAAA"},
-                    headers={"Accept": "application/dns-json"},
-                )
-                response.raise_for_status()
-                ips, ttl = _parse_doh_answer(response.json())
-            except Exception as e:  # DoH 失败不阻断下载，回退原路径
-                logger.debug(f"DoH 查 AAAA 失败 host={host} endpoint={endpoint}: {e}")
-                continue
-            if ips:
-                _cache[host] = (now + ttl, ips)
-                logger.debug(f"DoH AAAA host={host} ips={ips} ttl={ttl:.0f}s")
-                return list(ips)
+            for ecs in _ECS_SUBNETS:
+                try:
+                    response = await client.get(
+                        endpoint,
+                        params={
+                            "name": host,
+                            "type": "AAAA",
+                            "edns_client_subnet": ecs,
+                        },
+                        headers={"Accept": "application/dns-json"},
+                    )
+                    response.raise_for_status()
+                    ips, ttl = _parse_doh_answer(response.json())
+                except Exception as e:  # DoH 失败不阻断下载，回退原路径
+                    logger.debug(f"DoH 查 AAAA 失败 host={host} endpoint={endpoint}: {e}")
+                    continue
+                if ips:
+                    _cache[host] = (now + ttl, ips)
+                    logger.debug(f"DoH AAAA host={host} ips={ips} ttl={ttl:.0f}s")
+                    return list(ips)
     finally:
         if own_client:
             await client.aclose()
