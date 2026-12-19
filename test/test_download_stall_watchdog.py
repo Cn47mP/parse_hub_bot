@@ -193,6 +193,11 @@ def test_douyin_video_range_download(monkeypatch, tmp_path):
         return dest
 
     monkeypatch.setattr("parsers.fork_bilibili._download_range_file", fake_range)
+    async def no_aaaa(host):
+        return []
+
+    monkeypatch.setattr("utils.doh_ipv6.resolve_aaaa", no_aaaa)
+
     result = ForkDouyinVideoParseResult(
         title="t",
         video=VideoRef(url="https://v26-web.douyinvod.com/a.mp4", width=720, height=1280, duration=15),
@@ -220,6 +225,11 @@ def test_douyin_range_failure_falls_back_upstream(monkeypatch, tmp_path):
         raise RuntimeError("cdn down")
 
     monkeypatch.setattr("parsers.fork_bilibili._download_range_file", boom)
+    async def no_aaaa(host):
+        return []
+
+    monkeypatch.setattr("utils.doh_ipv6.resolve_aaaa", no_aaaa)
+
     fell_back = False
 
     async def fake_super(self, **kwargs):

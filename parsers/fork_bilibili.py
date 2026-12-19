@@ -112,6 +112,7 @@ async def _probe_range_total(
     url: str,
     cookies: dict[str, str] | None = None,
     headers: dict[str, str] | None = None,
+    extensions: dict | None = None,
 ) -> int | None:
     """对一个 httpx 客户端发 Range: bytes=0-0 探一条流的总量。
 
@@ -124,6 +125,7 @@ async def _probe_range_total(
             url,
             headers={**(headers or _dash_range_headers()), "Range": "bytes=0-0"},
             cookies=cookies,
+            **({"extensions": extensions} if extensions else {}),
         ) as response:
             if response.status_code == 206:
                 return _parse_content_range_total(response.headers.get("Content-Range"))
@@ -143,6 +145,7 @@ async def _fetch_range(
     *,
     max_retries: int = _DASH_RANGE_RETRIES,
     headers: dict[str, str] | None = None,
+    extensions: dict | None = None,
 ) -> bytes:
     """拿一段 Range 字节；只重试网络抖动/429/5xx，4xx 等系统性失败直接抛。"""
     expected = end - start + 1
@@ -153,6 +156,7 @@ async def _fetch_range(
                 "GET",
                 url,
                 headers={**(headers or _dash_range_headers()), "Range": f"bytes={start}-{end}"},
+                **({"extensions": extensions} if extensions else {}),
             ) as response:
                 status = response.status_code
                 if status == 429 or 500 <= status < 600:
@@ -181,6 +185,7 @@ async def _download_range_file(
     chunk_size: int = _DASH_RANGE_CHUNK,
     concurrency: int = _DASH_RANGE_CONCURRENCY,
     headers: dict[str, str] | None = None,
+    extensions: dict | None = None,
 ) -> Path:
     """用 Range 分片并行下载一条 DASH 流（.m4s），写到 dest。
 
@@ -193,7 +198,7 @@ async def _download_range_file(
     async with httpx.AsyncClient(
         proxy=proxy, timeout=httpx.Timeout(120.0, connect=15.0)
     ) as client:
-        total = await _probe_range_total(client, url, headers=headers)
+        total = await _probe_range_total(client, url, headers=headers, extensions=extensions)
         if not total:
             raise DownloadError(f"DASH 流大小探测失败: {url}")
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -210,7 +215,7 @@ async def _download_range_file(
             async def fetch_one(start: int, end: int) -> None:
                 nonlocal downloaded
                 async with semaphore:
-                    data = await _fetch_range(client, url, start, end, headers=headers)
+                    data = await _fetch_range(client, url, start, end, headers=headers, extensions=extensions)
                 # pwrite 带偏移写，并行段互不干扰；写盘是同步 IO 但 4MB 量级可接受
                 os.pwrite(fd, data, start)
                 downloaded += len(data)

@@ -145,6 +145,42 @@ def _douyin_range_headers() -> dict[str, str]:
     }
 
 
+# 签名 URL 换 host 备选节点（2026-12-19 生产机实测：zjcdn 签名
+# URL 同路径换 v3-web/v3.douyinvod.com 回 206 可下载，
+# v26-web/v5/v9 回 403 不可用）。只放实测可用的。
+_DOUYIN_SWAP_HOSTS = ("v3-web.douyinvod.com", "v3.douyinvod.com")
+
+
+async def _douyin_download_attempts(
+    url: str, proxy: str | None
+) -> list[tuple[str, dict[str, str], dict | None]]:
+    """一个下载地址的尝试顺序：原host v6直连 → 换节点 v6直连 →
+    换节点原域名 → 原域名。走代理时只原域名（不钉 IP、不换节点）。"""
+    from urllib.parse import urlparse, urlunparse
+
+    if proxy:
+        return [(url, _douyin_range_headers(), None)]
+
+    from utils.doh_ipv6 import pinned_url, resolve_aaaa
+
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    candidates = [url]
+    if host.endswith(_SLOW_CDN_SUFFIX):
+        candidates += [urlunparse(parsed._replace(netloc=h)) for h in _DOUYIN_SWAP_HOSTS]
+
+    pinned: list[tuple[str, dict[str, str], dict | None]] = []
+    plain: list[tuple[str, dict[str, str], dict | None]] = []
+    for candidate in candidates:
+        cand_host = urlparse(candidate).hostname or ""
+        for ipv6 in (await resolve_aaaa(cand_host))[:2]:
+            new_url, orig_host, extensions = pinned_url(candidate, ipv6)
+            pinned.append((new_url, {**_douyin_range_headers(), "Host": orig_host}, extensions))
+        plain.append((candidate, _douyin_range_headers(), None))
+    # 换节点原域名排在原域名之前（zjcdn 原域名 NAT64 最慢，垫底）
+    return pinned + plain[1:] + plain[:1]
+
+
 class ForkDouyinVideoParseResult(DouyinVideoParseResult):
     """抖音视频解析结果（项目自有）：视频 Range 分片并行下载。"""
 
@@ -206,20 +242,29 @@ class ForkDouyinVideoParseResult(DouyinVideoParseResult):
         urls = list(dict.fromkeys([ref.url, *ref.backup_urls]))
         last_error: Exception | None = None
         for url in urls:
-            try:
-                await _download_range_file(
-                    url,
-                    dest,
-                    proxy=proxy,
-                    progress=dl_progress,
-                    chunk_size=_DOUYIN_RANGE_CHUNK,
-                    concurrency=_DOUYIN_RANGE_CONCURRENCY,
-                    headers=_douyin_range_headers(),
-                )
-                break
-            except Exception as e:
-                last_error = e
-                dest.unlink(missing_ok=True)
+            # IPv6 直连优先：国内 DoH 查真实 AAAA 指定 IP 下载
+            # （NAT64 到 zjcdn 22KB/s vs v6 直连 1.69MB/s，2026-12-19
+            # 实测）；查不到/直连失败回退换节点/原域名路径。
+            attempts = await _douyin_download_attempts(url, proxy)
+            for attempt_url, attempt_headers, attempt_extensions in attempts:
+                try:
+                    await _download_range_file(
+                        attempt_url,
+                        dest,
+                        proxy=proxy,
+                        progress=dl_progress,
+                        chunk_size=_DOUYIN_RANGE_CHUNK,
+                        concurrency=_DOUYIN_RANGE_CONCURRENCY,
+                        headers=attempt_headers,
+                        extensions=attempt_extensions,
+                    )
+                    break
+                except Exception as e:
+                    last_error = e
+                    dest.unlink(missing_ok=True)
+            else:
+                continue
+            break
         else:
             raise DownloadError(f"抖音 Range 分片下载全部地址失败: {last_error}")
         mf = VideoFile(path=dest, width=ref.width, height=ref.height, duration=ref.duration)
