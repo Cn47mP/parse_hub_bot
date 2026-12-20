@@ -223,6 +223,78 @@ def build_caption_by_str(
     return f"{body}\n\n{format_label(f"<a href='{raw_url}'>Source</a>")}"
 
 
+_RICH_IMAGE_RE = re.compile(
+    r"!\[[^\]]*\]\((https?://[^\s)]+)(?:\s+width=(\d+)\s+height=(\d+))?\)"
+)
+
+
+def _is_decorative_image(width: int, height: int) -> bool:
+    """小图标 / 分隔横幅：富文本里只占媒体名额，不带信息。"""
+    if max(width, height) < 200:
+        return True
+    return width >= 600 and height <= 220 and width / max(height, 1) >= 2.9
+
+
+async def _probe_image_size(client, url: str) -> tuple[int, int] | None:
+    import io
+
+    from PIL import Image
+
+    try:
+        response = await client.get(url, headers={"Range": "bytes=0-131071"})
+        return Image.open(io.BytesIO(response.content)).size
+    except Exception:
+        return None
+
+
+async def filter_rich_markdown_images(markdown_content: str) -> str:
+    """去掉富文本 markdown 里的小图标和分隔图（用户 2026-12-20）。
+
+    尺寸优先取 markdown 的 width=/height= 后缀（抖音文章），
+    没有的并行 Range 探图头（微信文章）；探不到的保留。
+    图少时不探，省延迟——图标只在接近 TG 媒体上限时才碍事。
+    """
+    matches = list(_RICH_IMAGE_RE.finditer(markdown_content))
+    if len(matches) <= 20:
+        return markdown_content
+    sizes: dict[str, tuple[int, int] | None] = {}
+    need_probe = []
+    for m in matches:
+        url = m.group(1)
+        if m.group(2) and m.group(3):
+            sizes[url] = (int(m.group(2)), int(m.group(3)))
+        elif url not in sizes:
+            sizes[url] = None
+            need_probe.append(url)
+    if need_probe:
+        import httpx
+
+        semaphore = asyncio.Semaphore(16)
+
+        async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
+
+            async def probe(url: str) -> None:
+                async with semaphore:
+                    sizes[url] = await _probe_image_size(client, url)
+
+            await asyncio.gather(*(probe(u) for u in need_probe))
+
+    removed = 0
+
+    def replace(m: re.Match) -> str:
+        nonlocal removed
+        size = sizes.get(m.group(1))
+        if size and _is_decorative_image(*size):
+            removed += 1
+            return ""
+        return m.group(0)
+
+    result = _RICH_IMAGE_RE.sub(replace, markdown_content)
+    if removed:
+        logger.info(f"富文本过滤小图标/分隔图 {removed} 张（共 {len(matches)} 张）")
+    return result
+
+
 def format_text(text: str) -> str:
     """格式化输出内容, 限制长度, 添加折叠块样式"""
     text = text.strip()

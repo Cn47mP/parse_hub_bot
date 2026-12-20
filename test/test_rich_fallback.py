@@ -46,3 +46,25 @@ def test_rich_send_failure_falls_back_to_telegraph(monkeypatch):
     ok = asyncio.run(pf.handle_rich_text(req, Sender(), Reporter(), result, "https://mp.weixin.qq.com/s/x"))
     assert ok is True
     assert sent and "telegra.ph/fake" in sent[0]
+
+
+
+def test_filter_decorative_images():
+    from plugins.helpers import filter_rich_markdown_images
+
+    parts = ["正文"]
+    parts += [f"![图](https://example.com/{i}.jpg width=1080 height=608)" for i in range(25)]
+    parts.append("![图标](https://example.com/icon.png width=116 height=111)")
+    parts.append("![分隔](https://example.com/sep.jpg width=640 height=146)")
+    md = "\n\n".join(parts)
+    out = asyncio.run(filter_rich_markdown_images(md))
+    assert "icon.png" not in out
+    assert "sep.jpg" not in out
+    assert out.count("example.com/") == 25
+
+
+def test_filter_skips_small_articles():
+    from plugins.helpers import filter_rich_markdown_images
+
+    md = "![图标](https://example.com/icon.png width=116 height=111)"
+    assert asyncio.run(filter_rich_markdown_images(md)) == md

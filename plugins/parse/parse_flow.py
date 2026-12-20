@@ -15,7 +15,12 @@ from pyrogram.types import InputRichMessage
 
 from core import bs
 from log import logger
-from plugins.helpers import build_caption, create_richtext_telegraph, format_label
+from plugins.helpers import (
+    build_caption,
+    create_richtext_telegraph,
+    filter_rich_markdown_images,
+    format_label,
+)
 from plugins.parse.context import GIF_ONLY_SKIP_DOWNLOAD_COUNT_THRESHOLD, ParseOptions, ParseRequest
 from plugins.parse.rich import build_rich_media_blocks, is_rich_media_result, rich_caption_blocks
 from plugins.parse.sender import (
@@ -219,7 +224,14 @@ async def handle_rich_text(
     """富文本结果：rich_mode 直接发富文本消息，否则建 Telegraph 页面发预览。"""
     if req.config.rich_mode and req.chat_id:
         await sender.typing()
-        caption = build_caption(parse_result, config=req.config, custom_content=req.custom_content, rich=True)
+        # 小图标/分隔图先滤掉，少占 TG 富文本媒体名额
+        filtered = await filter_rich_markdown_images(parse_result.markdown_content)
+        rich_result = RichTextParseResult(
+            title=parse_result.title, media=parse_result.media, markdown_content=filtered
+        )
+        rich_result.platform = parse_result.platform
+        rich_result.raw_url = parse_result.raw_url
+        caption = build_caption(rich_result, config=req.config, custom_content=req.custom_content, rich=True)
         try:
             await sender.rich_message(
                 rich_message=InputRichMessage(markdown=caption),
@@ -234,7 +246,7 @@ async def handle_rich_text(
                 cache_key_url(raw_url, req),
                 CacheEntry(
                     parse_result=CacheParseResult(
-                        title=parse_result.title, content=parse_result.markdown_content
+                        title=parse_result.title, content=filtered
                     ),
                     rich=True,
                 ),
