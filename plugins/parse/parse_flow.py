@@ -217,13 +217,19 @@ async def handle_rich_text(
     raw_url: str,
 ) -> bool:
     """富文本结果：rich_mode 直接发富文本消息，否则建 Telegraph 页面发预览。"""
-    if req.config.rich_mode:
+    if req.config.rich_mode and req.chat_id:
         await sender.typing()
         caption = build_caption(parse_result, config=req.config, custom_content=req.custom_content, rich=True)
-        if req.chat_id:
+        try:
             await sender.rich_message(
                 rich_message=InputRichMessage(markdown=caption),
             )
+        except Exception as e:
+            # 富文本媒体超 TG 上限（RICH_MESSAGE_MEDIA_TOO_MANY，
+            # 微信长文配图多时实测）等发送失败：退回 Telegraph，
+            # 不让整任务失败重试到死。
+            logger.warning(f"富文本发送失败，退回 Telegraph: {e}")
+        else:
             await _best_effort_cache_set(
                 cache_key_url(raw_url, req),
                 CacheEntry(
