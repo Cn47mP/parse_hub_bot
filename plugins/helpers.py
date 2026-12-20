@@ -270,14 +270,17 @@ async def filter_rich_markdown_images(markdown_content: str) -> str:
         import httpx
 
         semaphore = asyncio.Semaphore(16)
+        try:
+            async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
 
-        async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
+                async def probe(url: str) -> None:
+                    async with semaphore:
+                        sizes[url] = await _probe_image_size(client, url)
 
-            async def probe(url: str) -> None:
-                async with semaphore:
-                    sizes[url] = await _probe_image_size(client, url)
-
-            await asyncio.gather(*(probe(u) for u in need_probe))
+                await asyncio.gather(*(probe(u) for u in need_probe))
+        except Exception as e:
+            logger.warning(f"富文本图片尺寸探测失败，跳过过滤: {e}")
+            return markdown_content
 
     removed = 0
 
