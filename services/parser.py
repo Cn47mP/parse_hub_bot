@@ -24,6 +24,7 @@ fork 优先：这里的每一处修正都是对上游 parsehub 缺陷的修复�
 
 import asyncio
 import re
+from contextvars import ContextVar
 from typing import Self
 
 from parsehub import Platform
@@ -136,7 +137,51 @@ def is_blacklisted_url(url: str | None) -> bool:
 
 # 确定性失败标记：重试多少次结果都一样（风控/不存在/登录门禁），
 # 零间隔重试只会加重风控（审计第三批 #19）。
-_DETERMINISTIC_MARKERS = ("被风控拦截", "帖子不存在", "作品不存在", "需要登录", "链接无效", "不支持")
+# 「未获取到有效的帖子链接」= 短链映射已失效（如旧版小红书裸码短链
+# 跳首页），换格式也救不回，同样不重试（2026-12-21 用户要求）。
+_DETERMINISTIC_MARKERS = (
+    "被风控拦截",
+    "帖子不存在",
+    "作品不存在",
+    "需要登录",
+    "链接无效",
+    "不支持",
+    "未获取到有效的帖子链接",
+)
+
+
+def is_permanent_failure(e: BaseException) -> bool:
+    """失败是否永久性：队列层自动重试（1/5/15min）也救不回。
+
+    只认确定性标记与内容不可用；未知错误/网络类仍按可重试处理，
+    不把没见过的失败误判成永久失败而放弃。
+    """
+    if isinstance(e, ContentUnavailableError):
+        return True
+    if isinstance(e, FallbackError):
+        return bool(e.attempts) and all(is_permanent_failure(a.error) for a in e.attempts)
+    if isinstance(e, ParseError):
+        return any(marker in str(e) for marker in _DETERMINISTIC_MARKERS)
+    return False
+
+
+# 本任务是否撞过永久性解析失败：解析层抛错后错误细节在 pipeline/
+# handlers 里被吞成 bool，队列层靠这个标记决定要不要自动重试。
+# ContextVar 按任务隔离，并发任务互不串扰；队列层每跑一条先 reset。
+_permanent_failure_seen: ContextVar[bool] = ContextVar("permanent_failure_seen", default=False)
+
+
+def reset_permanent_failure() -> None:
+    _permanent_failure_seen.set(False)
+
+
+def permanent_failure_seen() -> bool:
+    return _permanent_failure_seen.get()
+
+
+def _note_failure(e: BaseException) -> None:
+    if is_permanent_failure(e):
+        _permanent_failure_seen.set(True)
 
 
 def _is_retryable(e: BaseException) -> bool:
@@ -237,6 +282,7 @@ class ParseService:
         for value, error in cookie_failures.items():
             cookie_health.record_failure(p.id, value, error, url)
         assert last_error is not None
+        _note_failure(last_error)
         raise last_error
 
     async def test_cookie(self, url: str, cookie: str) -> None:
@@ -269,6 +315,7 @@ class ParseService:
             except Exception as e:
                 logger.warning(f"获取原始 URL 失败, attempt={attempt}/{max_retries}, err={e}")
                 if not _is_retryable(e) or attempt >= max_retries:
+                    _note_failure(e)
                     raise
                 await asyncio.sleep(attempt)
         raise

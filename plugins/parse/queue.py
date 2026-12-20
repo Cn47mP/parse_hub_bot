@@ -19,6 +19,9 @@ logger = logger.bind(name="ParseQueue")
 # 失败自动重试：下载 stall/网络类失败别真掐死，退避重入队。
 # attempt 记已重试次数，失败且 attempt < MAX_AUTO_RETRIES 时按
 # RETRY_DELAYS[attempt] 秒后重跑；成功或超次才删 pending 行、结算消息。
+# 例外：永久性解析失败（风控/链接失效/内容不存在，见
+# services.parser.is_permanent_failure）不自动重试——重试结果一样，
+# 只会白等 21 分钟还加重风控（2026-12-21 用户要求）。
 MAX_AUTO_RETRIES = 3
 RETRY_DELAYS: tuple[float, ...] = (60, 300, 900)  # 1min / 5min / 15min
 
@@ -584,6 +587,9 @@ class ParseQueue:
 
     async def _run_one(self, req: ParseRequest) -> None:
         from plugins.parse.handlers import _handle_parse_request  # 延迟导入避免循环依赖
+        from services.parser import permanent_failure_seen, reset_permanent_failure
+
+        reset_permanent_failure()
 
         # 去重键保留到任务结束（_record_result 才摘）：长转码期间重发
         # 同链接不再双发，新任务的落库行也不会被旧任务删掉
@@ -611,7 +617,9 @@ class ParseQueue:
             self._pending_urls.discard(dedupe_key(req))
             logger.info(f"停机打断未完成任务, 保留待处理记录待重启恢复: url={req.url}, mode={req.mode}")
             return
-        if not succeeded and req.attempt < MAX_AUTO_RETRIES:
+        if not succeeded and permanent_failure_seen():
+            logger.info(f"永久性解析失败, 不自动重试: url={req.url}, mode={req.mode}")
+        elif not succeeded and req.attempt < MAX_AUTO_RETRIES:
             # 失败自动重试：pending 行与去重键保留（重发同链接不双发），
             # 消息结算推迟到最终成功/超次；退避后整任务重跑。
             await self._schedule_retry(req)
