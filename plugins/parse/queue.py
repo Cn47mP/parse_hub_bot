@@ -162,7 +162,8 @@ class ParseQueue:
     async def submit(self, requests: list[ParseRequest]) -> int:
         """只入队、不创建任务；bypass_cache 强制重解析，返回实际入队数。
 
-        已完成 URL 的去重只在批量投递(>1 条)时生效, 单条投递不受断点续跑影响。
+        已完成 URL 一律跳过（单条也跳：缓存重发就是重复发送，
+        2026-12-21 用户要求）；想再看一遍用 /jxjx 强制重解析。
         多链接消息: 本批请求覆盖该消息内的全部链接; 若其中已有链接跳过(断点续跑/队列内重复),
         说明该链接早已完成, 一并计入消息批次, 使整条消息可以统一自动删除。
         """
@@ -184,8 +185,6 @@ class ParseQueue:
         skipped_dup = 0
         enqueued = 0
         enqueued_reqs: list[ParseRequest] = []
-        # 断点续跑只对批量投递生效: 单条链接仍照常解析/读缓存, 避免用户重发链接却收不到内容。
-        bulk = len(requests) > 1
         # msg_key -> 无需在本批执行即视为已完成的链接
         msg_presettled: dict[str, list[str]] = {}
         # msg_key -> 本批有任务入队的消息；没有的（整条消息全部被跳过）稍后直接结算
@@ -199,7 +198,7 @@ class ParseQueue:
                 self._message_keys.setdefault(key, set()).add(dkey)
                 self._message_seen.add(key)
                 first_req_by_key.setdefault(key, req)
-            if bulk and not req.bypass_cache and dkey in self._done_urls:
+            if not req.bypass_cache and dkey in self._done_urls:
                 skipped += 1
                 msg_presettled.setdefault(key, []).append(req.url)
                 continue

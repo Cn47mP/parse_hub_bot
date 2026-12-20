@@ -230,3 +230,30 @@ def test_pause_resume_and_clear_pending() -> None:
     assert q.clear_pending() == 2
     assert q.pending == 0
     assert q._pending_urls == set()
+
+
+def test_single_done_link_skipped() -> None:
+    """单条重发已完成链接也跳过（缓存重发就是重复，2026-12-21）。"""
+    q = _queue()
+    _no_persist(q)
+    msg = FakeMsg(msg_id=8222)
+    url = "https://example.com/0"
+    q._done_urls = {dedupe_key(_req(msg, url))}
+
+    enqueued = asyncio.run(q.submit([_req(msg, url)]))
+
+    assert enqueued == 0
+    assert msg.delete_calls == 1
+
+
+def test_single_done_link_bypass_cache_not_skipped() -> None:
+    """/jxjx 强制重解析不受已完成跳过影响。"""
+    q = _queue()
+    _no_persist(q)
+    msg = FakeMsg(msg_id=8223)
+    url = "https://example.com/0"
+    q._done_urls = {dedupe_key(_req(msg, url, bypass_cache=True))}
+
+    enqueued = asyncio.run(q.submit([_req(msg, url, bypass_cache=True)]))
+
+    assert enqueued == 1

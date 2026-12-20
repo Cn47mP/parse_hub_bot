@@ -200,8 +200,8 @@ def test_queue_dedupe_covers_running(monkeypatch):
         # 模拟任务已开跑（旧行为在此摘去重键）：运行期重发同链接应被去重
         assert await q.submit([req()]) == 0
         await q._record_result(running_req, succeeded=True)
-        # 结束后可再入队
-        assert await q.submit([req()]) == 1
+        # 成功后单条重发也跳过已完成（2026-12-21：缓存重发就是重复）
+        assert await q.submit([req()]) == 0
 
     asyncio.run(main())
 
