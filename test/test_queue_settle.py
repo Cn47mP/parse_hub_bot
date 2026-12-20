@@ -257,3 +257,20 @@ def test_single_done_link_bypass_cache_not_skipped() -> None:
     enqueued = asyncio.run(q.submit([_req(msg, url, bypass_cache=True)]))
 
     assert enqueued == 1
+
+
+def test_done_skip_ignores_xsec_token() -> None:
+    """小红书每次分享 xsec_token 都不同，同一笔记重新分享也应跳过。"""
+    from plugins.parse.queue import _done_key
+
+    q = _queue()
+    _no_persist(q)
+    msg = FakeMsg(msg_id=8224)
+    done_url = "https://www.xiaohongshu.com/explore/abc123?xsec_token=OLD&xsec_source=app_share"
+    new_url = "https://www.xiaohongshu.com/explore/abc123?xsec_token=NEW&xsec_source=app_share"
+    q._done_urls = {_done_key(dedupe_key(_req(msg, done_url)))}
+
+    enqueued = asyncio.run(q.submit([_req(msg, new_url)]))
+
+    assert enqueued == 0
+    assert msg.delete_calls == 1

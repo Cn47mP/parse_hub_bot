@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -35,6 +36,25 @@ def dedupe_key(req: ParseRequest) -> DedupeKey:
 
 def _row_dedupe_key(row: ParseQueuePending) -> DedupeKey:
     return (int(row.user_id), int(row.chat_id), str(row.mode), bool(row.bypass_cache), row.url)
+
+
+# 每次分享都会变的追踪参数：小红书 xsec_token 每次分享都不同，
+# 不去掉的话同一笔记重新分享就认不出已完成、又重复发一遍。
+_VOLATILE_PARAMS = frozenset({"xsec_token", "xsec_source"})
+
+
+def normalize_done_url(url: str) -> str:
+    """已完成判定用的 URL 归一化：只去掉易变追踪参数，其余原样。"""
+    if "xsec_" not in url:
+        return url
+    parts = urlsplit(url)
+    query = urlencode([(k, v) for k, v in parse_qsl(parts.query) if k not in _VOLATILE_PARAMS])
+    return urlunsplit(parts._replace(query=query))
+
+
+def _done_key(key: DedupeKey) -> DedupeKey:
+    """done 集合专用键（URL 归一化）；pending/DB 行仍用原 URL 键。"""
+    return (*key[:4], normalize_done_url(key[4]))
 
 
 def message_batch_key(msg: object) -> str:
@@ -198,7 +218,7 @@ class ParseQueue:
                 self._message_keys.setdefault(key, set()).add(dkey)
                 self._message_seen.add(key)
                 first_req_by_key.setdefault(key, req)
-            if not req.bypass_cache and dkey in self._done_urls:
+            if not req.bypass_cache and _done_key(dkey) in self._done_urls:
                 skipped += 1
                 msg_presettled.setdefault(key, []).append(req.url)
                 continue
@@ -456,8 +476,8 @@ class ParseQueue:
         if not rows:
             return 0
 
-        stale = [r for r in rows if _row_dedupe_key(r) in self._done_urls]
-        rows = [r for r in rows if _row_dedupe_key(r) not in self._done_urls]
+        stale = [r for r in rows if _done_key(_row_dedupe_key(r)) in self._done_urls]
+        rows = [r for r in rows if _done_key(_row_dedupe_key(r)) not in self._done_urls]
         if stale:
             await self._delete_pending([_row_dedupe_key(r) for r in stale])
         if not rows:
@@ -545,7 +565,7 @@ class ParseQueue:
                     )
                 )
                 self._done_urls = {
-                    (int(uid), int(cid), str(mode), bool(bypass), url)
+                    (int(uid), int(cid), str(mode), bool(bypass), normalize_done_url(url))
                     for uid, cid, mode, bypass, url in rows
                 }
         except Exception as e:
@@ -695,7 +715,7 @@ class ParseQueue:
         self._batch_processed += 1
         if succeeded:
             self._batch_done += 1
-            self._done_urls.add(dedupe_key(req))
+            self._done_urls.add(_done_key(dedupe_key(req)))
         logger.info(
             f"队列进度: 已完成 {self._batch_done} / 总数 {self._batch_total} "
             f"(剩余 {max(self._batch_total - self._batch_processed, 0)}, 待处理 {self.pending})"
