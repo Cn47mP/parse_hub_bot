@@ -168,6 +168,22 @@ def progress(current: int, total: int, unit: ProgressUnit, _t: PreLocaleSelector
     return None
 
 
+# 下载到的是错误页/JSON 而非媒体的判定上限：真实媒体（哪怕小图）走图片/
+# 视频/音频分支，不会落到 Unsupported；落到 Unsupported 且不超过 1KB 的，
+# 是上游回退层把死链的错误响应（实测 38 字节 {"code":-404,...}）当媒体
+# 下载下来的假成功，重下多少次都是同一份错误响应。
+_TINY_NON_MEDIA_MAX_BYTES = 1024
+
+
+def _is_tiny_non_media(path: Path, err: BaseException) -> bool:
+    if not (isinstance(err, ValueError) and str(err).startswith("Unsupported media type")):
+        return False
+    try:
+        return path.stat().st_size <= _TINY_NON_MEDIA_MAX_BYTES
+    except OSError:
+        return False
+
+
 async def process_media_files(
     download_result: DownloadResult, *, slideshow_keep_music: bool = False
 ) -> list[ProcessedMedia]:
@@ -192,7 +208,16 @@ async def process_media_files(
     async def process_one(media_file: AnyMediaFile) -> ProcessedMedia:
         async with semaphore:
             logger.debug(f"处理文件: {media_file.path}")
-            result = await processor.process(media_file.path)
+            try:
+                result = await processor.process(media_file.path)
+            except ValueError as e:
+                if _is_tiny_non_media(Path(media_file.path), e):
+                    # 死链假成功下载的错误响应：永久失败，队列不要 1/5/15min 重试
+                    from services.parser import mark_permanent_failure
+
+                    mark_permanent_failure()
+                    logger.warning(f"下载到非媒体小文件(疑似死链错误响应), 判定永久失败: {media_file.path}")
+                raise
             logger.debug(f"处理结果: output_paths={result.output_paths}")
             return ProcessedMedia(media_file, result.output_paths, result.temp_dir, result.as_photos)
 

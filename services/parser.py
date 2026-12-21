@@ -179,6 +179,11 @@ def permanent_failure_seen() -> bool:
     return _permanent_failure_seen.get()
 
 
+def mark_permanent_failure() -> None:
+    """下游（媒体处理等）确认的永久性失败也走同一标记，队列层据此不重试。"""
+    _permanent_failure_seen.set(True)
+
+
 def _note_failure(e: BaseException) -> None:
     if is_permanent_failure(e):
         _permanent_failure_seen.set(True)

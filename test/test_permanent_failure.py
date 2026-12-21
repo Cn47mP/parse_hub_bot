@@ -63,3 +63,29 @@ def test_transient_and_unknown_not_permanent():
 def test_seen_flag_reset():
     reset_permanent_failure()
     assert permanent_failure_seen() is False
+
+
+def test_tiny_non_media_is_permanent(tmp_path):
+    """死链假成功下载的错误响应（38 字节 JSON）不应队列重试三轮。"""
+    from services.media import _is_tiny_non_media
+    from services.parser import mark_permanent_failure
+
+    f = tmp_path / "unknown_video"
+    f.write_bytes(b'{"code":-404,"message":"x"}')
+    err = ValueError(f"Unsupported media type: {f}")
+    assert _is_tiny_non_media(f, err) is True
+    reset_permanent_failure()
+    mark_permanent_failure()
+    assert permanent_failure_seen() is True
+    reset_permanent_failure()
+
+
+def test_large_unsupported_still_retryable(tmp_path):
+    """大文件 Unsupported 可能是下载截断，重下可能好，不判永久。"""
+    from services.media import _is_tiny_non_media
+
+    f = tmp_path / "video.mp4"
+    f.write_bytes(b"\0" * 4096)
+    err = ValueError(f"Unsupported media type: {f}")
+    assert _is_tiny_non_media(f, err) is False
+    assert _is_tiny_non_media(f, RuntimeError("Unsupported media type")) is False
