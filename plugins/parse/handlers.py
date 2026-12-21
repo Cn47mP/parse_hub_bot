@@ -46,12 +46,16 @@ def _canonicalize_short_link(url: str) -> str:
     分享文案常形如 https://v.douyin.com/AbCdEf/2.87万次播放, 剥离非 ASCII 后
     会残留 /2.87; 抖音把该路径视为无效短链并 302 到首页, 解析层随即报
     未在响应的地址中找到 aweme_id。
+    b23.tv 的 code 固定 7 位: 文案数字直接粘在码尾（如 …/HAHb4He5万播放
+    剥离中文后残留 8 位 …/HAHb4He5）会让短链失效回 -404, 按 7 位截断
+    （2026-12-22 用户指出）。
     """
     m = _SHORT_LINK_RE.match(url)
     if not m:
         return url
     host = m.group("host").lower()
-    base = f"https://{host}/{m.group('code')}"
+    code = m.group("code")[:7] if host == "b23.tv" else m.group("code")
+    base = f"https://{host}/{code}"
     return f"{base}/" if host == "v.douyin.com" else base
 
 
