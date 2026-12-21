@@ -675,3 +675,36 @@ def test_bili_sessdata_none_when_unset(monkeypatch):
 def test_bili_sessdata_blank_counts_as_unset(monkeypatch):
     monkeypatch.setattr("core.bs.bili_sessdata", SecretStr("   "))
     assert _bili_sessdata() is None
+
+
+# --- 死短链：展开后仍是 b23.tv 即永久失败（2026-12-21） ---------------------
+
+
+def test_dead_b23_short_link_is_permanent_failure(monkeypatch):
+    """b23.tv 死链回 200 + -404 JSON 不重定向，上游原样返回短链；
+    fork 必须判定链接无效（永久失败），不能让 yt-dlp 回退假成功。"""
+    from parsehub.parsers.parser.bilibili import BiliParse
+    from parsehub.types import ParseError
+
+    from services.parser import is_permanent_failure
+
+    async def fake_super_get_raw_url(self, url, **kwargs):
+        return url
+
+    monkeypatch.setattr(BiliParse, "get_raw_url", fake_super_get_raw_url)
+    parser = ForkBiliParse()
+    with pytest.raises(ParseError, match="链接无效") as exc_info:
+        asyncio.run(parser.get_raw_url("https://b23.tv/HAHb4He5"))
+    assert is_permanent_failure(exc_info.value) is True
+
+
+def test_live_b23_short_link_passes_through(monkeypatch):
+    from parsehub.parsers.parser.bilibili import BiliParse
+
+    async def fake_super_get_raw_url(self, url, **kwargs):
+        return "https://www.bilibili.com/video/BV1Test12345"
+
+    monkeypatch.setattr(BiliParse, "get_raw_url", fake_super_get_raw_url)
+    parser = ForkBiliParse()
+    raw = asyncio.run(parser.get_raw_url("https://b23.tv/ZKYQvKi"))
+    assert raw == "https://www.bilibili.com/video/BV1Test12345"

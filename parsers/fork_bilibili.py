@@ -562,6 +562,16 @@ class ForkBiliParse(BiliParse, register=False):
     这样 ParseHub().get_platforms() 不会把 B 站列两遍。
     """
 
+    async def get_raw_url(self, url: str, **kwargs: Any) -> str:
+        raw_url = await super().get_raw_url(url, **kwargs)
+        # 死短链不重定向：b23.tv 回 200 + {"code":-404,"message":"啥都木有"}，
+        # 上游把短链原样当 raw_url，API 层 Invalid url 后 yt-dlp 回退假成功，
+        # 下载 38 字节 JSON 当 unknown_video，媒体处理失败还队列重试三轮
+        # （2026-12-21 实测）。展开后仍是短链域名即判定失效，永久失败不重试。
+        if (urlparse(raw_url).hostname or "").lower() in {"b23.tv", "bili2233.cn"}:
+            raise ParseError("链接无效: B站短链已失效")
+        return raw_url
+
     async def bili_api_parse(self, url: str) -> BiliVideoParseResult | ImageParseResult:
         # 项目自己的 B 站视频解析实现：调 ForkBiliAPI 取视频详情与播放地址，
         # 自己组装结果。写成项目代码而不是“上游方法改两行”，这样它不依赖
