@@ -62,6 +62,22 @@ MAX_SLIDESHOW_FRAMES = 300
 _AUTOPLAY_PIX_FMTS = {"yuv420p", "yuvj420p"}
 
 
+_HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}  # PQ / HLG
+
+
+def is_hdr_video(probe: ProbeResult) -> bool:
+    """HDR 判定：PQ/HLG 传递函数、杜比视界 side data，或 BT.2020 + 10bit。
+
+    BT.2020 原色单独出现可能是 SDR 广色域，必须叠加 10bit 才算 HDR；
+    PQ/HLG 传递函数本身就是 HDR 信号，不看位深。
+    """
+    if probe.video_dolby_vision:
+        return True
+    if probe.video_color_transfer in _HDR_TRANSFERS:
+        return True
+    return probe.video_color_primaries == "bt2020" and "10" in probe.video_pix_fmt
+
+
 def _needs_forced_transcode(probe: ProbeResult) -> bool:
     """h264 但 profile/pix_fmt 不可自动播放时强制转码（批次 D #9）。
 
@@ -87,6 +103,7 @@ class VideoProcessor:
         transcode_limiter: TranscodeLimiter | None = None,
         transcode_executor: Executor | None = None,
         slideshow_keep_music: bool = False,
+        hdr_passthrough: bool = False,
     ) -> None:
         self.output_dir = output_dir
         self.logger = logger
@@ -96,6 +113,7 @@ class VideoProcessor:
         self.transcode_limiter = transcode_limiter or get_default_limiter()
         self.transcode_executor = transcode_executor
         self.slideshow_keep_music = slideshow_keep_music
+        self.hdr_passthrough = hdr_passthrough
 
     async def process_video(self, file_path: Path) -> MediaProcessResult:
         """处理视频，保证产物"可流式"（H.264+AAC+MP4+faststart）。
@@ -123,6 +141,24 @@ class VideoProcessor:
                 source = converted if converted != file_path else file_path
             else:
                 source = file_path
+            return await self._finalize_video(source)
+
+        # HDR 直通（/cfg「HDR 视频直通」开）：源视频什么样就什么样，
+        # 不转码、不拆轮播；只在容器/音频/faststart 不合规时换壳
+        # （-c:v copy，画面与 HDR 元数据原样保留，音频按白名单处理）。
+        if self.hdr_passthrough and is_hdr_video(probe):
+            self.logger(
+                f"HDR 直通: codec={vcodec} profile={probe.video_profile!r} "
+                f"pix_fmt={probe.video_pix_fmt!r} primaries={probe.video_color_primaries!r} "
+                f"transfer={probe.video_color_transfer!r} dv={probe.video_dolby_vision}: {file_path.name}"
+            )
+            has_audio = bool(acodec)
+            audio_ok = (not has_audio) or audio_can_copy(probe)
+            container_ok = file_path.suffix.lower() == ".mp4" and "mp4" in container.split(",")
+            if container_ok and audio_ok and is_faststart(file_path):
+                return await self._finalize_video(file_path)
+            converted = await self.remux_to_mp4(file_path)
+            source = converted if converted != file_path else file_path
             return await self._finalize_video(source)
 
         # 轮播视频（低帧率图片轮播，如小红书 2fps）：Telegram 不自动播放。

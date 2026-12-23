@@ -262,6 +262,14 @@ BOOL_SWITCHES = (
         patch=lambda settings, target, value: settings.patch_config(target, twitter_live_photo=value),
     ),
     BoolSwitchDTO(
+        field="hdr_passthrough",
+        code="hp",
+        label=t_("HDR 视频直通"),
+        desc=t_("HDR 视频（HDR10/HLG/杜比视界）原样发送不转码；关闭则转成 H.264 发送，HDR 效果丢失。"),
+        get_value=lambda config: config.hdr_passthrough,
+        patch=lambda settings, target, value: settings.patch_config(target, hdr_passthrough=value),
+    ),
+    BoolSwitchDTO(
         field="rich_slideshow",
         code="rs",
         label=t_("富文本使用幻灯片布局"),
@@ -274,7 +282,7 @@ BOOL_SWITCHES = (
 BOOL_SWITCH_MAP = {switch.code: switch for switch in BOOL_SWITCHES}
 
 SWITCH_GROUPS = (
-    SwitchGroupDTO(t_("内容显示"), ("ht", "hd", "hs", "vc", "cc", "ar", "ri", "rr", "rs", "sm", "tl")),
+    SwitchGroupDTO(t_("内容显示"), ("ht", "hd", "hs", "vc", "cc", "ar", "ri", "rr", "rs", "sm", "tl", "hp")),
     SwitchGroupDTO(t_("消息行为"), ("rm", "ad", "np", "ir")),
     SwitchGroupDTO(t_("错误日志"), ("el", "he")),
 )

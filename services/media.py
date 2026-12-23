@@ -247,7 +247,10 @@ def _mark_tiny_permanent(path: Path) -> None:
 
 
 async def process_media_files(
-    download_result: DownloadResult, *, slideshow_keep_music: bool = False
+    download_result: DownloadResult,
+    *,
+    slideshow_keep_music: bool = False,
+    hdr_passthrough: bool = False,
 ) -> list[ProcessedMedia]:
     """对下载结果中的媒体文件进行处理，返回 ProcessedMedia 列表"""
     processed_dir = download_result.output_dir.joinpath("processed")
@@ -260,6 +263,7 @@ async def process_media_files(
         skip_max_size=bs.autoplay_skip_transcode_max_size,
         transcode_limiter=TRANSCODE_LIMITER,
         slideshow_keep_music=slideshow_keep_music,
+        hdr_passthrough=hdr_passthrough,
     )
     media_files = to_list(download_result.media)
     logger.debug(f"开始媒体处理: 文件数={len(media_files)}, output_dir={processed_dir}")

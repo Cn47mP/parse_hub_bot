@@ -1,0 +1,161 @@
+# HDR 直通（/cfg「HDR 视频直通」，2026-12-23 用户决定）：
+# 开关开时 HDR 视频原样发送不转码；关时照旧转 H.264。
+# 判定靠 probe 的色彩字段（PQ/HLG 传递函数、杜比视界、BT.2020+10bit）。
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("BOT_TOKEN", "123456:hdr-test-token")
+os.environ.setdefault("API_ID", "123456")
+os.environ.setdefault("API_HASH", "hdr-test-hash")
+
+from utils.media_probe import ProbeResult, _parse_probe_json
+from utils.media_video import VideoProcessor, is_hdr_video
+
+needs_ffmpeg = pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="需要 ffmpeg/ffprobe",
+)
+
+
+def _probe(**kwargs) -> ProbeResult:
+    return ProbeResult(format_name="mov,mp4", has_video=True, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs,expected",
+    [
+        # PQ / HLG 传递函数本身就是 HDR
+        ({"video_codec": "hevc", "video_pix_fmt": "yuv420p10le",
+          "video_color_primaries": "bt2020", "video_color_transfer": "smpte2084"}, True),
+        ({"video_codec": "hevc", "video_pix_fmt": "yuv420p10le",
+          "video_color_primaries": "bt2020", "video_color_transfer": "arib-std-b67"}, True),
+        # 杜比视界 side data
+        ({"video_codec": "hevc", "video_dolby_vision": True}, True),
+        # BT.2020 + 10bit（传递函数缺失时兜底）
+        ({"video_codec": "hevc", "video_pix_fmt": "yuv420p10le",
+          "video_color_primaries": "bt2020"}, True),
+        # BT.2020 8bit 可能是 SDR 广色域，不算 HDR
+        ({"video_codec": "hevc", "video_pix_fmt": "yuv420p",
+          "video_color_primaries": "bt2020", "video_color_transfer": "bt709"}, False),
+        # 普通 SDR
+        ({"video_codec": "h264", "video_pix_fmt": "yuv420p",
+          "video_color_primaries": "bt709", "video_color_transfer": "bt709"}, False),
+        ({"video_codec": "hevc", "video_pix_fmt": "yuv420p"}, False),
+    ],
+)
+def test_is_hdr_video(kwargs, expected) -> None:
+    assert is_hdr_video(_probe(**kwargs)) is expected
+
+
+def test_probe_parses_color_fields() -> None:
+    raw = json.dumps({
+        "format": {"format_name": "mov,mp4", "duration": "6.0"},
+        "streams": [{
+            "codec_type": "video", "codec_name": "hevc", "profile": "Main 10",
+            "pix_fmt": "yuv420p10le", "width": 1280, "height": 720,
+            "color_primaries": "bt2020", "color_transfer": "smpte2084",
+            "color_space": "bt2020nc",
+            "side_data_list": [{"side_data_type": "Dolby Vision Metadata"}],
+        }],
+    })
+    result = _parse_probe_json(raw)
+    assert result.video_color_primaries == "bt2020"
+    assert result.video_color_transfer == "smpte2084"
+    assert result.video_color_space == "bt2020nc"
+    assert result.video_dolby_vision is True
+    assert is_hdr_video(result) is True
+
+
+def test_hdr_passthrough_setting_default_off_and_switch_registered() -> None:
+    from plugins.settings.models import BOOL_SWITCH_MAP
+    from repo.settings.schema import DEFAULT_SETTINGS_CONFIG
+
+    assert DEFAULT_SETTINGS_CONFIG.hdr_passthrough is False
+    switch = BOOL_SWITCH_MAP["hp"]
+    assert switch.field == "hdr_passthrough"
+
+
+def test_cache_key_separates_hdr_passthrough() -> None:
+    from plugins.parse.parse_flow import cache_key_url
+    from repo.settings.schema import SettingsConfig
+
+    url = "https://example.com/v/1"
+    off = cache_key_url(url, SettingsConfig())
+    on = cache_key_url(url, SettingsConfig(hdr_passthrough=True))
+    assert "#hdr_passthrough=1" not in off
+    assert on == off + "#hdr_passthrough=1"
+
+
+def _make_hdr_video(path: Path, *, container_args: list[str] | None = None) -> Path:
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=30",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+        "-map", "0:v", "-map", "1:a",
+        "-c:v", "libx265", "-profile:v", "main10", "-preset", "ultrafast",
+        "-x265-params",
+        "hdr10=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:"
+        "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):"
+        "max-cll=1000,400",
+        "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1",
+        "-c:a", "aac", "-ac", "2", "-shortest",
+        *(container_args or ["-movflags", "+faststart"]),
+        str(path),
+    ]
+    subprocess.run(cmd, check=True, timeout=120)
+    return path
+
+
+def _video_stream(path: Path) -> dict:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=codec_name,pix_fmt,color_transfer",
+         "-of", "json", str(path)],
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+    return json.loads(out.stdout)["streams"][0]
+
+
+@needs_ffmpeg
+def test_hdr_passthrough_keeps_original(tmp_path: Path) -> None:
+    src = _make_hdr_video(tmp_path / "hdr.mp4")
+    processor = VideoProcessor(tmp_path / "out", logger=lambda *a, **k: None,
+                               hdr_passthrough=True)
+    result = asyncio.run(processor.process_video(src))
+    assert result.output_paths == [src]  # 原文件直通，零处理
+    stream = _video_stream(result.output_paths[0])
+    assert stream["codec_name"] == "hevc"
+    assert stream["color_transfer"] == "smpte2084"
+
+
+@needs_ffmpeg
+def test_hdr_passthrough_remux_keeps_hdr(tmp_path: Path) -> None:
+    # 非 mp4 容器只换壳：视频 copy，HDR 元数据保留
+    src = _make_hdr_video(tmp_path / "hdr.mkv", container_args=[])
+    processor = VideoProcessor(tmp_path / "out", logger=lambda *a, **k: None,
+                               hdr_passthrough=True)
+    result = asyncio.run(processor.process_video(src))
+    out = result.output_paths[0]
+    assert out.suffix == ".mp4"
+    stream = _video_stream(out)
+    assert stream["codec_name"] == "hevc"
+    assert stream["pix_fmt"] == "yuv420p10le"
+    assert stream["color_transfer"] == "smpte2084"
+
+
+@needs_ffmpeg
+def test_hdr_switch_off_transcodes_to_h264(tmp_path: Path) -> None:
+    src = _make_hdr_video(tmp_path / "hdr.mp4")
+    processor = VideoProcessor(tmp_path / "out", logger=lambda *a, **k: None,
+                               hdr_passthrough=False)
+    result = asyncio.run(processor.process_video(src))
+    stream = _video_stream(result.output_paths[0])
+    assert stream["codec_name"] == "h264"
+    assert stream["pix_fmt"] == "yuv420p"

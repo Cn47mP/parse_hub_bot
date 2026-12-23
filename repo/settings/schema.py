@@ -153,6 +153,12 @@ class SettingsConfig(BaseModel):
         ConfigMetadata(ALL_SCOPES, MergeStrategy.PREFERENCE),
     ] = True
 
+    hdr_passthrough: Annotated[
+        bool,
+        Field(description="HDR 视频原样直通不转码，关闭则转 H.264 SDR 发送"),
+        ConfigMetadata(ALL_SCOPES, MergeStrategy.PREFERENCE),
+    ] = False
+
     hide_error: Annotated[
         bool,
         Field(description="解析错误时不发送错误日志消息"),
@@ -192,6 +198,7 @@ class ConfigPatch(TypedDict, total=False):
     hide_error: bool
     slideshow_keep_music: bool
     twitter_live_photo: bool
+    hdr_passthrough: bool
 
 
 def get_config_metadata(field_name: str) -> ConfigMetadata:

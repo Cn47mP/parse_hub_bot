@@ -472,6 +472,7 @@ class ParsePipeline:
         richtext_skip_download: bool = True,
         save_metadata: bool = False,
         slideshow_keep_music: bool = False,
+        hdr_passthrough: bool = False,
         slideshow_to_images: bool = True,
         twitter_live_photo: bool = False,
         prefetch_covers_enabled: bool = False,
@@ -493,6 +494,7 @@ class ParsePipeline:
         self._richtext_skip_download = richtext_skip_download
         self._save_metadata = save_metadata
         self._slideshow_keep_music = slideshow_keep_music
+        self._hdr_passthrough = hdr_passthrough
         self._slideshow_to_images = slideshow_to_images
         self._twitter_live_photo = twitter_live_photo
         self._prefetch_covers_enabled = prefetch_covers_enabled
@@ -1066,7 +1068,11 @@ class ParsePipeline:
             )
         processed_list = await self._step(
             "媒体处理",
-            lambda: process_media_files(download_result, slideshow_keep_music=self._slideshow_keep_music),
+            lambda: process_media_files(
+                download_result,
+                slideshow_keep_music=self._slideshow_keep_music,
+                hdr_passthrough=self._hdr_passthrough,
+            ),
             cleanup=lambda: _rmtree_async(Path(download_result.output_dir)),
             timeout=MEDIA_STEP_TIMEOUT,
         )

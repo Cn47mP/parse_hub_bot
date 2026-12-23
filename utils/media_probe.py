@@ -105,6 +105,11 @@ class ProbeResult:
     video_fps: float = 0.0
     video_nb_frames: int = 0
     video_start_time: float | None = None
+    # 色彩元数据：HDR 判定用（PQ/HLG 传递函数、BT.2020 原色、杜比视界 side data）
+    video_color_primaries: str = ""
+    video_color_transfer: str = ""
+    video_color_space: str = ""
+    video_dolby_vision: bool = False
     audio_codec: str = ""
     audio_profile: str = ""
     audio_channels: int = 0
@@ -196,6 +201,16 @@ def _parse_probe_json(raw: str) -> ProbeResult:
             result.video_fps = _parse_frame_rate(stream)
             result.video_nb_frames = _safe_int(stream.get("nb_frames"))
             result.video_start_time = _safe_start_time(stream.get("start_time"))
+            result.video_color_primaries = str(stream.get("color_primaries") or "").lower()
+            result.video_color_transfer = str(stream.get("color_transfer") or "").lower()
+            result.video_color_space = str(stream.get("color_space") or "").lower()
+            side_data = stream.get("side_data_list") or []
+            result.video_dolby_vision = any(
+                isinstance(sd, dict)
+                and ("dolby" in str(sd.get("side_data_type") or "").lower()
+                     or "dovi" in str(sd.get("side_data_type") or "").lower())
+                for sd in side_data
+            )
             video_duration = _safe_float(stream.get("duration"))
         elif stream.get("codec_type") == "audio" and not result.audio_codec:
             result.audio_codec = str(stream.get("codec_name") or "").lower()

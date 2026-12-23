@@ -256,6 +256,7 @@ async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult)
             parse_result=cached_result,
             singleflight=singleflight,
             slideshow_keep_music=config.slideshow_keep_music,
+            hdr_passthrough=config.hdr_passthrough,
             twitter_live_photo=config.twitter_live_photo,
             richtext_skip_download=config.article_rich_text,
             t=_t,
