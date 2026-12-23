@@ -190,6 +190,8 @@ class ParseQueue:
         self._queue: asyncio.Queue[ParseRequest] = asyncio.Queue()
         self._dispatcher: asyncio.Task[None] | None = None
         self._running: set[asyncio.Task[None]] = set()
+        # 正在跑的任务 -> 请求，会话级 /stop 按 chat_id 找任务取消
+        self._running_reqs: dict[asyncio.Task[None], ParseRequest] = {}
         # 退避等待中的自动重试：dkey -> (延迟任务, 请求)
         self._retry_waiting: dict[DedupeKey, tuple[asyncio.Task[None], ParseRequest]] = {}
         self._resume_event = asyncio.Event()
@@ -548,30 +550,44 @@ class ParseQueue:
         self._resume_event.set()
         logger.info("解析队列已恢复")
 
-    async def clear_pending(self) -> int:
+    async def clear_pending(self, chat_id: int | None = None) -> int:
         """清空未执行任务（含调度器已取走卡在暂停等待的、退避等待的），
         不影响正在执行的任务；对应请求从本批总数移除。
+
+        chat_id 给定时只清该会话的任务（会话级 /stop：各自会话
+        各自的权限），其他会话的排队任务原样保留。
 
         删行在 submit 锁内 await 完成：此前 fire-and-forget 删行与
         立即重发竞态，新任务的行会被异步删掉（批次 B #6）。清掉的
         任务逐条按失败结算，stages 归零、队列提示删除、原消息保留。
         """
+        def _match(req: ParseRequest) -> bool:
+            return chat_id is None or req.chat_id == chat_id
+
         cleared_reqs: list[ParseRequest] = []
         async with self._submit_lock:
+            kept: list[ParseRequest] = []
             while True:
                 try:
                     req = self._queue.get_nowait()
                 except asyncio.QueueEmpty:
                     break
-                self._pending_urls.discard(dedupe_key(req))
-                self._queue.task_done()
-                cleared_reqs.append(req)
-            if self._held_req is not None:
+                if _match(req):
+                    self._pending_urls.discard(dedupe_key(req))
+                    self._queue.task_done()
+                    cleared_reqs.append(req)
+                else:
+                    kept.append(req)
+            for req in kept:
+                self._queue.put_nowait(req)
+            if self._held_req is not None and _match(self._held_req):
                 # 调度器醒来后发现 held 已被清走便跳过（见 _dispatch_loop）
                 held, self._held_req = self._held_req, None
                 self._pending_urls.discard(dedupe_key(held))
                 cleared_reqs.append(held)
             for key, (task, req) in list(self._retry_waiting.items()):
+                if not _match(req):
+                    continue
                 task.cancel()
                 self._retry_waiting.pop(key, None)
                 self._pending_urls.discard(key)
@@ -587,6 +603,24 @@ class ParseQueue:
             self._finish_batch_if_idle()
         logger.info(f"已清空待处理队列: {len(cleared_reqs)} 条")
         return len(cleared_reqs)
+
+    async def stop_chat(self, chat_id: int) -> tuple[int, int]:
+        """停止某会话的全部解析：清待处理/等重试 + 取消正在跑的。
+
+        返回 (清掉的待处理数, 取消的进行中数)。其他会话不受影响。
+        """
+        cleared = await self.clear_pending(chat_id)
+        cancelled = 0
+        for task, req in list(self._running_reqs.items()):
+            if req.chat_id == chat_id and not task.done():
+                task.cancel()
+                cancelled += 1
+        if cleared or cancelled:
+            logger.info(
+                f"会话级停止: chat_id={chat_id} 清待处理 {cleared} 条, "
+                f"取消进行中 {cancelled} 条"
+            )
+        return cleared, cancelled
 
     def status(self) -> dict[str, int | bool | dict]:
         # 转码槽位快照（步骤 3）：/queuestatus 可见在跑的转码与排队数。
@@ -885,7 +919,13 @@ class ParseQueue:
                 return
             task = asyncio.ensure_future(self._run_one(req))
             self._running.add(task)
-            task.add_done_callback(self._running.discard)
+            self._running_reqs[task] = req
+
+            def _done(t: asyncio.Task[None]) -> None:
+                self._running.discard(t)
+                self._running_reqs.pop(t, None)
+
+            task.add_done_callback(_done)
 
     async def _run_one(self, req: ParseRequest) -> None:
         from plugins.parse.handlers import _handle_parse_request  # 延迟导入避免循环依赖
@@ -906,6 +946,11 @@ class ParseQueue:
         except asyncio.CancelledError:
             self._pending_urls.discard(dedupe_key(req))
             self._queue.task_done()
+            if not self._stopping:
+                # 会话级 /stop 取消：按失败结算、删 pending 行，
+                # 重启后不再恢复重跑。停机取消则保留行待恢复。
+                await self._record_result(req, succeeded=False)
+                await self._settle_message(req, succeeded=False)
             raise
         except Exception as e:
             logger.opt(exception=e).error(f"队列任务解析异常: url={req.url}")

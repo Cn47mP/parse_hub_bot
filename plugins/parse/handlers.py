@@ -59,11 +59,37 @@ def _extract_parse_urls(text: str) -> tuple[list[str], bool]:
 
 
 @Client.on_message(
-    filters.command(["pause", "resume", "stopqueue", "queuestatus"])
+    filters.command(["stop", "stopqueue"]) & allowed_users_filter
+)
+async def queue_stop_chat(cli: Client, msg: Message) -> None:
+    """会话级停止: /stop /stopqueue 只停当前会话的解析。
+
+    各自会话各自的权限（2026-12-23 用户决定），白名单用户即可，
+    不需要管理员；其他会话的任务不受影响。
+    """
+    lang = None
+    if msg.from_user:
+        async with get_session() as session:
+            lang = await UserService(session).get_lang(msg.from_user.id)
+    _t = t_[lang]
+    chat_id = msg.chat.id if msg.chat else None
+    if chat_id is None:
+        return
+    cleared, cancelled = await parse_queue.stop_chat(chat_id)
+    text = (
+        f"{_t('已停止本会话解析')}: "
+        f"{_t('清待处理')} {cleared} {_t('条')}, "
+        f"{_t('取消进行中')} {cancelled} {_t('条')}"
+    )
+    await msg.reply(format_label(text))
+
+
+@Client.on_message(
+    filters.command(["pause", "resume", "queuestatus"])
     & admin_filter
 )
 async def queue_control(cli: Client, msg: Message) -> None:
-    """解析队列控制: /pause /resume /stopqueue /queuestatus（仅管理员）"""
+    """解析队列控制: /pause /resume /queuestatus（全局，仅管理员）"""
     lang = None
     if msg.from_user:
         async with get_session() as session:
@@ -77,9 +103,6 @@ async def queue_control(cli: Client, msg: Message) -> None:
     elif cmd == "resume":
         parse_queue.resume()
         text = _t("解析队列已恢复")
-    elif cmd == "stopqueue":
-        cleared = await parse_queue.clear_pending()
-        text = f"{_t('已清空待处理队列')}: {cleared} {_t('条')}; {_t('进行中的任务不受影响')}"
     else:  # queuestatus
         s = parse_queue.status()
         state = _t("运行中") if s["running"] else _t("未启动")

@@ -321,3 +321,22 @@ def test_queue_partial_skip_keeps_message_and_notice() -> None:
     asyncio.run(_complete_all(q, _enqueued_reqs(q, reqs)))
     assert notice.delete_calls == 0
     assert msg.delete_calls == 0
+
+
+def test_stop_chat_only_clears_own_chat() -> None:
+    """会话级 /stop：只清本会话待处理，其他会话原样保留。"""
+    q = _queue()
+    msg_a = FakeMsg(chat_id=1001, msg_id=8301)
+    msg_b = FakeMsg(chat_id=2002, msg_id=8302)
+    reqs = [
+        _req(msg_a, "https://example.com/a1"),
+        _req(msg_b, "https://example.com/b1"),
+        _req(msg_a, "https://example.com/a2"),
+    ]
+    assert asyncio.run(q.submit(reqs)) == 3
+
+    cleared, cancelled = asyncio.run(q.stop_chat(1001))
+
+    assert (cleared, cancelled) == (2, 0)
+    assert q._queue.qsize() == 1
+    assert q._queue.get_nowait().url == "https://example.com/b1"
