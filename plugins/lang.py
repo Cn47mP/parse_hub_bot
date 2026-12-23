@@ -32,15 +32,29 @@ async def select_lang(_: Client, msg: Message) -> None:
     await msg.reply_text(format_label("选择语言 / Select Language"), reply_markup=reply_markup)
 
 
-@Client.on_callback_query(filters.regex(r"^lang"))
+@Client.on_callback_query(filters.regex(r"^lang") & allowed_users_filter)
 async def selected_lang(_: Client, cq: CallbackQuery) -> None:
     if not cq.data:
         return
     if not cq.message:
         return
 
-    _key, uid, selected = str(cq.data).split("|", 2)
-    if cq.from_user.id != int(uid):
+    parts = str(cq.data).split("|", 2)
+    try:
+        _key, uid_text, selected = parts
+        uid = int(uid_text)
+    except ValueError:
+        async with get_session() as session:
+            lang = await UserService(session).get_lang(cq.from_user.id)
+        await cq.answer(t_[lang]("这不是你的操作"), show_alert=True)
+        return
+    if selected not in LANG_MAP:
+        # 非法语言不落库（此前先 set_lang 再 KeyError，坏值已写进 DB）。
+        async with get_session() as session:
+            lang = await UserService(session).get_lang(cq.from_user.id)
+        await cq.answer(t_[lang]("这不是你的操作"), show_alert=True)
+        return
+    if cq.from_user.id != uid:
         async with get_session() as session:
             lang = await UserService(session).get_lang(cq.from_user.id)
         await cq.answer(t_[lang]("这不是你的操作"), show_alert=True)

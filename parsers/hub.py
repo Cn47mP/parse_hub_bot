@@ -10,6 +10,16 @@ fork 优先：项目自有的解析器修的是上游的 bug（B 站 412、抖�
 Pixiv 是例外：上游没有这个平台，fork_pixiv 是新增实现而非修 bug，
 它正常注册进 registry 以便出现在平台列表里，这里同样显式优先选用。
 
+主机白名单（安全审查批次 A）：上游各平台 ``__match__`` 只看子串、
+点号多处未转义，``attacker.com/xiaohongshu.com/...``、
+``evilxiaohongshu.com``、IP 字面量、query/fragment 里藏域名都能
+命中对应平台，平台 cookie 就会被发往任意主机。这里在选解析器时
+额外要求 URL 的 hostname 落在该平台的合法域名内（后缀规则：
+host 本身或其子域），上游正则仍负责路径形态，两道门都过才算命中。
+短链重定向后在 parse/get_raw_url 里再校验一次最终 host，cookie
+只在校验通过后才注入解析器。未知平台 id（上游新增平台未登记
+host 表）一律不选——先补表再放行，不默认信任。
+
 注意：这里不做输入清洗。用户发来的分享文案在进 ParseHub 之前，
 由 services.ParseService（项目唯一的 ParseHub 入口）先清洗成
 纯 ASCII 链接；不要绕过 ParseService 直接调 ForkParseHub。
@@ -17,8 +27,15 @@ Pixiv 是例外：上游没有这个平台，fork_pixiv 是新增实现而非修
 
 from __future__ import annotations
 
+from typing import cast
+
 from parsehub import ParseHub
+from parsehub.errors import ParseError, UnknownPlatform
 from parsehub.parsers.base import BaseParser
+from parsehub.types import AnyParseResult
+from parsehub.utils.helpers import SecretCookie
+
+from log import redact_text
 
 from .fork_bilibili import ForkBiliParse
 from .fork_douyin import ForkDouyinParser
@@ -26,6 +43,9 @@ from .fork_pixiv import ForkPixivParser
 from .fork_weibo import ForkWeiboParser
 from .fork_weixin import ForkWeixinParser
 from .fork_xhs import ForkXhsParser
+from .hosts import PLATFORM_HOSTS, host_allowed
+
+__all__ = ["PLATFORM_HOSTS", "ForkParseHub", "host_allowed"]
 
 _FORK_PARSERS: tuple[type[BaseParser], ...] = (
     ForkBiliParse,
@@ -36,6 +56,10 @@ _FORK_PARSERS: tuple[type[BaseParser], ...] = (
     ForkXhsParser,
 )
 
+def _parser_host_allowed(parser: type[BaseParser], url: str) -> bool:
+    platform = parser.__platform__
+    return platform is not None and host_allowed(platform.id, url)
+
 
 class ForkParseHub(ParseHub):
     """优先选用项目自有解析器的 ParseHub，其他平台与上游行为一致。
@@ -44,10 +68,45 @@ class ForkParseHub(ParseHub):
     register=False），这样 ParseHub().get_platforms() 不会把同一平台列
     两遍；Pixiv 无上游同平台解析器，正常注册。这里显式优先选择项目
     自有解析器，再回落到上游；命中时上游同平台解析器不会被调用。
+    每个候选都必须同时过上游 ``__match__`` 与主机白名单。
     """
 
     def _select_parser(self, url: str) -> type[BaseParser] | None:
-        for parser in _FORK_PARSERS:
-            if parser.match(url):
-                return parser
-        return super()._select_parser(url)
+        for parser in (*_FORK_PARSERS, *self.parsers):
+            if parser.match(url) and _parser_host_allowed(parser, url):
+                return cast(type[BaseParser], parser)
+        return None
+
+    async def parse(
+        self, url: str, *, proxy: str | None = None, cookie: str | dict | None = None
+    ) -> AnyParseResult:
+        parser_cls = self.get_parser(url)
+        if not parser_cls:
+            raise UnknownPlatform(redact_text(url))
+        # 先不带 cookie 解析短链重定向，校验最终 host 后才注入 cookie：
+        # 短链若被劫持/开放重定向到任意主机，平台 cookie 不会跟过去。
+        parser = parser_cls(proxy=proxy)
+        try:
+            raw_url = await parser.get_raw_url(url, clean_all=False)
+            if not _parser_host_allowed(parser_cls, raw_url):
+                raise ParseError("链接无效: 重定向到不支持的主机")
+            parser.cookie = SecretCookie(cookie)
+            return await parser.parse(raw_url)
+        except ParseError:
+            raise
+        except Exception as e:
+            raise ParseError(redact_text(str(e)) or type(e).__name__) from e
+
+    async def get_raw_url(self, url: str, proxy: str | None = None, clean_all: bool = True) -> str:
+        parser_cls = self.get_parser(url)
+        if not parser_cls:
+            raise UnknownPlatform(redact_text(url))
+        try:
+            raw_url = await parser_cls(proxy=proxy).get_raw_url(url, clean_all=clean_all)
+        except ParseError:
+            raise
+        except Exception as e:
+            raise ParseError(redact_text(str(e)) or type(e).__name__) from e
+        if not _parser_host_allowed(parser_cls, raw_url):
+            raise ParseError("链接无效: 重定向到不支持的主机")
+        return str(raw_url)

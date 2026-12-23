@@ -9,6 +9,16 @@ from sqlalchemy import make_url
 
 load_dotenv()
 
+# 支持的界面语言（与 i18n.LANG_MAP 的键保持一致，有同步测试锁死；
+# core 不能 import i18n——i18n 反过来 import core，会循环）。
+SUPPORTED_LANGUAGES = frozenset(
+    {
+        "zh-hans", "zh-hant", "en-us", "ja-jp", "ko-kr", "fr-fr", "de-de",
+        "es-es", "pt-br", "ru-ru", "it-it", "nl-nl", "pl-pl", "tr-tr",
+        "vi-vn", "th-th", "id-id",
+    }
+)
+
 
 class BotSettings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -17,9 +27,11 @@ class BotSettings(BaseSettings):
         extra="ignore",
     )
 
-    bot_token: str = Field(...)
+    # 凭据用 SecretStr：repr / model_dump / 日志误打配置时不泄漏明文，
+    # 使用处显式 get_secret_value()（bot.py、bot_session_name）。
+    bot_token: SecretStr = Field(...)
     api_id: str = Field(...)
-    api_hash: str = Field(...)
+    api_hash: SecretStr = Field(...)
     bot_proxy: str | None = Field(default=None)
     bot_ipv6: bool = Field(default=False, description="使用 IPv6 连接 Telegram (IPv6-only 服务器需开启)")
 
@@ -116,7 +128,7 @@ class BotSettings(BaseSettings):
 
     @property
     def bot_session_name(self) -> str:
-        return f"bot_{self.bot_token.split(':')[0]}"
+        return f"bot_{self.bot_token.get_secret_value().split(':')[0]}"
 
     @field_validator("bot_proxy", "pixiv_proxy", mode="before")
     @classmethod
@@ -154,15 +166,33 @@ class BotSettings(BaseSettings):
         items = [i.strip() for i in raw.split(",") if i.strip()]
         if os.environ.get("ALLOWED_USERS_OVERRIDE", "").strip().lower() in ("1", "true", "yes", "on"):
             return items
+        # 非法条目直接报错（与 admin_ids 一致）：静默丢弃会让拼写错误
+        # 的白名单悄悄少一个人，排查时还以为配置生效了。
         out: list[int] = []
         for i in builtin + items:
-            try:
-                n = int(i)
-            except (TypeError, ValueError):
-                continue
+            n = int(i)
             if n not in out:
                 out.append(n)
         return out
+
+    @field_validator("api_id", mode="before")
+    @classmethod
+    def api_id_init(cls, v: object) -> str:
+        """API_ID 是 Telegram 分配的纯数字；空串/非数字启动即报错。
+
+        只做数字校验不做长度/范围假设，避免误杀现有配置形态。
+        """
+        text = str(v).strip()
+        if not text.isdigit():
+            raise ValueError("API_ID 必须是纯数字")
+        return text
+
+    @field_validator("language")
+    @classmethod
+    def language_init(cls, v: str) -> str:
+        if v not in SUPPORTED_LANGUAGES:
+            raise ValueError(f"LANGUAGE 不支持: {v!r}, 支持: {sorted(SUPPORTED_LANGUAGES)}")
+        return v
 
     @field_validator("data_path", mode="before")
     @classmethod
@@ -179,9 +209,20 @@ class WatchdogSettings(BaseSettings):
         env_prefix="WD_",
     )
     exit_flag: bool = Field(default=False)
-    """退出标志"""
-    reconnect_grace_seconds: int = Field(default=120)
-    """主连接断开后等待自动重连的时间(秒), 超时仍未恢复则结束进程交给容器重启"""
+    """退出标志（运行时状态，bot.stop 时置 True；不接受环境变量预置）"""
+    reconnect_grace_seconds: int = Field(default=120, ge=1)
+    """主连接断开后等待自动重连的时间(秒), 超时仍未恢复则结束进程交给容器重启。
+    下限 1：0/负数会让 watchdog 立刻退出或 sleep 抛错失效。"""
+
+    @field_validator("exit_flag", mode="before")
+    @classmethod
+    def exit_flag_init(cls, v: object) -> bool:
+        """WD_EXIT_FLAG 预置会让断线被当成主动退出、watchdog 永不兜底。
+
+        exit_flag 是进程内状态，只由 bot.stop() 运行时赋值，
+        配置层一律忽略传入值从 False 开始。
+        """
+        return False
 
 
 bs = BotSettings()  # type: ignore[call-arg]

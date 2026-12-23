@@ -17,13 +17,15 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from parsehub.parsers.parser.xhs import XHSParser
 from parsehub.types import AnyParseResult, VideoParseResult, VideoRef
 
-from log import logger
+from log import logger, redact_text
+
+from .hosts import host_allowed
 
 logger = logger.bind(name="ForkXhs")
 
@@ -106,7 +108,7 @@ class ForkXhsParser(XHSParser, register=False):
                 urls = await self._slideshow_image_urls(raw_url)
             except Exception as e:
                 # 提取失败只降级为普通视频（拆帧路径），但要留痕可排查
-                logger.warning(f"轮播 imageList 提取失败，降级普通视频: {e!r}")
+                logger.warning(f"轮播 imageList 提取失败，降级普通视频: {type(e).__name__}: {redact_text(str(e))}")
                 urls = []
             if len(urls) >= 3:
                 converted = ForkXhsVideoParseResult(
@@ -122,10 +124,22 @@ class ForkXhsParser(XHSParser, register=False):
 
     async def _slideshow_image_urls(self, raw_url: str) -> list[str]:
         cookie = self.cookie.get_value()
+        # 手工跟重定向并逐跳校验 host：带 cookie 的请求不能被
+        # 开放重定向带到任意主机（httpx 的无域 cookie 会跟过去）。
+        url = raw_url
         async with httpx.AsyncClient(
-            proxy=self.proxy, cookies=cookie, follow_redirects=True, timeout=30
+            proxy=self.proxy, cookies=cookie, follow_redirects=False, timeout=30
         ) as client:
-            response = await client.get(raw_url, headers=_PC_HEADERS)
+            for _ in range(6):
+                if not host_allowed("xhs", url):
+                    raise ValueError("页面被拦截: 重定向到不支持的主机")
+                response = await client.get(url, headers=_PC_HEADERS)
+                location = response.headers.get("location")
+                if response.status_code not in (301, 302, 303, 307, 308) or not location:
+                    break
+                url = urljoin(url, location)
+            else:
+                raise ValueError("页面被拦截: 重定向次数过多")
         final_url = str(response.url)
         if "/login" in final_url or "/404" in final_url:
             raise ValueError(f"页面被拦截: {urlsplit(final_url).path}")

@@ -39,10 +39,10 @@ from pyrogram.types import (
     InlineKeyboardMarkup as Ikm,
 )
 
-from core import allowed_users_filter
+from core import allowed_users_filter, bs
 from db import get_session
 from i18n import t_
-from log import logger
+from log import logger, redact_text
 from plugins.filters import platform_filter
 from plugins.helpers import (
     build_caption,
@@ -79,7 +79,7 @@ async def _fetch_video_thumb(media_ref: VideoRef | MusicRef | None) -> str | Non
         return path
     except Exception as e:
         os.unlink(tmp.name)
-        logger.warning(f"内联视频封面下载失败, 跳过: {e}")
+        logger.warning(f"内联视频封面下载失败, 跳过: {type(e).__name__}: {redact_text(str(e))}")
         return None
 
 
@@ -105,34 +105,55 @@ async def inline_parse_tip(_: Client, inline_query: InlineQuery) -> None:
             thumb_url=SEARCH_ICON,
         )
     ]
-    await flood_retry(lambda: inline_query.answer(results=results, cache_time=1))
+    await flood_retry(lambda: inline_query.answer(results=results, cache_time=1, is_personal=True))
 
 
 @Client.on_inline_query(platform_filter(False) & allowed_users_filter)
 @with_request_id
 async def call_inline_parse(cli: Client, inline_query: InlineQuery) -> None:
-    logger.info(f"收到内联解析请求: query={inline_query.query}, from_user={inline_query.from_user.id}")
-    raw_url = await ParseService().get_raw_url(inline_query.query)
-    async with get_session() as session:
-        lang = await UserService(session).get_lang(inline_query.from_user.id)
-        config = await SettingsService(session).get_config_by_user(inline_query.from_user.id)
-    if cached := await persistent_cache.get(raw_url):
-        logger.debug("inline: 缓存命中, 构建 cached 结果")
-        results = build_cached_inline_results(cached, raw_url, lang, config)
-        await flood_retry(lambda: inline_query.answer(results[:50], cache_time=60))
-        return
+    logger.info(f"收到内联解析请求: from_user={inline_query.from_user.id}")
+    lang = bs.language
+    try:
+        raw_url = await ParseService().get_raw_url(inline_query.query)
+        async with get_session() as session:
+            lang = await UserService(session).get_lang(inline_query.from_user.id)
+            config = await SettingsService(session).get_config_by_user(inline_query.from_user.id)
+        if cached := await persistent_cache.get(raw_url):
+            logger.debug("inline: 缓存命中, 构建 cached 结果")
+            results = build_cached_inline_results(cached, raw_url, lang, config)
+            await flood_retry(lambda: inline_query.answer(results[:50], cache_time=60, is_personal=True))
+            return
 
-    parse_result = await parse_cache.get(raw_url)
-    if parse_result is None:
-        parse_result = await ParseService().parse(inline_query.query)
-        await parse_cache.set(raw_url, parse_result)
+        parse_result = await parse_cache.get(raw_url)
+        if parse_result is None:
+            parse_result = await ParseService().parse(inline_query.query)
+            await parse_cache.set(raw_url, parse_result)
 
-    results = await build_inline_results(parse_result, cli, lang, config)
-    logger.debug(f"inline 查询完成, 返回 {len(results)} 个结果")
-    await flood_retry(lambda: inline_query.answer(results[:50], cache_time=0))
+        results = await build_inline_results(parse_result, cli, lang, config)
+        logger.debug(f"inline 查询完成, 返回 {len(results)} 个结果")
+        await flood_retry(lambda: inline_query.answer(results[:50], cache_time=0, is_personal=True))
+    except Exception as e:
+        # 失败也要回包，否则客户端一直转圈到超时。
+        logger.warning(f"inline 解析失败: {type(e).__name__}: {redact_text(str(e))}")
+        _t = t_[lang]
+        error_text = redact_text(str(e))[:200] or type(e).__name__
+        results = [
+            InlineQueryResultArticle(
+                title=_t("聚合解析"),
+                description=error_text,
+                input_message_content=InputTextMessageContent(
+                    error_text, link_preview_options=LinkPreviewOptions(is_disabled=True)
+                ),
+                thumb_url=SEARCH_ICON,
+            )
+        ]
+        try:
+            await flood_retry(lambda: inline_query.answer(results=results, cache_time=0, is_personal=True))
+        except Exception:
+            logger.warning("inline 错误结果回包失败")
 
 
-@Client.on_chosen_inline_result()
+@Client.on_chosen_inline_result(allowed_users_filter)
 @with_request_id
 async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult) -> None:
     if not chosen_result.result_id.startswith("download_"):
@@ -142,12 +163,15 @@ async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult)
         lang = await UserService(session).get_lang(chosen_result.from_user.id)
         config = await SettingsService(session).get_config_by_user(chosen_result.from_user.id)
         _t = t_[lang]
-    media_index = int(chosen_result.result_id.split("_")[1])
+    try:
+        media_index = int(chosen_result.result_id.split("_")[1])
+    except (IndexError, ValueError):
+        return
     inline_message_id = chosen_result.inline_message_id
     if inline_message_id is None:
         return
     query = chosen_result.query
-    logger.debug(f"inline 下载触发: media_index={media_index}, query={query}")
+    logger.debug(f"inline 下载触发: media_index={media_index}")
     raw_url = await ParseService().get_raw_url(query)
 
     cached_result = await parse_cache.get(raw_url)
@@ -201,7 +225,7 @@ async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult)
                     os.unlink(thumb_path)
         except Exception as e:
             logger.opt(exception=e).debug("详细堆栈")
-            logger.error(f"inline 上传失败: {e}")
+            logger.error(f"inline 上传失败: {type(e).__name__}: {redact_text(str(e))}")
             await reporter.report_error(_t("上传"), e)
         finally:
             logger.debug("inline 下载任务完成")

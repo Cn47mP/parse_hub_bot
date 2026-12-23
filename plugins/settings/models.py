@@ -57,6 +57,8 @@ class CfgCQData:
     @classmethod
     def parse(cls, data: str | bytes) -> Self:
         parts = str(data).split("|")
+        if len(parts) < 3 or parts[0] != "cfg":
+            raise ValueError("invalid cfg callback data")
         _, action, value, *rest = parts
         scope = CfgScopeCode(rest[0]) if rest else None
         channel_id = int(rest[1]) if len(rest) > 1 and rest[1] else None

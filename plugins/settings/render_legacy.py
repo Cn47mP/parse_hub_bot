@@ -6,11 +6,10 @@ from pyrogram.enums import ButtonStyle
 from pyrogram.types import InlineKeyboardButton as Ikb
 from pyrogram.types import InlineKeyboardMarkup as Ikm
 
-from plugins.settings.models import BOOL_SWITCHES, PARSE_MODE_COMMANDS, CfgAction, CfgCQData, CfgPage, SettingsViewModel
+from plugins.settings.models import BOOL_SWITCHES, PARSE_MODE_COMMANDS, CfgAction, CfgPage, SettingsViewModel
 from plugins.settings.render import cfg_page_label, reply_bool_style
 from plugins.settings.target import cfg_callback_data
 from repo.settings import ParseMode
-from services import ChannelSettingsTarget
 
 # cfg_page_label / reply_bool_style 的单一来源在 plugins.settings.render,
 # 此处 import 即 re-export, 保持原 import 路径可用。
@@ -25,19 +24,14 @@ def build_cfg_markup(_t: PreLocaleSelector, vm: SettingsViewModel, page: CfgPage
 
 
 def build_cfg_target_markup(vm: SettingsViewModel) -> Ikm:
+    # 用 cfg_callback_data 统一编码：个人类目标带 user_id，
+    # 旧版手工拼装漏了它，restore 时只能回退到点击者。
     return Ikm(
         [
             [
                 Ikb(
                     option.label,
-                    callback_data=CfgCQData(
-                        action=CfgAction.SELECT_TARGET,
-                        value=CfgPage.MAIN.value,
-                        scope=option.scope,
-                        channel_id=option.target.telegram_chat_id
-                        if isinstance(option.target, ChannelSettingsTarget)
-                        else None,
-                    ).unparse(),
+                    callback_data=cfg_callback_data(CfgAction.SELECT_TARGET, CfgPage.MAIN.value, option.target),
                 )
             ]
             for option in vm.target_options

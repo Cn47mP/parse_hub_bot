@@ -13,31 +13,58 @@ if TYPE_CHECKING:
 logger: "Logger" = loguru.logger.bind(name="Main")
 
 _SENSITIVE_PARAM_RE = re.compile(
-    r"token|cookie|session|secret|password|passwd|auth|credential|sign|key", re.I
+    r"token|cookie|session|secret|password|passwd|auth|credential|sign|sig|key|code|"
+    r"phpsessid|sessdata|api_hash|bot_token",
+    re.I,
 )
-_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
+_URL_RE = re.compile(r"(?:https?|socks5h?|ftp)://[^\s'\"<>]+", re.I)
+# 非 URL 形态的凭据：Cookie 头、key=value 形式的会话/令牌。
+# 值到空白/分号/逗号为止；Cookie 头整段（含多个 cookie）一并脱敏。
+_COOKIE_HEADER_RE = re.compile(r"(?i)\b(cookie\s*:\s*)[^\r\n]+")
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(SESSDATA|PHPSESSID|api_hash|bot_token|access_token|refresh_token|"
+    r"xsec_token|authorization)\s*[:=]\s*[^\s;,]+"
+)
 
 
 def redact_url(url: str) -> str:
-    """脱敏 URL 中的敏感查询参数（如 xsec_token），供日志使用。"""
+    """脱敏 URL 供日志使用：去掉 userinfo 与 fragment，敏感查询参数打码。
+
+    userinfo（代理/带凭据链接的 user:pass@）与 fragment（可能藏 token）
+    一律不进日志；查询参数按敏感名打码，其余保留方便排查。
+    """
     try:
         parts = urlsplit(url)
     except ValueError:
-        return url
-    if not parts.query:
-        return url
+        return "***"
+    netloc = parts.hostname or ""
+    if ":" in netloc:  # IPv6 字面量
+        netloc = f"[{netloc}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is not None:
+        netloc = f"{netloc}:{port}"
     query = urlencode(
         [
             (k, "***" if _SENSITIVE_PARAM_RE.search(k) else v)
             for k, v in parse_qsl(parts.query, keep_blank_values=True)
         ]
     )
-    return urlunsplit(parts._replace(query=query))
+    return urlunsplit(parts._replace(netloc=netloc, query=query, fragment=""))
+
+
+def redact_text(text: str) -> str:
+    """脱敏任意文本（异常信息等）：URL、Cookie 头、key=value 凭据统一打码。"""
+    text = _URL_RE.sub(lambda m: redact_url(m.group(0)), text)
+    text = _COOKIE_HEADER_RE.sub(r"\g<1>***", text)
+    return _KV_SECRET_RE.sub(r"\g<1>=***", text)
 
 
 def _redact_record(record: Any) -> None:
-    """loguru patcher：所有日志消息里的 URL 敏感参数统一脱敏。"""
-    record["message"] = _URL_RE.sub(lambda m: redact_url(m.group(0)), record["message"])
+    """loguru patcher：所有日志消息统一脱敏（URL/Cookie 头/凭据键值）。"""
+    record["message"] = redact_text(record["message"])
 
 
 def formatter(record: Any) -> str:

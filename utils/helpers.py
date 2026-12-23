@@ -108,7 +108,13 @@ def with_request_id[T](func: Callable[..., Awaitable[T]]) -> Callable[..., Await
 
 
 def mask_secret(value: str, stars: int = 6) -> str:
+    """打码展示凭据：短值全打码，长值只露前后几位且露出的不到一半。
+
+    旧实现 len//3 取前后，2 位值会原样露出（"ab" -> "******ab"）。
+    """
     if not value:
         return ""
-    c = min(len(value) // 3, 4)
+    if len(value) <= 8:
+        return "*" * stars
+    c = min(4, max(1, (len(value) - 8) // 4))
     return f"{value[:c]}{'*' * stars}{value[-c:]}"

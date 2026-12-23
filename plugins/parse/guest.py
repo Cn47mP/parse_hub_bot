@@ -18,7 +18,7 @@ from pyrogram.types import (
 from core import bs, is_allowed_user
 from db import get_session
 from i18n import t_
-from log import logger
+from log import logger, redact_text
 from plugins.helpers import build_caption, build_caption_by_str, format_label
 from plugins.parse.inline import (
     build_cached_inline_results,
@@ -48,7 +48,7 @@ class _GuestReporter(StatusReporter):
         logger.debug(text)
 
     async def report_error(self, stage: str, error: Exception) -> None:
-        logger.warning(f"guest 流水线[{stage}]失败: {error}")
+        logger.warning(f"guest 流水线[{stage}]失败: {type(error).__name__}: {redact_text(str(error))}")
 
     async def dismiss(self) -> None:
         pass
@@ -64,12 +64,15 @@ async def call_guest_parse(cli: Client, message: Message) -> None:
     """
     if not message.guest_query_id:
         return
-    from_user = message.from_user.id if message.from_user else 0
+    from_user_id = message.from_user.id if message.from_user else None
     # 白名单：非白名单用户直接忽略（统一入口 core.auth.is_allowed_user；
-    # 空名单默认无人可用，见 core/auth.py）
-    if not is_allowed_user(from_user):
-        logger.info(f"guest 非白名单用户忽略: from_user={from_user}")
+    # 空名单默认无人可用，见 core/auth.py）。无 from_user 传 None
+    # 一律拒绝——此前转 0 会绕过 None 拒绝（0 若在名单里还会误放行）。
+    if not is_allowed_user(from_user_id):
+        logger.info(f"guest 非白名单用户忽略: from_user={from_user_id}")
         return
+    assert from_user_id is not None
+    from_user = from_user_id
     async with get_session() as session:
         lang = await UserService(session).get_lang(from_user)
         config = await SettingsService(session).get_config_by_user(from_user)
@@ -77,7 +80,7 @@ async def call_guest_parse(cli: Client, message: Message) -> None:
 
     responder = _GuestResponder(cli, message.guest_query_id)
     query = _resolve_query(cli, message)
-    logger.info(f"收到游客解析请求: query={query}, from_user={from_user}")
+    logger.info(f"收到游客解析请求: from_user={from_user}")
     if query is None:
         if _mentions_me(cli, message):
             text = (
@@ -94,7 +97,7 @@ async def call_guest_parse(cli: Client, message: Message) -> None:
         await _guest_parse(cli, responder, query, lang, config, _t)
     except Exception as e:
         logger.opt(exception=e).debug("详细堆栈")
-        logger.error(f"guest 解析失败: {e}")
+        logger.error(f"guest 解析失败: {type(e).__name__}: {redact_text(str(e))}")
         if not responder.answered and not config.hide_error:
             await responder.answer(_error_result(_t, e))
 
@@ -121,13 +124,13 @@ class _GuestResponder:
             written = await result.write(self._cli)
         except Exception as e:
             if fallback is None:
-                logger.warning(f"guest 结果构建失败({type(e).__name__}): {e}")
+                logger.warning(f"guest 结果构建失败({type(e).__name__}): {redact_text(str(e))}")
                 return
-            logger.warning(f"guest 上传失败, 退回文本({type(e).__name__}): {e}")
+            logger.warning(f"guest 上传失败, 退回文本({type(e).__name__}): {redact_text(str(e))}")
             try:
                 written = await fallback.write(self._cli)
             except Exception as e2:
-                logger.warning(f"guest 文本兜底构建失败({type(e2).__name__}): {e2}")
+                logger.warning(f"guest 文本兜底构建失败({type(e2).__name__}): {redact_text(str(e2))}")
                 return
         try:
             # FloodWait 时 query_id 未被消耗，可等冷却后重试（上限内）；
@@ -139,7 +142,7 @@ class _GuestResponder:
             )
             logger.debug(f"guest 回复成功: {r}")
         except Exception as e:
-            logger.warning(f"guest 回复失败({type(e).__name__}): {e}")
+            logger.warning(f"guest 回复失败({type(e).__name__}): {redact_text(str(e))}")
 
 
 def _mentions_me(cli: Client, message: Message) -> bool:
@@ -211,7 +214,7 @@ async def _guest_parse(
         else:
             result = _first_result(build_cached_inline_results(cached, raw_url, lang, config), config)
             if result is None:
-                logger.warning(f"guest: 无可回复结果, query={query}")
+                logger.warning("guest: 无可回复结果")
             else:
                 await responder.answer(result)
         return
@@ -224,7 +227,7 @@ async def _guest_parse(
     if isinstance(parse_result, RichTextParseResult) or not to_list(parse_result.media):
         result = _first_result(await build_inline_results(parse_result, cli, lang, config), config)
         if result is None:
-            logger.warning(f"guest: 无可回复结果, query={query}")
+            logger.warning("guest: 无可回复结果")
         else:
             await responder.answer(result)
         return

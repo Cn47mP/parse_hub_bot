@@ -42,8 +42,8 @@ class Bot(Client):
         super().__init__(
             self.cfg.bot_session_name,
             api_id=self.cfg.api_id,
-            api_hash=self.cfg.api_hash,
-            bot_token=self.cfg.bot_token,
+            api_hash=self.cfg.api_hash.get_secret_value(),
+            bot_token=self.cfg.bot_token.get_secret_value(),
             plugins={"root": "plugins"},
             # kurigram 默认 1 = 上传全局串行，相册/实况并行上传会被压回串行；
             # 4 路并发传输（单文件内部分片本就并行，收益在多文件/多作品）。

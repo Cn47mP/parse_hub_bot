@@ -56,7 +56,7 @@ from parsehub.types import (
 from parsehub.types.media_file import VideoFile
 from parsehub.utils.helpers import UA
 
-from log import logger
+from log import logger, redact_text
 from utils.helpers import to_list
 
 logger = logger.bind(name="ForkDouyin")
@@ -304,7 +304,7 @@ class ForkDouyinVideoParseResult(DouyinVideoParseResult):
                     proxy=proxy,
                 )
             except Exception as e:
-                logger.warning(f"抖音 Range 分片下载失败，回退上游下载: {e}")
+                logger.warning(f"抖音 Range 分片下载失败，回退上游下载: {type(e).__name__}: {redact_text(str(e))}")
         return await super()._do_download(
             output_dir=output_dir,
             callback=callback,
@@ -372,7 +372,7 @@ class ForkDouyinVideoParseResult(DouyinVideoParseResult):
                     last_error = e
                     logger.warning(
                         f"抖音下载尝试失败 host={via} pinned={pinned} "
-                        f"第{tried}次: {type(e).__name__}: {e}"
+                        f"第{tried}次: {type(e).__name__}: {redact_text(str(e))}"
                     )
                     dest.unlink(missing_ok=True)
                     continue
@@ -385,7 +385,9 @@ class ForkDouyinVideoParseResult(DouyinVideoParseResult):
                 continue
             break
         else:
-            raise DownloadError(f"抖音 Range 分片下载全部地址失败: {last_error}")
+            raise DownloadError(
+                f"抖音 Range 分片下载全部地址失败: {type(last_error).__name__}: {redact_text(str(last_error))}"
+            )
         mf = VideoFile(path=dest, width=ref.width, height=ref.height, duration=ref.duration)
         return DownloadResult(mf, output_dir, [])
 
@@ -465,10 +467,13 @@ class ForkDouyinParser(DouyinParser, register=False):
                     url, follow_redirects=False, headers={"User-Agent": UA}
                 )
             location = response.headers.get("location")
-            if location and "douyin.com" in location:
+            host = (urlparse(location).hostname or "").lower() if location else ""
+            if location and (
+                host in ("douyin.com", "iesdouyin.com") or host.endswith((".douyin.com", ".iesdouyin.com"))
+            ):
                 return location
         except Exception as e:  # WARP 不可用回退原路径
-            logger.debug(f"抖音短链 WARP 解析失败，回退直连: {e}")
+            logger.debug(f"抖音短链 WARP 解析失败，回退直连: {type(e).__name__}: {redact_text(str(e))}")
         return None
 
     @staticmethod

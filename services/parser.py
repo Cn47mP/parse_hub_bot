@@ -26,6 +26,7 @@ import asyncio
 import re
 from contextvars import ContextVar
 from typing import Self
+from urllib.parse import urlsplit
 
 from parsehub import Platform
 from parsehub.errors import ParseHubError
@@ -41,7 +42,7 @@ from parsehub.types import (
 from urlextract import URLExtract
 
 from core import pl_cfg
-from log import logger
+from log import logger, redact_text, redact_url
 from parsers.hub import ForkParseHub
 from utils.helpers import to_list
 
@@ -72,6 +73,15 @@ def sanitize_share_text(text: str) -> str:
     比如裸 BV 号（"BV1xx..."）要原样交给 BiliParse 处理，不能清空。
     """
     return extract_ascii_url(text) or text
+
+
+def _log_host(url: str) -> str:
+    """日志用 host（不带 path/query，凭据参数不进日志）；裸 BV 等无 host 记 "-"。"""
+    candidate = url if "://" in url else f"https://{url}"
+    try:
+        return urlsplit(candidate).hostname or "-"
+    except ValueError:
+        return "-"
 
 
 _IMAGE_EXTS = ("jpg", "jpeg", "png", "webp")
@@ -246,8 +256,9 @@ class ParseService:
 
     async def parse(self, url: str) -> AnyParseResult:
         url = sanitize_share_text(url)
-        logger.debug(f"开始解析 {url}")
         p = self.get_platform(url)
+        # 日志只打平台/host/attempt：完整 url 带 xsec_token 等凭据参数。
+        logger.debug(f"开始解析 platform={p.id} host={_log_host(url)}")
 
         max_retries = 3
         # cookie 失败按请求计数：同一 cookie 在一次请求内重试多次
@@ -259,12 +270,19 @@ class ParseService:
             cookie_value = cookie.get_secret_value() if cookie else None
             try:
                 proxy = pl_cfg.roll_parser_proxy(p.id)
-                logger.debug(f"使用配置: proxy={proxy}, cookie={cookie}, attempt={attempt}/{max_retries}")
+                logger.debug(
+                    f"使用配置: proxy={redact_url(proxy) if proxy else None}, "
+                    f"cookie={bool(cookie_value)}, attempt={attempt}/{max_retries}"
+                )
                 pr = await self.parser.parse(url, cookie=cookie_value, proxy=proxy)
-                logger.debug(f"解析完成: {pr}")
+                logger.debug(f"解析完成 platform={p.id} type={pr.type}")
                 if pr.fallback_errors:
                     logger.warning(
-                        "解析成功, 但前面的回退层失败: " + "; ".join(f"{a.name}: {a.error}" for a in pr.fallback_errors)
+                        "解析成功, 但前面的回退层失败: "
+                        + "; ".join(
+                            f"{a.name}: {type(a.error).__name__}: {redact_text(str(a.error))}"
+                            for a in pr.fallback_errors
+                        )
                     )
                 if cookie_value:
                     if failed := _cookie_failure(pr):
@@ -277,7 +295,10 @@ class ParseService:
                 return normalize_parse_result(pr)
             except Exception as e:
                 last_error = e
-                logger.warning(f"解析失败, attempt={attempt}/{max_retries}, err={e}")
+                logger.warning(
+                    f"解析失败 platform={p.id}, attempt={attempt}/{max_retries}, "
+                    f"err={type(e).__name__}: {redact_text(str(e))}"
+                )
                 if cookie_value and _used_cookie(e):
                     cookie_failures[cookie_value] = e
                 if isinstance(e, ContentUnavailableError) or not _is_retryable(e):
@@ -313,12 +334,15 @@ class ParseService:
         for attempt in range(1, max_retries + 1):
             try:
                 proxy = pl_cfg.roll_parser_proxy(p.id)
-                logger.debug(f"使用配置: proxy={proxy}, attempt={attempt}/{max_retries}")
+                logger.debug(f"使用配置: proxy={redact_url(proxy) if proxy else None}, attempt={attempt}/{max_retries}")
                 raw_url = await self.parser.get_raw_url(url, proxy=proxy, clean_all=clean_all)
-                logger.debug(f"原始 URL: {raw_url}")
+                logger.debug(f"原始 URL host={_log_host(str(raw_url))}")
                 return str(raw_url)
             except Exception as e:
-                logger.warning(f"获取原始 URL 失败, attempt={attempt}/{max_retries}, err={e}")
+                logger.warning(
+                    f"获取原始 URL 失败 platform={p.id}, attempt={attempt}/{max_retries}, "
+                    f"err={type(e).__name__}: {redact_text(str(e))}"
+                )
                 if not _is_retryable(e) or attempt >= max_retries:
                     _note_failure(e)
                     raise

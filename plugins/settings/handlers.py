@@ -1,4 +1,5 @@
 from easy_ai18n import PreLocaleSelector
+from parsehub.types import Platform as PPlatform
 from pyrogram import Client, filters
 from pyrogram.enums import ChatType
 from pyrogram.errors import RPCError
@@ -30,6 +31,9 @@ from services.settings import (
     GroupSettingsTarget,
     UserSettingsTarget,
 )
+
+# 可开关的平台 id（上游枚举 + fork 的 pixiv），回调值落库前校验。
+_PLATFORM_IDS = frozenset({p.id for p in PPlatform} | {"pixiv"})
 
 
 @Client.on_message(filters.command("cfg") & allowed_users_filter)
@@ -89,16 +93,21 @@ async def reply_cfg_panel(msg: Message, _t: PreLocaleSelector, vm: SettingsViewM
     await msg.reply_rich(rich_message=build_cfg_rich_message(_t, vm))
 
 
-@Client.on_callback_query(filters.regex(r"^cfg"))
+@Client.on_callback_query(filters.regex(r"^cfg") & allowed_users_filter)
 async def cfg_callback(cli: Client, cq: CallbackQuery) -> None:
     if not cq.data or not cq.message:
         return
 
-    data = CfgCQData.parse(cq.data)
-    legacy = cq.message.rich_message is None
     async with get_session() as session:
         lang = await UserService(session).get_lang(cq.from_user.id)
         _t = t_[lang]
+    try:
+        data = CfgCQData.parse(cq.data)
+    except ValueError:
+        # 畸形/过期面板的回调数据：不崩溃、不落库，提示重新打开。
+        await cq.answer(_t("无法识别配置目标"), show_alert=True)
+        return
+    legacy = cq.message.rich_message is None
     if data.action == CfgAction.DONE:
         await finish_cfg_panel(cli, cq, _t, data)
         return
@@ -117,7 +126,11 @@ async def cfg_callback(cli: Client, cq: CallbackQuery) -> None:
             case CfgAction.SELECT_TARGET:
                 pass
             case CfgAction.SET_MODE:
-                selected = ParseMode(data.value)
+                try:
+                    selected = ParseMode(data.value)
+                except ValueError:
+                    await cq.answer(_t("未知配置项"), show_alert=True)
+                    return
                 if not await ensure_cfg_field(cq, _t, target, "default_mode"):
                     return
                 if (await settings.get_config(target)).default_mode == selected:
@@ -134,6 +147,9 @@ async def cfg_callback(cli: Client, cq: CallbackQuery) -> None:
                 config = await settings.get_config(target)
                 await switch.patch(settings, target, not switch.get_value(config))
             case CfgAction.TOGGLE_PLATFORM:
+                if data.value not in _PLATFORM_IDS:
+                    await cq.answer(_t("未知配置项"), show_alert=True)
+                    return
                 if not await ensure_cfg_field(cq, _t, target, "disabled_platforms"):
                     return
                 config = await settings.get_config(target)

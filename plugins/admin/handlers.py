@@ -12,14 +12,17 @@ from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
 from yaml import safe_dump
 
 from core import PlatformConfigError, PlatformsConfig, bs, pl_cfg
-from core.platform_config import MaskedSecretStr, Platform, url_str
+from core.platform_config import KNOWN_PLATFORM_IDS, MaskedSecretStr, Platform, url_str
 from db import get_session
 from i18n import t_
 from plugins.admin.inputs import InputError, parse_cookies, parse_proxies
 from plugins.admin.render import (
+    ADD_PLATFORM,
     COOKIES,
     GLOBAL,
     HOME,
+    KINDS,
+    MODES,
     Selection,
     build_page,
     cb,
@@ -80,6 +83,19 @@ async def _get_t(user_id: int) -> PreLocaleSelector:
         return t_[await UserService(session).get_lang(user_id)]
 
 
+def _check_pid(_t: PreLocaleSelector, pid: str, *, allow_global: bool = False) -> None:
+    """回调里的 pid 落库前校验：任意字符串此前会被 setdefault 成
+    bogus 平台配置写进 platform_config.yaml。"""
+    if pid in KNOWN_PLATFORM_IDS or (allow_global and pid == GLOBAL):
+        return
+    raise InputError(_t("列表已变化，请刷新后重试"))
+
+
+def _check_kind(_t: PreLocaleSelector, kind: str) -> None:
+    if kind not in KINDS:
+        raise InputError(_t("列表已变化，请刷新后重试"))
+
+
 @Client.on_message(filters.command("admin") & filters.private & admin_filter)
 async def admin(_: Client, msg: Message) -> None:
     if not msg.from_user:
@@ -119,6 +135,8 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
         match act:
             case "open":
                 page = args[0]
+                if page not in (HOME, ADD_PLATFORM, GLOBAL) and page not in KNOWN_PLATFORM_IDS:
+                    raise InputError(_t("列表已变化，请刷新后重试"))
                 SELECTIONS.pop((chat_id, cq.message.id), None)
                 if len(args) == 3:
                     refs = list_values(pl_cfg, page, args[1])
@@ -126,6 +144,10 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                         _selection(chat_id, cq.message.id, page, create=True)[args[1]] = picked
             case "mode":
                 pid, kind, mode = args
+                _check_pid(_t, pid)
+                _check_kind(_t, kind)
+                if mode not in MODES:
+                    raise InputError(_t("列表已变化，请刷新后重试"))
                 page = pid
                 if proxy_mode(pl_cfg.get(pid) or Platform(), kind) == mode:
                     await cq.answer()
@@ -133,6 +155,9 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                 await platform_config_service.edit(lambda cfg: _set_mode(cfg, pid, kind, mode))
             case "sel" | "selall":
                 pid, key = args[0], args[1]
+                _check_pid(_t, pid, allow_global=True)
+                if key not in (*KINDS, COOKIES):
+                    raise InputError(_t("列表已变化，请刷新后重试"))
                 page = pid
                 values = list_values(pl_cfg, pid, key)
                 selected = _selection(chat_id, cq.message.id, pid, create=True).setdefault(key, set())
@@ -147,6 +172,9 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                     selected.update(values)
             case "delsel":
                 pid, key = args[0], args[1]
+                _check_pid(_t, pid, allow_global=True)
+                if key not in (*KINDS, COOKIES):
+                    raise InputError(_t("列表已变化，请刷新后重试"))
                 page = pid
                 selected = _selection(chat_id, cq.message.id, pid).get(key, set())
 
@@ -162,6 +190,7 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                 selected.clear()
             case "delpf":
                 pid = args[0]
+                _check_pid(_t, pid)
 
                 def delete_platform(cfg: PlatformsConfig) -> None:
                     cfg.platforms.pop(pid, None)
@@ -170,12 +199,16 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
             case "reload":
                 await platform_config_service.reload()
             case "test":
+                _check_pid(_t, args[0], allow_global=True)
+                _check_kind(_t, args[1])
                 await _answer_proxy_test(cq, _t, args[0], args[1], int(args[2]))
                 return
             case "cdetail":
+                _check_pid(_t, args[0])
                 await cq.answer(cookie_detail_text(_t, args[0], int(args[1])), show_alert=True)
                 return
             case "cstat":
+                _check_pid(_t, args[0])
                 await cq.answer(cookie_status_text(_t, args[0]), show_alert=True)
                 return
             case "export":
@@ -192,6 +225,7 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                 await cq.answer()
                 return
             case "retry":
+                _check_pid(_t, args[0])
                 await _retry(cq, _t, args[0])
                 return
             case "done":
@@ -204,6 +238,10 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                 return
     except (InputError, PlatformConfigError) as e:
         await cq.answer(str(e)[:200], show_alert=True)
+        return
+    except (ValueError, IndexError, KeyError):
+        # 畸形回调数据（参数缺失/非数字下标等）：不崩溃、不落库。
+        await cq.answer(_t("列表已变化，请刷新后重试"), show_alert=True)
         return
 
     await _edit_panel(cq.message, build_page(_t, page, selection=_selection(chat_id, cq.message.id, page)))
@@ -265,6 +303,9 @@ async def _send_prompt(cli: Client, cq: CallbackQuery, _t: PreLocaleSelector, ac
         await _prompt(cli, _t, PendingInput("import", HOME, _chat_id(cq.message), cq.message.id, prompt))
         return
     pid = args[0]
+    _check_pid(_t, pid, allow_global=(act == "addp"))
+    if act == "addp":
+        _check_kind(_t, args[1])
     name = _t("全局默认") if pid == GLOBAL else platform_name(pid)
     pending = PendingInput(
         kind="", pid=pid, panel_chat_id=_chat_id(cq.message), panel_message_id=cq.message.id, prompt=""

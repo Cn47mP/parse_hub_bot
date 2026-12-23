@@ -19,6 +19,7 @@ from html import unescape
 from typing import Any
 
 import httpx
+from parsehub.errors import ParseError
 from parsehub.parsers.parser.weixin import WXParser
 from parsehub.provider_api.weixin import WX, WXItemShowType, _load_payload
 from parsehub.types import AnyParseResult, ImageParseResult
@@ -44,7 +45,10 @@ class ForkWeixinParser(WXParser, register=False):
     async def _do_parse(self, raw_url: str) -> AnyParseResult:
         async with httpx.AsyncClient(proxy=self.proxy) as client:
             response = await client.get(raw_url, headers={"User-Agent": UA})
-        response.raise_for_status()
+        # 不用 raise_for_status：其异常文本带完整 URL（含 __biz/sn/chksm
+        # 等查询串），会进日志与用户可见的错误消息。
+        if response.status_code >= 400:
+            raise ParseError(f"微信页面请求失败: HTTP {response.status_code}")
         data = _load_payload(response.text)
         if int(data.get("item_show_type") or -1) == WXItemShowType.IMAGE:
             wx = WX._parse_data(response.text)

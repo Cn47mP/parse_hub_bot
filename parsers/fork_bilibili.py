@@ -66,7 +66,7 @@ from parsehub.types.media_file import VideoFile
 from parsehub.utils.downloader import download as _download_file
 from parsehub.utils.helpers import UA
 
-from log import logger
+from log import logger, redact_text
 from utils.helpers import gather_cancel_others, to_list
 from utils.media_transcode_runner import merge_av_tracks
 
@@ -110,7 +110,6 @@ def _dash_range_headers() -> dict[str, str]:
 async def _probe_range_total(
     client: httpx.AsyncClient,
     url: str,
-    cookies: dict[str, str] | None = None,
     headers: dict[str, str] | None = None,
     extensions: dict | None = None,
 ) -> int | None:
@@ -124,7 +123,6 @@ async def _probe_range_total(
             "GET",
             url,
             headers={**(headers or _dash_range_headers()), "Range": "bytes=0-0"},
-            cookies=cookies,
             **({"extensions": extensions} if extensions else {}),
         ) as response:
             if response.status_code == 206:
@@ -173,7 +171,7 @@ async def _fetch_range(
             last_error = e
         if attempt < max_retries:
             await asyncio.sleep(2**attempt)
-    raise DownloadError(f"分片下载失败（重试 {max_retries} 次）: {last_error}")
+    raise DownloadError(f"分片下载失败（重试 {max_retries} 次）: {type(last_error).__name__}")
 
 
 async def _download_range_file(
@@ -200,7 +198,7 @@ async def _download_range_file(
     ) as client:
         total = await _probe_range_total(client, url, headers=headers, extensions=extensions)
         if not total:
-            raise DownloadError(f"DASH 流大小探测失败: {url}")
+            raise DownloadError(f"DASH 流大小探测失败: host={urlparse(url).hostname}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         ranges = [
             (start, min(start + chunk_size - 1, total - 1))
@@ -306,7 +304,7 @@ class ForkBiliAPI(BiliAPI):
     async def get_video_info(self, url: str) -> dict[str, Any]:
         bvid = self.get_bvid(url)
         if not bvid:
-            raise ValueError(f"Invalid url: {url}")
+            raise ValueError("Invalid url")
 
         b3, b4 = await self.get_buvid()
         response = await self._get_client().get(
@@ -330,7 +328,7 @@ class ForkBiliAPI(BiliAPI):
         """
         bvid = self.get_bvid(url)
         if not bvid:
-            raise ValueError(f"Invalid url: {url}")
+            raise ValueError("Invalid url")
         response = await self._get_client().get(
             "https://api.bilibili.com/x/player/playurl",
             params={
@@ -356,9 +354,7 @@ class ForkBiliAPI(BiliAPI):
         response.raise_for_status()
         return response.json()
 
-    async def probe_stream_size(
-        self, url: str, sessdata: str | None = None, b3: str = "", b4: str = ""
-    ) -> int:
+    async def probe_stream_size(self, url: str) -> int:
         """探一条 DASH 流的实际大小：Range: bytes=0-0 只读 1 字节，从
         Content-Range 取总量。
 
@@ -366,12 +362,13 @@ class ForkBiliAPI(BiliAPI):
         的全是 0，选流就永远挑不到；带 Range 才能拿到 206 + Content-Range。
         206 时从 Content-Range 取总量；200 时退到 Content-Length；
         其他状态或异常返回 0，调用方按不可用处理。
+
+        不带任何 cookie：baseUrl 来自 playurl 响应、主机不可控
+        （CDN 域名五花八门），带 SESSDATA/buvid 等于把登录凭据
+        发给任意主机；下载阶段本就不带 cookie，探活同样不需要。
         """
-        cookies = (
-            {"SESSDATA": sessdata, "buvid3": b3, "buvid4": b4} if sessdata else None
-        )
         try:
-            total = await _probe_range_total(self._get_client(), url, cookies=cookies)
+            total = await _probe_range_total(self._get_client(), url)
         except Exception:
             return 0
         return total or 0
@@ -388,7 +385,7 @@ async def _try_dash_select(
     try:
         playurl = await bili.get_video_playurl_dash(url, cid, sessdata, b3, b4)
     except Exception as e:
-        logger.warning(f"DASH 播放地址获取失败，回退匿名 mp4: {e}")
+        logger.warning(f"DASH 播放地址获取失败，回退匿名 mp4: {type(e).__name__}: {redact_text(str(e))}")
         return None
     dash = (playurl.get("data") or {}).get("dash") or {}
     videos = dash.get("video") or []
@@ -408,7 +405,7 @@ async def _try_dash_select(
 
     async def probe_one(stream_url: str) -> int:
         async with probe_semaphore:
-            return await bili.probe_stream_size(stream_url, sessdata, b3, b4)
+            return await bili.probe_stream_size(stream_url)
 
     sizes = dict(zip(probe_urls, await asyncio.gather(*(probe_one(u) for u in probe_urls)), strict=True))
     pair = select_dash_pair(videos, audios, sizes)
@@ -501,7 +498,7 @@ class ForkBiliVideoParseResult(BiliVideoParseResult):
             try:
                 merged = await merge_av_tracks(video_path, audio_path, output_dir, logger=logger.info)
             except Exception as e:
-                raise DownloadError(f"DASH 音视频合并失败: {e}") from e
+                raise DownloadError(f"DASH 音视频合并失败: {type(e).__name__}: {redact_text(str(e))}") from e
             finally:
                 audio_path.unlink(missing_ok=True)
             mf.path = merged
@@ -544,7 +541,7 @@ class ForkBiliVideoParseResult(BiliVideoParseResult):
             try:
                 merged = await merge_av_tracks(video_path, audio_path, output_dir, logger=logger.info)
             except Exception as e:
-                raise DownloadError(f"DASH 音视频合并失败: {e}") from e
+                raise DownloadError(f"DASH 音视频合并失败: {type(e).__name__}: {redact_text(str(e))}") from e
             finally:
                 audio_path.unlink(missing_ok=True)
             files.append(
