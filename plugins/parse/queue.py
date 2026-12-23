@@ -203,7 +203,7 @@ class ParseQueue:
         self._queue: asyncio.Queue[ParseRequest] = asyncio.Queue()
         self._dispatcher: asyncio.Task[None] | None = None
         self._running: set[asyncio.Task[None]] = set()
-        # 正在跑的任务 -> 请求，会话级 /s 按 chat_id 找任务取消
+        # 正在跑的任务 -> 请求，会话级 /stop 按 chat_id 找任务取消
         self._running_reqs: dict[asyncio.Task[None], ParseRequest] = {}
         # 退避等待中的自动重试：dkey -> (延迟任务, 请求)
         self._retry_waiting: dict[DedupeKey, tuple[asyncio.Task[None], ParseRequest]] = {}
@@ -211,7 +211,7 @@ class ParseQueue:
         self._resume_event.set()
         self._started = False
         self._stopping = False
-        # 调度器已取走、正卡在 resume 等待的任务（暂停时 /s
+        # 调度器已取走、正卡在 resume 等待的任务（暂停时 /stop
         # 也要能清掉它，批次 B #6）
         self._held_req: ParseRequest | None = None
         # 会话级暂停：暂停的会话集合 + 被调度器暂存的该会话任务
@@ -251,7 +251,7 @@ class ParseQueue:
 
     @property
     def worker_count(self) -> int:
-        # 分道总并发（图片道 + 视频道），/qs 展示用。
+        # 分道总并发（图片道 + 视频道），/queuestatus 展示用。
         return bs.image_lane_concurrency + bs.video_lane_concurrency
 
     @property
@@ -599,7 +599,7 @@ class ParseQueue:
         """清空未执行任务（含调度器已取走卡在暂停等待的、退避等待的），
         不影响正在执行的任务；对应请求从本批总数移除。
 
-        chat_id 给定时只清该会话的任务（会话级 /s：各自会话
+        chat_id 给定时只清该会话的任务（会话级 /stop：各自会话
         各自的权限），其他会话的排队任务原样保留。
 
         删行在 submit 锁内 await 完成：此前 fire-and-forget 删行与
@@ -687,7 +687,7 @@ class ParseQueue:
         return cleared, cancelled
 
     def status(self) -> dict[str, int | bool | dict]:
-        # 转码槽位快照（步骤 3）：/qs 可见在跑的转码与排队数。
+        # 转码槽位快照（步骤 3）：/queuestatus 可见在跑的转码与排队数。
         # 函数内导入，避免队列模块与媒体处理模块的顶层 import 耦合。
         from services.lanes import lanes
         from utils.media_processing_unit import transcode_status
@@ -968,7 +968,7 @@ class ParseQueue:
                 return
             req = await self._queue.get()
             # 先取后等：pause 后已醒来的调度器也不得开始新解析。
-            # held 登记使暂停期间 /s 能清掉这条（批次 B #6：
+            # held 登记使暂停期间 /stop 能清掉这条（批次 B #6：
             # 此前它不在队列里，clear 清不到、resume 后照跑）。
             self._held_req = req
             await self._resume_event.wait()
@@ -983,7 +983,7 @@ class ParseQueue:
                 return
             if req.chat_id is not None and req.chat_id in self._paused_chats:
                 # 会话级暂停：暂存本会话任务，继续调度其他会话；
-                # /r 时重新入队，/s 时一并清掉。
+                # /resume 时重新入队，/stop 时一并清掉。
                 self._chat_held.append(req)
                 self._queue.task_done()
                 continue
@@ -1017,7 +1017,7 @@ class ParseQueue:
             self._pending_urls.discard(dedupe_key(req))
             self._queue.task_done()
             if not self._stopping:
-                # 会话级 /s 取消：按失败结算、删 pending 行，
+                # 会话级 /stop 取消：按失败结算、删 pending 行，
                 # 重启后不再恢复重跑。停机取消则保留行待恢复。
                 await self._record_result(req, succeeded=False)
                 await self._settle_message(req, succeeded=False)

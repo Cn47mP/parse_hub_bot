@@ -59,10 +59,10 @@ def _extract_parse_urls(text: str) -> tuple[list[str], bool]:
 
 
 @Client.on_message(
-    filters.command("s") & allowed_users_filter
+    filters.command("stop") & allowed_users_filter
 )
 async def queue_stop_chat(cli: Client, msg: Message) -> None:
-    """会话级停止: /s 只停当前会话的解析。
+    """会话级停止: /stop 只停当前会话的解析。
 
     各自会话各自的权限（2026-12-23 用户决定），白名单用户即可，
     不需要管理员；其他会话的任务不受影响。
@@ -85,10 +85,10 @@ async def queue_stop_chat(cli: Client, msg: Message) -> None:
 
 
 @Client.on_message(
-    filters.command(["p", "r"]) & allowed_users_filter
+    filters.command(["pause", "resume"]) & allowed_users_filter
 )
 async def queue_pause_chat(cli: Client, msg: Message) -> None:
-    """会话级暂停/恢复: /p /r 只管当前会话。
+    """会话级暂停/恢复: /pause /resume 只管当前会话。
 
     除全局状态外都是用户自己的事（2026-12-23 用户决定）；
     真要停全局直接找服务端，不在 bot 里留全局开关。
@@ -101,7 +101,7 @@ async def queue_pause_chat(cli: Client, msg: Message) -> None:
     chat_id = msg.chat.id if msg.chat else None
     if chat_id is None:
         return
-    if msg.command[0] == "p":
+    if msg.command[0] == "pause":
         parse_queue.pause_chat(chat_id)
         text = _t("本会话解析已暂停, 进行中的任务不受影响")
     else:
@@ -111,13 +111,13 @@ async def queue_pause_chat(cli: Client, msg: Message) -> None:
 
 
 @Client.on_message(
-    filters.command(["gp", "gr", "gs", "qs"])
+    filters.command(["gpause", "gresume", "gstop", "queuestatus"])
     & admin_filter
 )
 async def queue_control(cli: Client, msg: Message) -> None:
-    """管理员全局队列控制: /gp /gr /gs /qs。
+    """管理员全局队列控制: /gpause /gresume /gstop /queuestatus。
 
-    与会话级 /p /r /s 两套并存（2026-12-23 用户决定）：
+    与会话级 /pause /resume /stop 两套并存（2026-12-23 用户决定）：
     用户管自己会话，管理员管全局。
     """
     lang = None
@@ -127,15 +127,15 @@ async def queue_control(cli: Client, msg: Message) -> None:
     _t = t_[lang]
 
     cmd = msg.command[0]
-    if cmd == "gp":
+    if cmd == "gpause":
         parse_queue.pause()
         await msg.reply(format_label(_t("全局解析队列已暂停, 进行中的任务不受影响")))
         return
-    if cmd == "gr":
+    if cmd == "gresume":
         parse_queue.resume()
         await msg.reply(format_label(_t("全局解析队列已恢复")))
         return
-    if cmd == "gs":
+    if cmd == "gstop":
         cleared, cancelled = await parse_queue.stop_all()
         text = (
             f"{_t('已全局停止解析')}: "

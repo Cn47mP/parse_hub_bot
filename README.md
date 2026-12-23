@@ -104,7 +104,7 @@ uv run bot.py
 ```
 
 > 数据库仅支持 SQLite。完整环境变量清单见 `.env.exa`。
-> 队列命令（不进普通命令菜单）：会话级 `/p` 暂停、`/r` 恢复、`/s` 停止（白名单）；管理员全局 `/gp`、`/gr`、`/gs`、`/qs` 状态。
+> 管理员队列命令（不进普通命令菜单）：`/pause`、`/resume`、`/stopqueue`、`/queuestatus`。
 
 ---
 

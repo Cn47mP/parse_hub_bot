@@ -416,8 +416,8 @@ def test_pipeline_hdr_notice_after_download(tmp_path, monkeypatch) -> None:
         suffixes: list[str] = []
 
         class _Reporter:
-            def set_status_suffix(self, suffix: str, _suffixes: list = suffixes) -> None:
-                _suffixes.append(suffix)
+            def set_status_suffix(self, suffix: str) -> None:
+                suffixes.append(suffix)
 
             async def report(self, text: str) -> None:
                 pass

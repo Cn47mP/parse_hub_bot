@@ -281,7 +281,7 @@ def test_queue_control_uses_admin_filter():
     decorator = text[max(0, idx - 500):idx]
     assert "admin_filter" in decorator
     assert "allowed_users_filter" not in decorator
-    assert '"gp"' in decorator and '"qs"' in decorator
+    assert '"pause"' in decorator and '"queuestatus"' in decorator
 
 
 # ---- 配置解析：缺失/空值 = 未配置白名单 ----

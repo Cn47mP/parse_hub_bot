@@ -144,7 +144,6 @@ async def build_rich_media_blocks(
                             InputMediaVideo(
                                 media=file_path_str,
                                 thumb=thumb,
-                                video_cover=thumb,
                                 duration=duration,
                                 width=width,
                                 height=height,
@@ -163,7 +162,6 @@ async def build_rich_media_blocks(
                             InputMediaVideo(
                                 media=processed.source.video_path,
                                 thumb=thumb,
-                                video_cover=thumb,
                                 duration=duration,
                                 width=width,
                                 height=height,

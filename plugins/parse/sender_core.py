@@ -15,7 +15,6 @@ from typing import Any, BinaryIO, ClassVar, cast
 
 from pyrogram import Client, enums
 from pyrogram.errors import (
-    BadRequest,
     FloodPremiumWait,
     FloodWait,
     Forbidden,
@@ -355,7 +354,6 @@ class MessageSender:
         *,
         caption: str | None = None,
         thumb: PathType | BinaryIO | None = None,
-        video_cover: PathType | BinaryIO | str | None = None,
         duration: int | None = None,
         width: int | None = None,
         height: int | None = None,
@@ -365,7 +363,6 @@ class MessageSender:
                 video,
                 caption=caption,
                 thumb=thumb,
-                video_cover=video_cover,
                 duration=duration,
                 width=width,
                 height=height,
@@ -375,20 +372,6 @@ class MessageSender:
             return await self.streaming_video(
                 video,
                 caption=caption,
-                duration=duration,
-                width=width,
-                height=height,
-            )
-        except BadRequest:
-            if video_cover is None:
-                raise
-            # TG 拒绝 video_cover（如封面规格不合）时只去掉它、
-            # 保留 thumb 重试一次，不让整条视频发送失败。
-            logger.warning("Tg 拒绝 video_cover, 移除后重试")
-            return await self.streaming_video(
-                video,
-                caption=caption,
-                thumb=thumb,
                 duration=duration,
                 width=width,
                 height=height,
