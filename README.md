@@ -51,6 +51,7 @@
 | **Facebook**    |  ✅  |      |                             |
 | **Threads**     |  ✅  |  ✅  |                             |
 | **Bilibili**    |  ✅  |      | 📝 动态, 🎵 音乐            |
+| **Pixiv**       |      |  ✅  | 🎞️ 动图, 📝 小说            |
 | **抖音**        |  ✅  |  ✅  | ☀️日常                      |
 | **TikTok**      |  ✅  |  ✅  |                             |
 | **微博**        |  ✅  |  ✅  |                             |
@@ -81,7 +82,7 @@
 mkdir parse_hub_bot && cd parse_hub_bot
 
 docker run -d \
-  --restart=always \
+  --restart=unless-stopped \
   -e API_ID=你的API_ID \
   -e API_HASH=你的API_HASH \
   -e BOT_TOKEN=你的BOT_TOKEN \
@@ -90,15 +91,20 @@ docker run -d \
   -v ./logs:/app/logs \
   -v ./data:/app/data \
   --name parse-hub-bot \
-  ghcr.io/z-mio/parse_hub_bot:latest
+  parse_hub_bot:local  # 先在本仓库根目录 docker build -t parse_hub_bot:local .
 ```
 
 ### 💻 源码运行
 
 ```bash
+# 系统依赖: ffmpeg（转码/探针）、deno（yt-dlp JS runtime，可选）
+cp .env.exa .env   # 填 API_ID / API_HASH / BOT_TOKEN / ALLOWED_USERS / ADMIN_IDS
 uv sync
 uv run bot.py
 ```
+
+> 数据库仅支持 SQLite。完整环境变量清单见 `.env.exa`。
+> 管理员队列命令（不进普通命令菜单）：`/pause`、`/resume`、`/stopqueue`、`/queuestatus`。
 
 ---
 

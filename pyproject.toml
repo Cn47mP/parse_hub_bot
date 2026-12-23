@@ -1,7 +1,7 @@
 [project]
 name = "parsehubbot"
 version = "0.1.0"
-description = "Add your description here"
+description = "Telegram multi-platform content parsing bot (fork of z-mio/Parse_Hub_Bot)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

@@ -1,5 +1,10 @@
 import asyncio
 import logging
+import sys
+from pathlib import Path
+
+# 任意 cwd 单独跑 alembic 也能 import 项目包（批次 F）
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection

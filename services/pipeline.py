@@ -1168,6 +1168,12 @@ class ParsePipeline:
         except Exception as e:
             logger.exception(e)
             logger.error(f"[{stage}] 失败, 以上为错误信息")
+            # 下载段永久失败（全 404 的 DownloadFallback、SSRF 拦截等）
+            # 标记给队列层，免 1/5/15min 整任务重试（批次 F）
+            from services.parser import is_permanent_failure, mark_permanent_failure
+
+            if is_permanent_failure(e):
+                mark_permanent_failure()
             await self._report_error_safe(stage, e)
         finally:
             if not succeeded and cleanup is not None:

@@ -118,14 +118,14 @@ def test_permanent_marker_anchored_and_fallback_attempts() -> None:
 
 
 def test_entry_cleaning_short_links_blacklist_first_recognizable() -> None:
-    assert canonicalize_short_link("b23.tv/HAHb4He5") == "https://b23.tv/HAHb4He"
+    assert canonicalize_short_link("b23.tv/Dd3Ee4F5") == "https://b23.tv/Dd3Ee4F"
     assert extract_url_candidates("HTTPS://V.DOUYIN.COM/AbCdEf/2.87") == [
         "https://v.douyin.com/AbCdEf/"
     ]
     assert is_blacklisted_url("http://m.weibo.cn/%63lient/version).")
     svc = ParseService()
-    picked = svc._pick_url("https://example.com/x http://m.weibo.cn/client/version https://b23.tv/Q3UlTZ3")
-    assert picked == "https://b23.tv/Q3UlTZ3"
+    picked = svc._pick_url("https://example.com/x http://m.weibo.cn/client/version https://b23.tv/Aa1Bb2C")
+    assert picked == "https://b23.tv/Aa1Bb2C"
     assert svc.get_platform_or_none("http://m.weibo.cn/client/version") is None
 
 

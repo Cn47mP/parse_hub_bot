@@ -250,8 +250,8 @@ def test_fork_hub_selects_fork_weibo_parser() -> None:
 
 def test_bili_extract_ascii_url_strips_cjk_suffix() -> None:
     """fork 行为：b23.tv 短链后粘连的中文标题被剥离，只留纯 ASCII 链接。"""
-    assert extract_ascii_url("https://b23.tv/Q3UlTZ3【视频标题】") == "https://b23.tv/Q3UlTZ3"
-    assert extract_ascii_url("看这个 https://b23.tv/Q3UlTZ3 很不错") == "https://b23.tv/Q3UlTZ3"
+    assert extract_ascii_url("https://b23.tv/Aa1Bb2C【视频标题】") == "https://b23.tv/Aa1Bb2C"
+    assert extract_ascii_url("看这个 https://b23.tv/Aa1Bb2C 很不错") == "https://b23.tv/Aa1Bb2C"
     assert extract_ascii_url("") == ""
     assert extract_ascii_url("没有链接") == ""
 
@@ -269,7 +269,7 @@ def test_fork_hub_selects_fork_bili_parser_for_glued_share_text() -> None:
     解析器优先选用。直接调 hub 传脏文案不在保证范围内。
     """
     svc = ParseService()
-    platform = svc.get_platform_or_none("https://b23.tv/Q3UlTZ3【视频标题】")
+    platform = svc.get_platform_or_none("https://b23.tv/Aa1Bb2C【视频标题】")
     assert platform is not None and platform.id == "bilibili"
     assert svc.get_platform_or_none("https://www.bilibili.com/video/BV1xx4111117") is not None
     assert svc.get_platform_or_none("https://example.com/不支持") is None
@@ -452,9 +452,9 @@ def test_parse_service_cleans_input_and_normalizes_result(monkeypatch) -> None:
     result = MultimediaParseResult(content="c", media=[ref])
     svc, hub = _stubbed_service(monkeypatch, result)
 
-    out = asyncio.run(svc.parse("https://b23.tv/Q3UlTZ3【视频标题】"))
+    out = asyncio.run(svc.parse("https://b23.tv/Aa1Bb2C【视频标题】"))
 
-    assert hub.seen_parse == ["https://b23.tv/Q3UlTZ3"]
+    assert hub.seen_parse == ["https://b23.tv/Aa1Bb2C"]
     assert out is result
     assert ref.ext == "jpg"
 
@@ -462,10 +462,10 @@ def test_parse_service_cleans_input_and_normalizes_result(monkeypatch) -> None:
 def test_parse_service_get_raw_url_cleans_input(monkeypatch) -> None:
     svc, hub = _stubbed_service(monkeypatch)
 
-    out = asyncio.run(svc.get_raw_url("https://b23.tv/Q3UlTZ3【视频标题】"))
+    out = asyncio.run(svc.get_raw_url("https://b23.tv/Aa1Bb2C【视频标题】"))
 
-    assert hub.seen_raw_url == ["https://b23.tv/Q3UlTZ3"]
-    assert out == "https://b23.tv/Q3UlTZ3"
+    assert hub.seen_raw_url == ["https://b23.tv/Aa1Bb2C"]
+    assert out == "https://b23.tv/Aa1Bb2C"
 
 
 def test_parse_service_test_cookie_cleans_input(monkeypatch) -> None:
@@ -473,6 +473,6 @@ def test_parse_service_test_cookie_cleans_input(monkeypatch) -> None:
 
     svc, hub = _stubbed_service(monkeypatch, MultimediaParseResult(content="c", media=[]))
 
-    asyncio.run(svc.test_cookie("https://b23.tv/Q3UlTZ3【视频标题】", "a=b"))
+    asyncio.run(svc.test_cookie("https://b23.tv/Aa1Bb2C【视频标题】", "a=b"))
 
-    assert hub.seen_parse == ["https://b23.tv/Q3UlTZ3"]
+    assert hub.seen_parse == ["https://b23.tv/Aa1Bb2C"]

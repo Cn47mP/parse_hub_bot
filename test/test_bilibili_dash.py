@@ -704,7 +704,7 @@ def test_dead_b23_short_link_is_permanent_failure(monkeypatch):
     monkeypatch.setattr(BiliParse, "get_raw_url", fake_super_get_raw_url)
     parser = ForkBiliParse()
     with pytest.raises(ParseError, match="链接无效") as exc_info:
-        asyncio.run(parser.get_raw_url("https://b23.tv/HAHb4He5"))
+        asyncio.run(parser.get_raw_url("https://b23.tv/Dd3Ee4F5"))
     assert is_permanent_failure(exc_info.value) is True
 
 
@@ -716,5 +716,5 @@ def test_live_b23_short_link_passes_through(monkeypatch):
 
     monkeypatch.setattr(BiliParse, "get_raw_url", fake_super_get_raw_url)
     parser = ForkBiliParse()
-    raw = asyncio.run(parser.get_raw_url("https://b23.tv/ZKYQvKi"))
+    raw = asyncio.run(parser.get_raw_url("https://b23.tv/Gg5Hh6J"))
     assert raw == "https://www.bilibili.com/video/BV1Test12345"

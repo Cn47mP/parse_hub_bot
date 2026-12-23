@@ -451,7 +451,7 @@ def build_platform(_t: PreLocaleSelector, pid: str, notice: str | None, selectio
                                 [
                                     RichTextButton(_button(_t("测试"), cb("testc", pid, i))),
                                     " ",
-                                    RichTextButton(_button(_t("替换"), cb("repc", pid, i))),
+                                    RichTextButton(_button(_t("替换"), cb("repc", pid, cookie_ref(c)))),
                                 ],
                                 align="right",
                             ),

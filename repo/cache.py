@@ -57,10 +57,17 @@ class CacheRepo:
     async def remove_by_keys(self, keys: list[str]) -> int:
         if not keys:
             return 0
-        await self._session.execute(delete(Cache).where(Cache.key.in_(keys)))
-        return len(keys)
+        # 分块执行：remove_stale 一次可能删上万条，单条 IN 会撞
+        # SQLite 变量上限；返回实际删除行数而非传入条数。
+        deleted = 0
+        for i in range(0, len(keys), 500):
+            result = await self._session.execute(
+                delete(Cache).where(Cache.key.in_(keys[i : i + 500]))
+            )
+            deleted += result.rowcount or 0
+        return deleted
 
     async def clear_all(self) -> int:
-        """清空全部缓存条目（服务启动时调用，避免旧 file_id 导致绕过转码）"""
+        """清空全部缓存条目，返回实际删除条数。"""
         result = await self._session.execute(delete(Cache))
         return result.rowcount or 0

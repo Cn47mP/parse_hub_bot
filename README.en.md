@@ -51,6 +51,7 @@
 | **Facebook**        |  ✅   |             |                                             |
 | **Threads**         |  ✅   |     ✅      |                                             |
 | **Bilibili**        |  ✅   |             | 📝 Updates, 🎵 Music                        |
+| **Pixiv**           |      |  ✅   | 🎞️ Ugoira, 📝 Novels                       |
 | **Douyin**          |  ✅   |     ✅      | ☀️ Daily posts                              |
 | **TikTok**          |  ✅   |     ✅      |                                             |
 | **Weibo**           |  ✅   |     ✅      |                                             |
@@ -81,7 +82,7 @@
 mkdir parse_hub_bot && cd parse_hub_bot
 
 docker run -d \
-  --restart=always \
+  --restart=unless-stopped \
   -e API_ID=YOUR_API_ID \
   -e API_HASH=YOUR_API_HASH \
   -e BOT_TOKEN=YOUR_BOT_TOKEN \
@@ -90,15 +91,20 @@ docker run -d \
   -v ./logs:/app/logs \
   -v ./data:/app/data \
   --name parse-hub-bot \
-  ghcr.io/z-mio/parse_hub_bot:latest
+  parse_hub_bot:local  # build first: docker build -t parse_hub_bot:local .
 ```
 
 ### 💻 Run from Source
 
+System dependencies: `ffmpeg` and `deno` must be installed and on PATH.
+
 ```bash
+cp .env.exa .env   # then fill in API_ID / API_HASH / BOT_TOKEN etc.
 uv sync
 uv run bot.py
 ```
+
+The database is SQLite only (`DATABASE_URL` accepts SQLite URLs only).
 
 ---
 
@@ -121,6 +127,10 @@ ALLOWED_USERS= # Allowlisted Telegram user IDs, comma-separated; required, empty
 ADMIN_IDS=     # Telegram user IDs of admins, comma-separated, e.g. 123456789,987654321
                # Admins can use /admin in private chat to manage platform config and receive cookie failure alerts
 ```
+
+See [.env.exa](.env.exa) for the full list of variables (lane concurrency, paths, debug switches, etc.).
+
+Admin queue commands: `/queuestatus` (queue status), `/pause` / `/resume` (pause/resume parsing), `/stopqueue` (stop and clear the queue).
 
 ### 🌐 Platform Configuration
 

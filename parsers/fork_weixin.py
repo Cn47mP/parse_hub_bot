@@ -112,11 +112,16 @@ class ForkWeixinParser(WXParser, register=False):
         # ARTICLE/TEXT 用同一份 html 分发，不再 super() 重抓
         wx = WX._parse_data(html)
         if wx.item_show_type == WXItemShowType.ARTICLE:
+            if not (wx.markdown_content or "").strip() and not wx.imgs:
+                # 被删/违规/验证页形态：空正文不能假成功写缓存
+                raise ContentUnavailableError("微信文章正文为空")
             return RichTextParseResult(
                 title=wx.title,
                 media=self._refs(wx.imgs),
                 markdown_content=wx.markdown_content,
             )
+        if not (wx.text_content or "").strip() and not wx.photos:
+            raise ContentUnavailableError("微信文本正文为空")
         return ImageParseResult(
             title=wx.title,
             photo=self._refs(wx.photos),

@@ -44,7 +44,13 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import httpx
-from parsehub.errors import ContentUnavailableError, DownloadError, LoginRequiredError, ParseError
+from parsehub.errors import (
+    ContentUnavailableError,
+    DownloadError,
+    InvalidUrlError,
+    LoginRequiredError,
+    ParseError,
+)
 from parsehub.parsers.base import BaseParser
 from parsehub.types import (
     AniRef,
@@ -65,7 +71,10 @@ logger = logger.bind(name="ForkPixiv")
 
 
 _PIXIV_REFERER = "https://www.pixiv.net/"
-_ILLUST_ID_PATH_RE = re.compile(r"/(?:artworks|i)/(\d+)(?![0-9A-Za-z])")
+_PIXIV_ID = r"[1-9]\d{0,11}"
+_ILLUST_ID_PATH_RE = re.compile(rf"/(?:artworks|i)/({_PIXIV_ID})(?![0-9A-Za-z])")
+_PIXIV_ID_FULL_RE = re.compile(rf"^{_PIXIV_ID}$")
+MAX_UGOIRA_FRAME_DELAY_MS = 60_000
 _NOVEL_PATH_RE = re.compile(r"/novel/show\.php$")
 # illustType: 0=插画 1=漫画 2=动图(ugoira)
 _ILLUST_TYPE_UGOIRA = 2
@@ -355,7 +364,7 @@ class PixivUgoiraParseResult(ImageParseResult):
         lines: list[str] = []
         for path, (_, delay_ms) in zip(frame_paths, frames, strict=True):
             lines.append(f"file '{path.name}'")
-            lines.append(f"duration {max(delay_ms, 1) / 1000:.3f}")
+            lines.append(f"duration {min(max(delay_ms, 1), MAX_UGOIRA_FRAME_DELAY_MS) / 1000:.3f}")
         lines.append(f"file '{frame_paths[-1].name}'")
         list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -446,9 +455,9 @@ class ForkPixivParser(BaseParser):
     # member_illust.php?illust_id=、小说 novel/show.php?id=。
     __match__ = (
         r"https?://(?:www\.)?pixiv\.net/"
-        r"(?:(?:[a-z]{2}/)?(?:artworks|i)/\d+(?![0-9A-Za-z])"
-        r"|member_illust\.php\?[^#]*\billust_id=\d+(?![0-9A-Za-z])"
-        r"|(?:[a-z]{2}/)?novel/show\.php\?[^#]*\bid=\d+(?![0-9A-Za-z]))"
+        r"(?:(?:[a-z]{2}/)?(?:artworks|i)/[1-9]\d{0,11}(?![0-9A-Za-z])"
+        r"|member_illust\.php\?[^#]*\billust_id=[1-9]\d{0,11}(?![0-9A-Za-z])"
+        r"|(?:[a-z]{2}/)?novel/show\.php\?[^#]*\bid=[1-9]\d{0,11}(?![0-9A-Za-z]))"
     )
     # 旧版插画与小说的 id 都在 query 里，清洗参数时必须保留。
     __reserved_parameters__ = ["illust_id", "id"]
@@ -458,14 +467,14 @@ class ForkPixivParser(BaseParser):
         if m := _ILLUST_ID_PATH_RE.search(urlparse(raw_url).path):
             return m.group(1)
         values = parse_qs(urlparse(raw_url).query).get("illust_id") or []
-        return values[0] if values and values[0].isdigit() else None
+        return values[0] if values and _PIXIV_ID_FULL_RE.match(values[0]) else None
 
     @staticmethod
     def _extract_novel_id(raw_url: str) -> str | None:
         if not _NOVEL_PATH_RE.search(urlparse(raw_url).path):
             return None
         values = parse_qs(urlparse(raw_url).query).get("id") or []
-        return values[0] if values and values[0].isdigit() else None
+        return values[0] if values and _PIXIV_ID_FULL_RE.match(values[0]) else None
 
     async def _fetch_ajax(self, path: str) -> Any:
         """GET Pixiv ajax 接口，返回 body；接口报错转成可读的 ParseError。"""
@@ -516,7 +525,7 @@ class ForkPixivParser(BaseParser):
             return await self._parse_novel(novel_id)
         illust_id = self._extract_illust_id(raw_url)
         if not illust_id:
-            raise ParseError(f"无法从链接提取 Pixiv 作品 id: {raw_url}")
+            raise InvalidUrlError(f"无法从链接提取 Pixiv 作品 id: {raw_url}")
         return await self._parse_illust(illust_id)
 
     async def _parse_illust(self, illust_id: str) -> ImageParseResult:
@@ -563,7 +572,7 @@ class ForkPixivParser(BaseParser):
         zip_url = meta.get("originalSrc") or meta.get("src")
         raw_frames = meta.get("frames")
         frames = [
-            (str(frame["file"]), _safe_int(frame.get("delay")))
+            (str(frame["file"]), min(max(_safe_int(frame.get("delay")), 1), MAX_UGOIRA_FRAME_DELAY_MS))
             for frame in (raw_frames if isinstance(raw_frames, list) else [])
             if isinstance(frame, dict) and isinstance(frame.get("file"), str) and frame["file"]
         ]
@@ -590,7 +599,7 @@ class ForkPixivParser(BaseParser):
             raise ParseError("Pixiv 小说正文数据异常")
         markdown_body = novel_markup_to_markdown(raw_content or "")
         if not markdown_body:
-            raise ParseError("Pixiv 小说正文为空")
+            raise ContentUnavailableError("Pixiv 小说正文为空")
         header = self._build_content(body, 1, extra_marks=["小说"])
         markdown_content = f"{header}\n\n---\n\n{markdown_body}" if header else markdown_body
         logger.debug(f"Pixiv 小说解析完成: id={novel_id} chars={len(markdown_body)} xRestrict={body.get('xRestrict')}")

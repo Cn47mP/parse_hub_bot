@@ -512,47 +512,46 @@ async def create_telegraph_page(html_content: str, cli: Client, parse_result: An
     me = await cli.get_me()
     author_name = f"{me.full_name} | @{me.username}"
     title = parse_result.title or "-"
-    telegraph = Telegraph()
 
-    chunks = _pack_page_chunks(_split_html_blocks(html_content))
-    if len(chunks) == 1:
-        page = await telegraph.create_page(
-            title,
-            html_content=chunks[0],
-            author_name=author_name,
-            author_url=parse_result.raw_url,
-        )
-        logger.debug(f"Telegraph 页面已创建: {page.url}")
-        return page.url
+    async with Telegraph() as telegraph:
+        chunks = _pack_page_chunks(_split_html_blocks(html_content))
+        if len(chunks) == 1:
+            page = await telegraph.create_page(
+                title,
+                html_content=chunks[0],
+                author_name=author_name,
+                author_url=parse_result.raw_url,
+            )
+            logger.debug(f"Telegraph 页面已创建: {page.url}")
+            return page.url
 
-    total = len(chunks)
-    logger.debug(f"Telegraph 内容超限, 分页创建: {total} 页")
-    pages = []
-    for i, chunk in enumerate(chunks):
-        page = await telegraph.create_page(
-            f"{title} ({i + 1}/{total})",
-            html_content=chunk,
-            author_name=author_name,
-            author_url=parse_result.raw_url,
-        )
-        pages.append(page)
-        await asyncio.sleep(0.5)
+        total = len(chunks)
+        logger.debug(f"Telegraph 内容超限, 分页创建: {total} 页")
+        pages = []
+        for i, chunk in enumerate(chunks):
+            page = await telegraph.create_page(
+                f"{title[: 256 - len(f' ({i + 1}/{total})')]} ({i + 1}/{total})",
+                html_content=chunk,
+                author_name=author_name,
+                author_url=parse_result.raw_url,
+            )
+            pages.append(page)
+            await asyncio.sleep(0.5)
 
-    for i, page in enumerate(pages):
-        prev_url = pages[i - 1].url if i > 0 else None
-        next_url = pages[i + 1].url if i < total - 1 else None
-        await telegraph.edit_page(
-            page.path,
-            f"{title} ({i + 1}/{total})",
-            html_content=chunks[i] + _page_nav(prev_url, next_url),
-            author_name=author_name,
-            author_url=parse_result.raw_url,
-        )
-        await asyncio.sleep(0.5)
+        for i, page in enumerate(pages):
+            prev_url = pages[i - 1].url if i > 0 else None
+            next_url = pages[i + 1].url if i < total - 1 else None
+            await telegraph.edit_page(
+                page.path,
+                f"{title[: 256 - len(f' ({i + 1}/{total})')]} ({i + 1}/{total})",
+                html_content=chunks[i] + _page_nav(prev_url, next_url),
+                author_name=author_name,
+                author_url=parse_result.raw_url,
+            )
+            await asyncio.sleep(0.5)
 
-    logger.debug(f"Telegraph 分页已创建: {pages[0].url} 共 {total} 页")
-    return pages[0].url
-
+        logger.debug(f"Telegraph 分页已创建: {pages[0].url} 共 {total} 页")
+        return pages[0].url
 
 def replace_url(platform: Platform | None, v: str) -> str:
     match platform:

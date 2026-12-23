@@ -490,9 +490,9 @@ def test_handle_parse_request_passthrough(env: dict, monkeypatch: pytest.MonkeyP
     [
         ("https://v.douyin.com/AbCdEf/2.87", "https://v.douyin.com/AbCdEf/"),
         ("https://v.douyin.com/AbCdEf/", "https://v.douyin.com/AbCdEf/"),
-        ("https://b23.tv/Q3UlTZ3", "https://b23.tv/Q3UlTZ3"),
+        ("https://b23.tv/Aa1Bb2C", "https://b23.tv/Aa1Bb2C"),
         # b23 code 固定 7 位，文案数字粘连码尾（8 位）按 7 位截断
-        ("https://b23.tv/HAHb4He5", "https://b23.tv/HAHb4He"),
+        ("https://b23.tv/Dd3Ee4F5", "https://b23.tv/Dd3Ee4F"),
         ("https://www.douyin.com/video/123", "https://www.douyin.com/video/123"),
         ("not-a-url", "not-a-url"),
     ],

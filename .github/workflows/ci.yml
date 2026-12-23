@@ -18,6 +18,7 @@ jobs:
         uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
+          version: "0.10.11"  # 与 Dockerfile 对齐，避免 lock 解析漂移
 
       - name: Install ffmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
@@ -35,8 +36,26 @@ jobs:
           API_HASH: test
         run: uv run pytest test/ -q --cov=. --cov-report=term-missing:skip-covered
 
+      - name: Alembic empty-db upgrade
+        env:
+          BOT_TOKEN: test
+          API_ID: "1"
+          API_HASH: test
+          DATABASE_URL: sqlite+aiosqlite:////tmp/ci_mig.db
+        run: |
+          rm -f /tmp/ci_mig.db
+          uv run alembic upgrade head
+          uv run python -c "import sqlite3; t={r[0] for r in sqlite3.connect('/tmp/ci_mig.db').execute(\"select name from sqlite_master where type='table'\")}; assert {'users','chats','settings','cache','parse_queue_pending','forum_topics','parse_queue_done'} <= t, t"
+
       # mypy 存量错误未清零前不做门禁：只报告，不拦合并。
       # 收窄范围后本地可跑完；清零后去掉 continue-on-error。
       - name: Mypy (report only)
         continue-on-error: true
         run: uv run mypy
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Docker build (no push)
+        run: docker build .

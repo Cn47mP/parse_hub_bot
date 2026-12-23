@@ -1,8 +1,11 @@
 from dataclasses import dataclass
 from typing import Any, Self
 
+from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.exc import StaleDataError
 
 from db.models.settings import Settings, SettingsScope
 from log import logger
@@ -68,8 +71,8 @@ class SettingsRepo:
         return settings
 
     async def get_raw_config(self, target: SettingsTarget) -> dict:
-        """获取 config patch"""
-        settings = await self.get(target)
+        """获取 config patch（先迁移到当前 schema，读路径不再绕过迁移）"""
+        settings = await self.migrate(target)
         return settings.config if settings else {}
 
     async def get_current_config(self, target: SettingsTarget) -> SettingsConfig:
@@ -77,7 +80,7 @@ class SettingsRepo:
         migrated = await self.migrate(target)
         if not migrated:
             return DEFAULT_SETTINGS_CONFIG
-        return _hydrate_config_patch(migrated.config)
+        return _hydrate_config_patch_safe(migrated.config)
 
     async def _save_config_patch(self, target: SettingsTarget, config_patch: dict[str, Any]) -> Settings:
         settings = await self.get(target)
@@ -90,12 +93,31 @@ class SettingsRepo:
         return settings
 
     async def patch_config(self, target: SettingsTarget, **kwargs: Any) -> SettingsConfig:
-        migrated = await self.migrate(target)
-        current_patch = dict(migrated.config) if migrated else {}
-        next_patch = current_patch | kwargs
-        config = _hydrate_config_patch(next_patch)
-        await self._save_config_patch(target, config.model_dump(mode="json", include=set(next_patch)))
-        return config
+        # 并发写同一 target：首写先查后插撞唯一索引（IntegrityError）、
+        # 已有行撞乐观锁（StaleDataError）。回滚后重读重写，不同字段
+        # 的并发 patch 最终全部落库（批次 F）。同字段并发以最后成功者为准。
+        last_exc: Exception | None = None
+        for _ in range(5):
+            try:
+                migrated = await self.migrate(target)
+                current_patch = dict(migrated.config) if migrated else {}
+                next_patch = current_patch | kwargs
+                try:
+                    config = _hydrate_config_patch(next_patch)
+                except ValidationError:
+                    # 存量 patch 已损坏：只保留本次写入的合法字段，
+                    # 不让坏数据把每次 patch 都打崩。
+                    logger.warning(f"settings 存量 config 损坏，patch 时丢弃坏字段: {target.scope.value}")
+                    next_patch = dict(kwargs)
+                    config = _hydrate_config_patch(next_patch)
+                await self._save_config_patch(
+                    target, config.model_dump(mode="json", include=set(next_patch))
+                )
+                return config
+            except (IntegrityError, StaleDataError) as e:
+                last_exc = e
+                await self._session.rollback()
+        raise RuntimeError(f"settings patch 并发冲突重试耗尽: {target.scope.value}") from last_exc
 
     async def migrate(self, target: SettingsTarget) -> Settings | None:
         """对 config patch 进行迁移"""
@@ -128,7 +150,8 @@ class SettingsRepo:
             log.debug(f"执行设置配置迁移: v{schema_version} -> v{schema_version + 1}")
             config = fn(settings.config)
             settings.config = config
-            settings.schema_version = schema_version + 1
+            schema_version += 1
+            settings.schema_version = schema_version
             await self._session.flush()
 
         log.debug(f"设置配置迁移完成: schema_version={schema_version}")
@@ -144,3 +167,12 @@ def _config_to_patch(config: SettingsConfig, base: SettingsConfig = DEFAULT_SETT
     base_data = base.model_dump(mode="json")
 
     return {key: value for key, value in config_data.items() if value != base_data.get(key)}
+
+
+def _hydrate_config_patch_safe(config_patch: dict[str, Any]) -> SettingsConfig:
+    """hydrate 失败（DB 里字段类型损坏）回退默认并告警，不让每次解析都崩。"""
+    try:
+        return _hydrate_config_patch(config_patch)
+    except ValidationError:
+        logger.warning("settings config 损坏，回退默认配置")
+        return DEFAULT_SETTINGS_CONFIG

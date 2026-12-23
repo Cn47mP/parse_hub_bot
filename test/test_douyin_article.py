@@ -36,9 +36,9 @@ def test_article_api_result_extracts_markdown():
 def test_article_url_rewritten_to_video_path():
     parser = ForkDouyinParser()
     raw = asyncio.run(
-        parser.get_raw_url("https://www.douyin.com/article/7719935843539897640")
+        parser.get_raw_url("https://www.douyin.com/article/1111222233334444555")
     )
-    assert raw == "https://www.douyin.com/video/7719935843539897640"
+    assert raw == "https://www.douyin.com/video/1111222233334444555"
 
 
 def test_article_do_parse_returns_richtext(monkeypatch):

@@ -29,7 +29,7 @@ from typing import Self
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from parsehub import Platform
-from parsehub.errors import ParseHubError
+from parsehub.errors import DownloadFallbackError, ParseHubError, UnknownPlatform
 from parsehub.types import (
     AnyParseResult,
     ContentUnavailableError,
@@ -373,7 +373,9 @@ def is_permanent_failure(e: BaseException) -> bool:
     按类型/状态码优先，文案标记只认锚定开头；Fallback 看全部
     attempts（ContentUnavailableFallback 不先判顶层短路）。
     """
-    if isinstance(e, FallbackError):
+    if isinstance(e, UnknownPlatform):
+        return True
+    if isinstance(e, (FallbackError, DownloadFallbackError)):
         return bool(e.attempts) and all(is_permanent_failure(a.error) for a in e.attempts)
     if isinstance(e, ContentUnavailableError):
         return True
@@ -446,7 +448,9 @@ def _is_retryable(e: BaseException) -> bool:
     LoginRequired 在 ParseService 层靠轮换 cookie 处理，这里判
     不可重试（同一 cookie 重试无意义）。
     """
-    if isinstance(e, FallbackError):
+    if isinstance(e, UnknownPlatform):
+        return False
+    if isinstance(e, (FallbackError, DownloadFallbackError)):
         return any(_is_retryable(a.error) for a in e.attempts)
     if isinstance(e, ContentUnavailableError):
         return False
@@ -509,6 +513,9 @@ class ParseService:
         url = self._pick_url(url)
         p = self.parser.get_platform(url)
         if not p:
+            # 未知平台确定性不变，标记永久免队列三轮重试（异常类型
+            # 保持 ValueError，admin 测试链接路径靠它捕获）
+            mark_permanent_failure()
             raise ValueError("不支持的平台")
         return p
 

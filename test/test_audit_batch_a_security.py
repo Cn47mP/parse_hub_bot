@@ -73,7 +73,7 @@ LEGIT_URLS = [
     ("xhs", "https://xhslink.com/o/abc"),
     ("xhs", "https://www.rednote.com/discovery/item/abc"),
     ("bilibili", "BV1xx4111117"),
-    ("bilibili", "https://b23.tv/HAHb4He"),
+    ("bilibili", "https://b23.tv/Dd3Ee4F"),
     ("bilibili", "https://bili2233.cn/abc"),
     ("bilibili", "https://www.bilibili.com/video/BV1xx4111117"),
     ("bilibili", "https://m.bilibili.com/video/BV1xx4111117"),

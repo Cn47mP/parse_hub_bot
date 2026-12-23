@@ -131,6 +131,11 @@ def is_retryable_error(e: BaseException) -> bool:
     for exc in _exception_chain(e):
         if getattr(exc, "non_retryable", False) or getattr(exc, "permanent_failure", False):
             return False
+    # DownloadFallbackError 等带 attempts：任一可重试才步内重试，
+    # 全 404/410 不再步内跑三遍（批次 F）
+    attempts = getattr(e, "attempts", None)
+    if attempts:
+        return any(is_retryable_error(a.error) for a in attempts)
     status = http_status_code(e)
     if status is not None:
         return status in (408, 425, 429) or status >= 500

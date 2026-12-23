@@ -1,11 +1,16 @@
 import os
+from pathlib import Path
 
 from easy_ai18n import EasyAI18n
 from easy_ai18n.translators import LLMBulkTranslator
 
 from core import bs
 
-i18n = EasyAI18n(source_locale="zh-hans", func_names=["t_", "_t"])
+i18n = EasyAI18n(
+    source_locale="zh-hans",
+    func_names=["t_", "_t"],
+    locales_dir=Path(__file__).resolve().parent / "i18n",
+)
 
 t_ = i18n.i18n()
 

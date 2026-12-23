@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from telegraph.aio import Telegraph as TelegraphAPI
+from telegraph.exceptions import RetryAfterError
 
 _DEFAULT_TIMEOUT = 30.0
 
@@ -40,8 +41,31 @@ class Telegraph:
         self.telegraph = TelegraphAPI(access_token=token, domain=domain)
         self._account: TelegraphAccount | None = None
 
-    async def _call(self, coro: Any) -> Any:
-        return await asyncio.wait_for(coro, timeout=self.timeout)
+    async def _call(self, factory: Any) -> Any:
+        """factory 是返回 coro 的 callable：FLOOD_WAIT 时按 retry_after
+        等待重试（封顶 120s、最多 2 次），coro 本身不能重 await。"""
+        for attempt in range(3):
+            try:
+                return await asyncio.wait_for(factory(), timeout=self.timeout)
+            except RetryAfterError as e:
+                wait = min(max(getattr(e, "retry_after", 0) or 0, 0), 120)
+                if attempt >= 2 or wait >= 120:
+                    raise
+                await asyncio.sleep(wait)
+
+    async def aclose(self) -> None:
+        session = getattr(getattr(self.telegraph, "_telegraph", None), "session", None)
+        close = getattr(session, "close", None)
+        if close is not None:
+            result = close()
+            if asyncio.iscoroutine(result):
+                await result
+
+    async def __aenter__(self) -> Telegraph:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.aclose()
 
     @staticmethod
     def _account_from(info: dict[str, Any], token: str | None) -> TelegraphAccount:
@@ -57,7 +81,7 @@ class Telegraph:
         self, short_name: str, author_name: str | None = None, author_url: str | None = None
     ) -> TelegraphAccount:
         """创建 Telegraph 账户；附带信息拉取失败不算创建失败。"""
-        account = await self._call(self.telegraph.create_account(short_name, author_name, author_url))
+        account = await self._call(lambda: self.telegraph.create_account(short_name, author_name, author_url))
         token = self.telegraph.get_access_token() or (account or {}).get("access_token")
         self.token = token
         acc = self._account_from(account or {}, token)
@@ -70,7 +94,9 @@ class Telegraph:
         """获取 Telegraph 账户信息"""
         if account_info is None:
             account_info = await self._call(
-                self.telegraph.get_account_info(["short_name", "author_name", "author_url", "auth_url"])
+                lambda: self.telegraph.get_account_info(
+                    ["short_name", "author_name", "author_url", "auth_url"]
+                )
             )
         acc = self._account_from(account_info or {}, self.telegraph.get_access_token() or self.token)
         self._account = acc
@@ -98,6 +124,7 @@ class Telegraph:
             if Telegraph._shared_token:
                 self.token = Telegraph._shared_token
                 self._account = Telegraph._shared_account
+                await self.aclose()
                 self.telegraph = TelegraphAPI(access_token=self.token, domain=self.domain)
                 return
             short_name = "tg_" + str(random.randint(100000, 999999))
@@ -118,8 +145,12 @@ class Telegraph:
         """创建 Telegraph 页面"""
         if auto_create_account:
             await self._ensure_account()
+        title = (title.strip() or "-")[:256]
+        author_name = author_name[:128] if author_name else author_name
         response = await self._call(
-            self.telegraph.create_page(title, content, html_content, author_name, author_url, return_content)
+            lambda: self.telegraph.create_page(
+                title, content, html_content, author_name, author_url, return_content
+            )
         )
         return TelegraphPage(
             response["path"],
@@ -142,8 +173,12 @@ class Telegraph:
         return_content: bool = False,
     ) -> TelegraphPage:
         """编辑已有 Telegraph 页面"""
+        title = (title.strip() or "-")[:256]
+        author_name = author_name[:128] if author_name else author_name
         response = await self._call(
-            self.telegraph.edit_page(path, title, content, html_content, author_name, author_url, return_content)
+            lambda: self.telegraph.edit_page(
+                path, title, content, html_content, author_name, author_url, return_content
+            )
         )
         return TelegraphPage(
             response["path"],

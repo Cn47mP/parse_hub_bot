@@ -1,5 +1,13 @@
 .env
 .venv
+.git
+__pycache__/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+*.session
+.idea/
+test/
 data
 downloads
 logs

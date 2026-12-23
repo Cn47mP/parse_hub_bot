@@ -1,5 +1,6 @@
 import asyncio
 import shutil
+import sys
 from functools import partial
 from typing import Any
 
@@ -10,6 +11,7 @@ from pyrogram.handlers import ConnectHandler, DisconnectHandler
 from pyrogram.types import BotCommand, BotCommandScopeChat
 
 from core import bs, on_connect, on_disconnect, ws
+from core.config import PROJECT_ROOT
 from db.engine import close_db
 from db.init import init_db
 from i18n import ISO639_MAP
@@ -35,6 +37,23 @@ if bs.debug:
 setup_optimized_event_loop()
 
 
+def _plugin_include() -> list[str]:
+    """plugins 模块清单（相对 plugins 包的点分名）。
+
+    kurigram 的 root 扫描是相对 cwd 的 Path.rglob，任意 cwd 启动会
+    静默找不到插件；改 include 列表 + 项目根入 sys.path 后与 cwd
+    无关（批次 F）。__init__.py 均为空，不列。
+    """
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    root = PROJECT_ROOT / "plugins"
+    return sorted(
+        ".".join(path.relative_to(root).with_suffix("").parts)
+        for path in root.rglob("*.py")
+        if path.name != "__init__.py"
+    )
+
+
 class Bot(Client):
     def __init__(self) -> None:
         self.cfg = bs
@@ -44,7 +63,7 @@ class Bot(Client):
             api_id=self.cfg.api_id,
             api_hash=self.cfg.api_hash.get_secret_value(),
             bot_token=self.cfg.bot_token.get_secret_value(),
-            plugins={"root": "plugins"},
+            plugins={"root": "plugins", "include": _plugin_include()},
             # kurigram 默认 1 = 上传全局串行，相册/实况并行上传会被压回串行；
             # 4 路并发传输（单文件内部分片本就并行，收益在多文件/多作品）。
             max_concurrent_transmissions=4,
@@ -53,56 +72,100 @@ class Bot(Client):
             workdir=self.cfg.sessions_path,
         )
 
+    async def _close_client(self) -> None:
+        """按连接状态关 client：未 initialized 时 super().stop() 必抛
+        ConnectionError 并掩盖原错（kurigram 语义，批次 F 核实）。"""
+        if getattr(self, "is_initialized", False):
+            await super().stop()
+        elif getattr(self, "is_connected", False):
+            await super().disconnect()
+
     async def start(self, *args: Any, **kwargs: Any) -> "Bot":
+        ws.exit_flag = False
         self.init_watchdog()
+        queue_started = False
+        connected = False
+        try:
+            logger.info("初始化数据库...")
+            await init_db()
+            logger.success("数据库初始化完成")
+            await parse_queue.start()
+            queue_started = True
 
-        logger.info("初始化数据库...")
-        await init_db()
-        logger.success("数据库初始化完成")
-        await parse_queue.start()
+            # 持久缓存带策略版本（services.cache.CACHE_POLICY_VERSION）：
+            # 产物形态变化时 bump 版本，旧条目读时失效；启动不再清全表，
+            # 部署后重复链接仍可命中缓存秒发。内存解析缓存照常清空。
+            await parse_cache.clear()
+            logger.info("启动时已清空内存解析缓存（持久缓存按版本失效，不清全表）")
 
-        # 持久缓存带策略版本（services.cache.CACHE_POLICY_VERSION）：
-        # 产物形态变化时 bump 版本，旧条目读时失效；启动不再清全表，
-        # 部署后重复链接仍可命中缓存秒发。内存解析缓存照常清空。
-        await parse_cache.clear()
-        logger.info("启动时已清空内存解析缓存（持久缓存按版本失效，不清全表）")
+            # 启动时清残留下载目录: 上一次进程被硬杀会留下未清理的 downloads
+            if self.cfg.download_dir.exists() and not self.cfg.debug_skip_cleanup:
+                shutil.rmtree(self.cfg.download_dir, ignore_errors=True)
+                logger.info("启动时已清理残留 downloads 目录")
 
-        # 启动时清残留下载目录: 上一次进程被硬杀会留下未清理的 downloads
-        if self.cfg.download_dir.exists() and not self.cfg.debug_skip_cleanup:
-            shutil.rmtree(self.cfg.download_dir, ignore_errors=True)
-            logger.info("启动时已清理残留 downloads 目录")
-
-        parse_cache.start_cleanup()
-        cookie_health.set_notifier(partial(send_cookie_alert, self))
-        await super().start(*args, **kwargs)
+            parse_cache.start_cleanup()
+            cookie_health.set_notifier(partial(send_cookie_alert, self))
+            await super().start(*args, **kwargs)
+            connected = True
+        except BaseException:
+            # 部分启动失败回收已启动的部件，不留队列/DB 悬挂（批次 F）
+            if connected:
+                try:
+                    await self._close_client()
+                except Exception:
+                    logger.exception("启动失败后断开连接也失败")
+            if queue_started:
+                try:
+                    await parse_queue.stop()
+                except Exception:
+                    logger.exception("启动失败后停队列也失败")
+            try:
+                await close_db()
+            except Exception:
+                logger.exception("启动失败后关 DB 也失败")
+            raise
         # 连接建立后恢复上次进程未跑完的队列任务（需拉取原始消息）。
         await parse_queue.recover(self)
-        await self.set_menu()
-        await self.set_admin_menu()
+        # 菜单设置失败不拖垮已连接的 bot
+        for step in (self.set_menu, self.set_admin_menu):
+            try:
+                await step()
+            except Exception:
+                logger.exception(f"{step.__name__} 失败，跳过")
         return self
 
     async def stop(self, *args: Any, **kwargs: Any) -> Client:
         ws.exit_flag = True
-        await parse_queue.stop()
-        await super().stop(*args, **kwargs)
-        await close_db()
-        # 结束时清理下载残留
+        # 每步 best-effort：一步抛错不跳过后续清理（批次 F）
+        for step in (
+            lambda: parse_queue.stop(),
+            lambda: self._close_client(),
+            close_db,
+        ):
+            try:
+                await step()
+            except Exception:
+                logger.exception("stop 步骤失败，继续清理")
         if self.cfg.download_dir.exists() and not self.cfg.debug_skip_cleanup:
-            shutil.rmtree(self.cfg.download_dir)
+            shutil.rmtree(self.cfg.download_dir, ignore_errors=True)
         return self
 
     def init_watchdog(self) -> None:
+        if getattr(self, "_watchdog_registered", False):
+            return
+        self._watchdog_registered = True
         self.add_handler(ConnectHandler(on_connect))
         self.add_handler(DisconnectHandler(on_disconnect))
 
     async def set_menu(self) -> None:
-        commands = await self.get_bot_commands()
-        if len(commands) == len(COMMANDS) and all(c.description in str(COMMANDS.values()) for c in commands):
-            logger.debug("菜单无变化, 跳过设置")
-            return
-
+        # 逐语言精确比对命令名+描述：命令改名、某语言翻译更新都能
+        # 检测到（旧判断只看默认语言条数+描述子串，改名测不出）
         for iso639, bcp47 in ISO639_MAP.items():
             tc = {k: v[bcp47] for k, v in COMMANDS.items()}
+            expected = list(tc.items())
+            current = await self.get_bot_commands(language_code=iso639)
+            if [(c.command, c.description) for c in current] == expected:
+                continue
             await self.set_bot_commands(
                 [BotCommand(command=k, description=v) for k, v in tc.items()],
                 language_code=iso639,

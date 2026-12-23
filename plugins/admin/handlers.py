@@ -54,23 +54,42 @@ class PendingInput:
     panel_message_id: int
     prompt: str
     proxy_kind: str | None = None
-    cookie_index: int | None = None
+    cookie_ref: str | None = None
     test_cookies: list[str] | None = None
+    expires_at: float = 0.0
 
 
 PENDING: dict[tuple[int, int], PendingInput] = {}
-"""(chat_id, 提示消息 id) -> 等待中的输入"""
+"""(chat_id, 提示消息 id) -> 等待中的输入（含明文 test_cookies，短 TTL）"""
 
-SELECTIONS: dict[tuple[int, int], tuple[str, Selection]] = {}
-"""(chat_id, 面板消息 id) -> (页面, 多选状态); 离开页面即清空"""
+SELECTIONS: dict[tuple[int, int], tuple[str, Selection, float]] = {}
+"""(chat_id, 面板消息 id) -> (页面, 多选状态, 过期时刻); 离开页面即清空"""
+
+PENDING_TTL = 15 * 60
+SELECTION_TTL = 30 * 60
+
+
+def _sweep_expired() -> None:
+    """懒清理过期条目（管理员操作入口调用；空闲时不主动删，见报告说明）。"""
+    now = time.monotonic()
+    for key in [k for k, v in PENDING.items() if v.expires_at and v.expires_at < now]:
+        del PENDING[key]
+    for key in [k for k, v in SELECTIONS.items() if v[2] < now]:
+        del SELECTIONS[key]
 
 
 def _selection(chat_id: int, message_id: int, page: str, *, create: bool = False) -> Selection:
     cur = SELECTIONS.get((chat_id, message_id))
+    if cur is not None and cur[2] < time.monotonic():
+        SELECTIONS.pop((chat_id, message_id), None)
+        cur = None
     if cur is None or cur[0] != page:
         if not create:
             return {}
-        cur = SELECTIONS[(chat_id, message_id)] = (page, {})
+        cur = SELECTIONS[(chat_id, message_id)] = (page, {}, time.monotonic() + SELECTION_TTL)
+    else:
+        # 滑动续期：操作中的面板不被过期打断
+        SELECTIONS[(chat_id, message_id)] = (cur[0], cur[1], time.monotonic() + SELECTION_TTL)
     return cur[1]
 
 
@@ -122,10 +141,11 @@ def _set_mode(cfg: PlatformsConfig, pid: str, kind: str, mode: str) -> None:
         _set_proxies(cfg, pid, kind, [])
 
 
-@Client.on_callback_query(filters.regex(r"^adm\|") & admin_filter)
+@Client.on_callback_query(filters.regex(r"^adm\|") & filters.private & admin_filter)
 async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
     if not cq.data or not cq.message:
         return
+    _sweep_expired()
     act, *args = str(cq.data).split("|")[1:]
     _t = await _get_t(cq.from_user.id)
     chat_id = _chat_id(cq.message)
@@ -212,7 +232,7 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
                 await cq.answer(cookie_status_text(_t, args[0]), show_alert=True)
                 return
             case "export":
-                await _export_config(cli, cq.message)
+                await _export_config(cli, cq.from_user.id)
                 await cq.answer()
                 return
             case "addp" | "addc" | "repc" | "testc" | "testsel" | "import":
@@ -283,11 +303,12 @@ async def _answer_proxy_test(cq: CallbackQuery, _t: PreLocaleSelector, pid: str,
     await cq.answer(f"✅ {_t('可用')} · {ms} ms", show_alert=True)
 
 
-async def _export_config(cli: Client, msg: Message) -> None:
+async def _export_config(cli: Client, user_id: int) -> None:
+    """导出含明文 cookie，只发管理员私聊，不发面板所在聊天。"""
     data = safe_dump(pl_cfg.to_data(), allow_unicode=True, sort_keys=False)
     file = io.BytesIO(data.encode())
     file.name = f"platform_config_{time.strftime('%Y%m%d-%H%M%S')}.yaml"
-    await cli.send_document(_chat_id(msg), file)
+    await cli.send_document(user_id, file)
 
 
 async def _send_prompt(cli: Client, cq: CallbackQuery, _t: PreLocaleSelector, act: str, args: list[str]) -> None:
@@ -342,9 +363,14 @@ async def _send_prompt(cli: Client, cq: CallbackQuery, _t: PreLocaleSelector, ac
     else:
         pending.kind = "cookie"
         if act == "repc":
-            pending.cookie_index = int(args[1])
-            number = pending.cookie_index + 1
-            title = _t(f"替换 {name} 的第 {number} 条 Cookie")
+            # 按钮带 cookie_ref（短哈希）而非下标：渲染到点击间列表
+            # 变动也不会替换错条（批次 F）
+            values = list_values(pl_cfg, pid, COOKIES)
+            index = next((i for i, c in enumerate(values) if cookie_ref(c) == args[1]), None)
+            if index is None:
+                raise InputError(_t("列表已变化，请刷新后重试"))
+            pending.cookie_ref = args[1]
+            title = _t(f"替换 {name} 的第 {index + 1} 条 Cookie")
         else:
             title = _t(f"添加 {name} 的 Cookie")
         pending.prompt = "\n\n".join(
@@ -367,6 +393,8 @@ async def _prompt(cli: Client, _t: PreLocaleSelector, pending: PendingInput, err
         ),
     )
     if m:
+        _sweep_expired()
+        pending.expires_at = time.monotonic() + PENDING_TTL
         PENDING[(_chat_id(m), m.id)] = pending
 
 
@@ -391,6 +419,15 @@ async def _handle_input(cli: Client, msg: Message) -> None:
     chat_id = _chat_id(msg)
     pending = PENDING.pop((chat_id, msg.reply_to_message_id))
     _t = await _get_t(msg.from_user.id)
+    if pending.expires_at and pending.expires_at < time.monotonic():
+        # 过期输入仍由本 handler 消费（不落到解析 handler），删消息不落库
+        for message_id in (msg.id, msg.reply_to_message_id):
+            try:
+                await cli.delete_messages(chat_id, message_id)
+            except RPCError:
+                pass
+        await cli.send_message(chat_id, _t("列表已变化，请刷新后重试"))
+        return
 
     notice = error = test_url = None
     try:
@@ -502,15 +539,23 @@ async def _apply_input(_t: PreLocaleSelector, pending: PendingInput, raw: str) -
         return f"✅ {_t(f'已添加 {added} 条{label}，立即生效')}" if added else f"ℹ️ {_t('都已存在，没有新增')}"
 
     new_cookies = parse_cookies(_t, raw)
-    index = pending.cookie_index
+    ref = pending.cookie_ref
     added = 0
+    replaced = ref is not None
 
     def set_cookies(cfg: PlatformsConfig) -> None:
         nonlocal added
         pc = cfg.platforms.setdefault(pid, Platform())
         cookies = list(pc.cookies or [])
-        if index is not None and not 0 <= index < len(cookies):
-            raise InputError(_t("列表已变化，请刷新后重试"))
+        # 锁内按 ref 重新定位：提示发出后列表被改也不替换错条
+        index = None
+        if ref is not None:
+            index = next(
+                (i for i, c in enumerate(cookies) if cookie_ref(c.get_secret_value()) == ref),
+                None,
+            )
+            if index is None:
+                raise InputError(_t("列表已变化，请刷新后重试"))
         others = {c.get_secret_value() for i, c in enumerate(cookies) if i != index}
         fresh = [MaskedSecretStr(c) for c in new_cookies if c not in others]
         added = len(fresh)
@@ -523,7 +568,7 @@ async def _apply_input(_t: PreLocaleSelector, pending: PendingInput, raw: str) -
     await platform_config_service.edit(set_cookies)
     if not added:
         return f"ℹ️ {_t('都已存在，没有新增')}"
-    if index is None:
+    if not replaced:
         return f"✅ {_t(f'已添加 {added} 条 Cookie，立即生效')}"
     return f"✅ {_t(f'已替换为 {added} 条 Cookie，立即生效')}"
 

@@ -69,7 +69,7 @@ def upgrade() -> None:
     rows_to_insert = []
     for row in legacy_rows:
         config = dict(row["settings_json"] or {})
-        config.pop("schema_version")
+        config.pop("schema_version", None)
         config = {
             key: value
             for key, value in config.items()
@@ -88,16 +88,27 @@ def upgrade() -> None:
                 "updated_at": row["updated_at"],
             }
         )
+    # settings 里已有 user scope 行的用户跳过（新表配置更新，不覆盖）；
+    # 校验按本次实际插入的增量算，不拿总数和旧表行数比——已有行时
+    # 总数必然大于旧表，旧校验会误报失败中断启动（批次 F）。
+    existing_user_ids = set(
+        bind.execute(
+            sa.select(settings.c.user_id).where(settings.c.scope == "user")
+        ).scalars().all()
+    )
+    rows_to_insert = [r for r in rows_to_insert if r["user_id"] not in existing_user_ids]
+    before = bind.scalar(
+        sa.select(sa.func.count()).select_from(settings).where(settings.c.scope == "user")
+    )
     if rows_to_insert:
         bind.execute(settings.insert(), rows_to_insert)
-
-    migrated_count = bind.scalar(sa.select(sa.func.count()).select_from(settings).where(settings.c.scope == "user"))
-
-    if migrated_count != len(legacy_rows):
+    after = bind.scalar(
+        sa.select(sa.func.count()).select_from(settings).where(settings.c.scope == "user")
+    )
+    if after - before != len(rows_to_insert):
         raise RuntimeError(
             "user_settings 迁移校验失败："
-            f"旧表共 {len(legacy_rows)} 条，"
-            f"settings 中共 {migrated_count} 条 user scope 配置。"
+            f"应插入 {len(rows_to_insert)} 条，实际新增 {after - before} 条。"
         )
     op.drop_table("user_settings")
 

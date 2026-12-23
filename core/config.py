@@ -7,7 +7,13 @@ from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy import make_url
 
-load_dotenv()
+# 项目根锚定（批次 F）：.env/data/downloads/DB 相对路径一律相对项目根，
+# 不依赖 cwd——systemd WorkingDirectory 是项目根时行为不变，从任意
+# 目录 `python /path/to/bot.py` 也能起。cwd 下有 .env 时优先用它
+# （load_dotenv 不覆盖已设变量，先加载 cwd 的，再用项目根的补缺）。
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(Path.cwd() / ".env")
+load_dotenv(PROJECT_ROOT / ".env")
 
 # 支持的界面语言（与 i18n.LANG_MAP 的键保持一致，有同步测试锁死；
 # core 不能 import i18n——i18n 反过来 import core，会循环）。
@@ -22,7 +28,7 @@ SUPPORTED_LANGUAGES = frozenset(
 
 class BotSettings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=PROJECT_ROOT / ".env",
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -109,6 +115,21 @@ class BotSettings(BaseSettings):
 
     demo_mode: bool = Field(default=False, description="启用演示模式")
 
+    @field_validator("database_url")
+    @classmethod
+    def database_url_sqlite_only(cls, v: str) -> str:
+        """仅支持 SQLite：迁移与 repo 含 SQLite 专属语法（INSERT OR
+        IGNORE、partial index、sqlite insert 方言），且无 PG 驱动。
+        非 SQLite URL 启动即明确报错，不留半成品支持（批次 F）。"""
+        url = make_url(v)
+        if url.get_backend_name() != "sqlite":
+            raise ValueError("DATABASE_URL 仅支持 SQLite（sqlite+aiosqlite:///...）")
+        # 相对文件路径锚定项目根（:memory: 与绝对路径不动）
+        if url.database and url.database != ":memory:" and not Path(url.database).is_absolute():
+            url = url.set(database=str(PROJECT_ROOT / url.database))
+            return url.render_as_string(hide_password=False)
+        return v
+
     def model_post_init(self, __context: Any) -> None:
         """模型初始化后的操作"""
         self.sessions_path.mkdir(parents=True, exist_ok=True)
@@ -194,10 +215,12 @@ class BotSettings(BaseSettings):
             raise ValueError(f"LANGUAGE 不支持: {v!r}, 支持: {sorted(SUPPORTED_LANGUAGES)}")
         return v
 
-    @field_validator("data_path", mode="before")
+    @field_validator("data_path", "download_dir", mode="before")
     @classmethod
     def data_path_init(cls, v: str | Path) -> Path:
         p = Path(v) if isinstance(v, str) else v
+        if not p.is_absolute():
+            p = PROJECT_ROOT / p
         p.mkdir(exist_ok=True, parents=True)
         return p
 

@@ -18,7 +18,7 @@ def test_not_blacklisted():
     assert not is_blacklisted_url("")
     assert not is_blacklisted_url("https://m.weibo.cn/detail/123456")
     assert not is_blacklisted_url("https://weibo.com/123456/AbCdEf")
-    assert not is_blacklisted_url("https://v.douyin.com/3UCitJAfVNo/")
+    assert not is_blacklisted_url("https://v.douyin.com/Aa1Bb2Cc3Dd/")
 
 
 def test_extract_only_blacklisted_is_silent():
@@ -29,9 +29,9 @@ def test_extract_only_blacklisted_is_silent():
 
 def test_extract_mixed_keeps_real_url():
     urls, only_blacklisted = _extract_parse_urls(
-        "http://m.weibo.cn/client/version https://v.douyin.com/3UCitJAfVNo/"
+        "http://m.weibo.cn/client/version https://v.douyin.com/Aa1Bb2Cc3Dd/"
     )
-    assert urls == ["https://v.douyin.com/3UCitJAfVNo/"]
+    assert urls == ["https://v.douyin.com/Aa1Bb2Cc3Dd/"]
     assert only_blacklisted is False
 
 

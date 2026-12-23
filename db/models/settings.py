@@ -16,7 +16,6 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -56,14 +55,12 @@ class Settings(Base):
             "uq_settings_user",
             "user_id",
             unique=True,
-            postgresql_where=text("scope = 'user'"),
             sqlite_where=text("scope = 'user'"),
         ),
         Index(
             "uq_settings_group",
             "chat_id",
             unique=True,
-            postgresql_where=text("scope = 'group'"),
             sqlite_where=text("scope = 'group'"),
         ),
         Index(
@@ -71,14 +68,12 @@ class Settings(Base):
             "chat_id",
             "user_id",
             unique=True,
-            postgresql_where=text("scope = 'group_member'"),
             sqlite_where=text("scope = 'group_member'"),
         ),
         Index(
             "uq_settings_forum_topic",
             "forum_topic_id",
             unique=True,
-            postgresql_where=text("scope = 'forum_topic'"),
             sqlite_where=text("scope = 'forum_topic'"),
         ),
         Index(
@@ -86,14 +81,12 @@ class Settings(Base):
             "forum_topic_id",
             "user_id",
             unique=True,
-            postgresql_where=text("scope = 'forum_topic_member'"),
             sqlite_where=text("scope = 'forum_topic_member'"),
         ),
         Index(
             "uq_settings_channel",
             "chat_id",
             unique=True,
-            postgresql_where=text("scope = 'channel'"),
             sqlite_where=text("scope = 'channel'"),
         ),
     )
@@ -114,7 +107,7 @@ class Settings(Base):
         nullable=True,
     )
     config: Mapped[dict[str, Any]] = mapped_column(
-        MutableDict.as_mutable(JSON().with_variant(JSONB(), "postgresql")),
+        MutableDict.as_mutable(JSON()),
         nullable=False,
         default=dict,
     )

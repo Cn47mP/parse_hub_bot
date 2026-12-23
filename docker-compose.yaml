@@ -2,10 +2,16 @@ name: parse_hub_bot
 
 services:
   bot:
-    image: ghcr.io/z-mio/parse_hub_bot:latest
+    # 本地构建 fork 代码（上游镜像没有 fork 功能，勿改回上游 latest）
+    build: .
+    image: parse_hub_bot:local
     restart: unless-stopped
     env_file:
       - .env
     volumes:
       - data:/app/data
       - logs:/app/logs
+
+volumes:
+  data:
+  logs:

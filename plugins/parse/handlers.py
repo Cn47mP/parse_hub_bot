@@ -105,7 +105,10 @@ async def queue_control(cli: Client, msg: Message) -> None:
 
 
 @Client.on_message(
-    (
+    # 白名单放最前：platform_filter(True) 会读配置，非白名单消息
+    # 不应先触发配置读取（批次 F；逻辑语义不变，只换求值顺序）
+    allowed_users_filter
+    & (
         filters.command(["jx", "jxjx", "raw", "zip"])
         | (
             (filters.text | filters.caption)
@@ -115,7 +118,6 @@ async def queue_control(cli: Client, msg: Message) -> None:
             & allow_channel_auto_forward_parse_filter
         )
     )
-    & allowed_users_filter
 )
 async def parse(cli: Client, msg: Message) -> None:
     bypass_cache = False

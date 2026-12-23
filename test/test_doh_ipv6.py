@@ -163,7 +163,7 @@ def test_short_url_resolved_via_warp(monkeypatch):
         ForkDouyinParser, "_resolve_short_url_via_warp", staticmethod(fake_warp)
     )
     parser = ForkDouyinParser()
-    raw = asyncio.run(parser.get_raw_url("https://v.douyin.com/FhzjanuSbr0/"))
+    raw = asyncio.run(parser.get_raw_url("https://v.douyin.com/Ee4Ff5Gg6Hh/"))
     assert raw == "https://www.douyin.com/video/123"
 
 

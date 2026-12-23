@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from alembic.config import Config
 from sqlalchemy.engine import Connection
 
@@ -8,7 +10,9 @@ from db.session import engine
 
 
 def upgrade_head(connection: Connection) -> None:
-    alembic_cfg = Config("alembic.ini")
+    root = Path(__file__).resolve().parent.parent
+    alembic_cfg = Config(str(root / "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", str(root / "alembic"))
     alembic_cfg.attributes["connection"] = connection
     command.upgrade(alembic_cfg, "head")
 

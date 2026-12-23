@@ -144,21 +144,14 @@ async def cfg_callback(cli: Client, cq: CallbackQuery) -> None:
                     return
                 if not await ensure_cfg_field(cq, _t, target, switch.field):
                     return
-                config = await settings.get_config(target)
-                await switch.patch(settings, target, not switch.get_value(config))
+                await settings.toggle_bool(target, switch.field)
             case CfgAction.TOGGLE_PLATFORM:
                 if data.value not in _PLATFORM_IDS:
                     await cq.answer(_t("未知配置项"), show_alert=True)
                     return
                 if not await ensure_cfg_field(cq, _t, target, "disabled_platforms"):
                     return
-                config = await settings.get_config(target)
-                disabled_platforms = config.disabled_platforms.copy()
-                if data.value in disabled_platforms:
-                    disabled_platforms.remove(data.value)
-                else:
-                    disabled_platforms.append(data.value)
-                await settings.patch_config(target, disabled_platforms=disabled_platforms)
+                await settings.toggle_platform(target, data.value)
             case CfgAction.OPEN_PAGE:
                 pass
             case CfgAction.DONE:

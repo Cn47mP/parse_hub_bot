@@ -168,3 +168,56 @@ def downgrade() -> None:
         )
         op.execute("DROP TABLE parse_queue_done_new")
         op.create_index("ix_parse_queue_done_finished_at", "parse_queue_done", ["finished_at"])
+    _downgrade_pending()
+
+
+def _downgrade_pending() -> None:
+    """pending 唯一约束回退到不含 custom_content（批次 F 补齐，
+    原 downgrade 只回退 done/batch）。同键不同文案多行只留一行。"""
+    cols = _columns("parse_queue_pending")
+    if not cols:
+        return
+    inspector = sa.inspect(op.get_bind())
+    uniques = {tuple(u["column_names"]) for u in inspector.get_unique_constraints("parse_queue_pending")}
+    if ("user_id", "chat_id", "mode", "bypass_cache", "url") in uniques:
+        return
+    has_attempts = "attempts" in cols
+    has_next_retry = "next_retry_at" in cols
+    op.execute("ALTER TABLE parse_queue_pending RENAME TO parse_queue_pending_new")
+    columns = [
+        sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
+        sa.Column("user_id", sa.BigInteger(), nullable=False),
+        sa.Column("chat_id", sa.BigInteger(), nullable=False),
+        sa.Column("msg_id", sa.BigInteger(), nullable=False),
+        sa.Column("url", sa.Text(), nullable=False),
+        sa.Column("mode", sa.String(32), nullable=False, server_default="preview"),
+        sa.Column("bypass_cache", sa.Boolean(), nullable=False, server_default=sa.false()),
+        sa.Column("delete_share_url_msg", sa.Boolean(), nullable=False, server_default=sa.false()),
+        sa.Column("custom_content", sa.Text(), nullable=False, server_default=""),
+    ]
+    if has_attempts:
+        columns.append(sa.Column("attempts", sa.Integer(), nullable=False, server_default="0"))
+    if has_next_retry:
+        columns.append(sa.Column("next_retry_at", sa.DateTime(timezone=True), nullable=True))
+    columns.append(
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False)
+    )
+    op.create_table(
+        "parse_queue_pending",
+        *columns,
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint(
+            "user_id", "chat_id", "mode", "bypass_cache", "url", name="uq_parse_queue_pending_dedupe"
+        ),
+    )
+    extra_cols = (", attempts" if has_attempts else "") + (", next_retry_at" if has_next_retry else "")
+    op.execute(
+        "INSERT OR IGNORE INTO parse_queue_pending "
+        "(id, user_id, chat_id, msg_id, url, mode, bypass_cache, delete_share_url_msg, "
+        f"custom_content{extra_cols}, created_at) "
+        "SELECT id, user_id, chat_id, msg_id, url, mode, bypass_cache, delete_share_url_msg, "
+        f"custom_content{extra_cols}, created_at FROM parse_queue_pending_new"
+    )
+    op.execute("DROP TABLE parse_queue_pending_new")
+    op.create_index("ix_parse_queue_pending_user_id", "parse_queue_pending", ["user_id"])
+    op.create_index("ix_parse_queue_pending_created_at", "parse_queue_pending", ["created_at"])

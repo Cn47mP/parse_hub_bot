@@ -92,6 +92,11 @@ class CookieHealth:
         stat.last_success_at = time.time()
 
     def record_failure(self, platform_id: str, cookie: str, error: Exception, url: str, *, alert: bool = True) -> None:
+        # 纯网络/代理故障不记 cookie 头上：代理全挂时每个 cookie
+        # 轮流攒满 streak 误告警还被降权（批次 F）。HTTP 状态/
+        # 登录/风控类仍计数。
+        if _is_pure_network_error(error):
+            return
         stat = self._stats.setdefault(self._key(cookie, platform_id), CookieStat())
         stat.fail_streak += 1
         stat.last_failure_at = time.time()
@@ -140,3 +145,38 @@ class CookieHealth:
 
 
 cookie_health = CookieHealth()
+
+
+_NETWORK_ERROR_NAMES = {
+    # httpx
+    "TransportError", "ConnectError", "ConnectTimeout", "ReadTimeout",
+    "WriteTimeout", "PoolTimeout", "ReadError", "WriteError",
+    "NetworkError", "ProxyError", "RemoteProtocolError", "TimeoutException",
+    # aiohttp / requests
+    "ClientConnectionError", "ServerTimeoutError", "ClientProxyConnectionError",
+    "ServerDisconnectedError", "ConnectionError", "Timeout",
+    # 内建 / socket / ssl
+    "TimeoutError", "ConnectionResetError", "ConnectionRefusedError",
+    "ConnectionAbortedError", "BrokenPipeError", "gaierror", "SSLError",
+}
+
+
+def _is_pure_network_error(error: BaseException, _depth: int = 0) -> bool:
+    """异常是否纯网络/代理故障（递归 attempts 与异常链）。
+
+    Fallback 类：全部 attempt 都是纯网络才算纯网络，混有登录/
+    风控/状态类仍计数。按类名匹配免一串第三方 import。
+    """
+    if _depth > 10:
+        return False
+    attempts = getattr(error, "attempts", None)
+    if attempts:
+        return all(_is_pure_network_error(a.error, _depth + 1) for a in attempts)
+    if type(error).__name__ in _NETWORK_ERROR_NAMES:
+        return True
+    cause = error.__cause__ or error.__context__
+    # 上游把网络错误包成 ParseError 并 from e：看链的下一层，
+    # 但顶层若是登录/内容类（类名不在网络集且有明确语义）不豁免
+    if cause is not None and type(error).__name__ in {"ParseError", "DownloadError", "ParseHubError"}:
+        return _is_pure_network_error(cause, _depth + 1)
+    return False

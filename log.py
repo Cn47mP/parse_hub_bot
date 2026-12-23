@@ -2,6 +2,7 @@ import inspect
 import logging
 import re
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -97,8 +98,10 @@ def setup_logging(debug: bool = False) -> None:
     level = "DEBUG" if debug else "INFO"
     logger.add(sys.stderr, level=level, format=formatter, diagnose=False, backtrace=False)
 
+    log_file = Path(__file__).resolve().parent / "logs" / "bot.log"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
     logger.add(
-        "logs/bot.log",
+        log_file,
         rotation="10 MB",
         retention="14 days",
         level="INFO",

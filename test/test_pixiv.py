@@ -136,7 +136,7 @@ def test_match_pixiv_urls(url: str):
     "url",
     [
         "https://www.pixiv.net/users/12345",
-        "https://www.bilibili.com/video/BV1YuCFzEEvg/",
+        "https://www.bilibili.com/video/BV1111111111/",
         "https://example.com/artworks/100000000",
     ],
 )
