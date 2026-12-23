@@ -115,6 +115,17 @@ def test_permanent_marker_anchored_and_fallback_attempts() -> None:
     mixed = ContentUnavailableFallbackError([retryable_attempt, permanent_attempt])
     assert not is_permanent_failure(mixed)
     assert is_permanent_failure(ContentUnavailableFallbackError([permanent_attempt]))
+    # yt-dlp 死链文案（2026-12-23 坏 playlist 链接 404 仍被队列重试）
+    dead = ParseError(
+        "解析错误: 解析视频信息失败: yt-dlp exited with code 1: "
+        "ERROR: [generic] playlist?cbrd=1: Unable to download webpage: "
+        "HTTP Error 404: Not Found"
+    )
+    assert is_permanent_failure(dead)
+    assert is_permanent_failure(ParseError("ERROR: [youtube] x: Video unavailable"))
+    # 403 机器人验证/429/5xx 不是死链，仍可重试
+    assert not is_permanent_failure(ParseError("HTTP Error 403: Forbidden"))
+    assert not is_permanent_failure(ParseError("HTTP Error 503: Service Unavailable"))
 
 
 def test_entry_cleaning_short_links_blacklist_first_recognizable() -> None:

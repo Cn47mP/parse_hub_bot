@@ -383,8 +383,22 @@ def is_permanent_failure(e: BaseException) -> bool:
     if isinstance(e, DownloadError) and e.status_code in (404, 410):
         return True
     if isinstance(e, ParseError):
-        return _has_deterministic_marker(str(e))
+        return _has_deterministic_marker(str(e)) or _is_dead_link_error(str(e))
     return False
+
+
+# yt-dlp 等外部工具的确定性死链文案：HTTP 404/410、视频已删除/私有。
+# 403（机器人验证）/429/5xx 不在此列——换出口或等一等可能恢复。
+_DEAD_LINK_RE = re.compile(
+    r"HTTP Error (?:404|410)\b"
+    r"|Video unavailable|This video is unavailable|Private video"
+    r"|has been removed|account associated with this video has been terminated",
+    re.IGNORECASE,
+)
+
+
+def _is_dead_link_error(message: str) -> bool:
+    return bool(_DEAD_LINK_RE.search(message))
 
 
 def _is_login_required(e: BaseException) -> bool:
@@ -458,7 +472,7 @@ def _is_retryable(e: BaseException) -> bool:
     if isinstance(e, DownloadError) and e.status_code is not None:
         return e.status_code == 429 or e.status_code >= 500
     if isinstance(e, ParseError):
-        return not _has_deterministic_marker(str(e))
+        return not (_has_deterministic_marker(str(e)) or _is_dead_link_error(str(e)))
     if isinstance(e, (TimeoutError, ConnectionError, OSError)):
         return True
     module = type(e).__module__.split(".")[0]
