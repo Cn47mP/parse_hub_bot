@@ -212,5 +212,5 @@ def test_urlextract_declared_and_docs():
     assert "ALLOWED_USERS" in (root / "README.md").read_text()
     assert "ALLOWED_USERS" in (root / "README.en.md").read_text()
     env_exa = (root / ".env.exa").read_text()
-    assert "空列表=无人可用" in env_exa
-    assert "空列表=不限制" not in env_exa
+    assert "注释或删除该行即不启用白名单" in env_exa
+    assert "ALLOWED_USERS_OVERRIDE" not in env_exa

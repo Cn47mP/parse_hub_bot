@@ -56,6 +56,11 @@ class Bot(Client):
     async def start(self, *args: Any, **kwargs: Any) -> "Bot":
         self.init_watchdog()
 
+        if self.cfg.allowed_users:
+            logger.info(f"白名单已启用: {len(self.cfg.allowed_users)} 人（管理员默认放行）")
+        else:
+            logger.info("未配置白名单: 不限制用户")
+
         logger.info("初始化数据库...")
         await init_db()
         logger.success("数据库初始化完成")

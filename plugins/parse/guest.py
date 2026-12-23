@@ -67,12 +67,14 @@ async def call_guest_parse(cli: Client, message: Message) -> None:
         return
     from_user_id = message.from_user.id if message.from_user else None
     # 白名单：非白名单用户直接忽略（统一入口 core.auth.is_allowed_user；
-    # 空名单默认无人可用，见 core/auth.py）。无 from_user 传 None
-    # 一律拒绝——此前转 0 会绕过 None 拒绝（0 若在名单里还会误放行）。
+    # 未配置白名单时不限制，见 core/auth.py）。
     if not is_allowed_user(from_user_id):
         logger.info(f"guest 非白名单用户忽略: from_user={from_user_id}")
         return
-    assert from_user_id is not None
+    if from_user_id is None:
+        # guest 后续需按用户读取语言与设置，无 from_user 无法继续。
+        logger.info("guest 无 from_user，忽略")
+        return
     from_user = from_user_id
     async with get_session() as session:
         lang = await UserService(session).get_lang(from_user)

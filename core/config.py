@@ -1,4 +1,3 @@
-import os
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -56,7 +55,8 @@ class BotSettings(BaseSettings):
     language: str = Field(default="zh-hans")
     admin_ids: Annotated[list[int], NoDecode] = Field(default=[], description="Bot 管理员 ID, 逗号分隔")
     # 白名单完全由 .env 的 ALLOWED_USERS 提供；代码不内置任何用户 ID。
-    # ALLOWED_USERS_OVERRIDE=true 时为空列表 = 不限制；默认空列表 = 无人可用（需显式配置）。
+    # 没有生效的配置行（注释掉或不存在）= 没有配置白名单，不作限制；
+    # 配置行生效且填有 ID = 白名单成立。关闭白名单即注释或删除该行。
     allowed_users: Annotated[list[int], NoDecode] = Field(
         default=[],
         description="白名单用户 ID, 逗号分隔; 完全来自 .env",
@@ -145,32 +145,21 @@ class BotSettings(BaseSettings):
 
     @field_validator("allowed_users", mode="before")
     @classmethod
-    def allowed_users_merge(cls, v):
-        """白名单完全来自 .env 的 ALLOWED_USERS，代码默认值为空。
+    def allowed_users_init(cls, v: str | list[int] | tuple[int, ...] | set[int] | None) -> list[int]:
+        """解析白名单：缺失/空值为空列表（即未配置白名单）。
 
-        ALLOWED_USERS_OVERRIDE=true 时为空列表 = 不限制。
+        非法条目直接报错（与 admin_ids 一致）：静默丢弃会让拼写错误
+        的白名单悄悄少一个人，排查时还以为配置生效了。重复 ID 去重。
         """
-        builtin = BotSettings.model_fields["allowed_users"].default or []
-        builtin = [int(i) for i in builtin]
-
-        raw = os.environ.get("ALLOWED_USERS", "")
         if v is None:
-            raw = raw if raw else ""
+            items: list[object] = []
         elif isinstance(v, str):
-            raw = v
-        elif isinstance(v, (list, tuple, set)):
-            raw = ",".join(str(i).strip() for i in v)
+            items = [i.strip() for i in v.split(",") if i.strip()]
         else:
-            raw = str(v)
-
-        items = [i.strip() for i in raw.split(",") if i.strip()]
-        if os.environ.get("ALLOWED_USERS_OVERRIDE", "").strip().lower() in ("1", "true", "yes", "on"):
-            return items
-        # 非法条目直接报错（与 admin_ids 一致）：静默丢弃会让拼写错误
-        # 的白名单悄悄少一个人，排查时还以为配置生效了。
+            items = list(v)
         out: list[int] = []
-        for i in builtin + items:
-            n = int(i)
+        for i in items:
+            n = int(i)  # type: ignore[arg-type]
             if n not in out:
                 out.append(n)
         return out
@@ -229,6 +218,6 @@ bs = BotSettings()  # type: ignore[call-arg]
 ws = WatchdogSettings()
 
 # 白名单完全来自 .env 的 ALLOWED_USERS，代码中不含任何用户 ID。
-# 改白名单只需编辑 .env 的 ALLOWED_USERS 并重启服务，无需改代码。
-# ALLOWED_USERS_OVERRIDE=true 时空列表 = 不限制。
+# 改白名单只需编辑 .env 的 ALLOWED_USERS 并重启服务，无需改代码；
+# 注释或删除该行即关闭白名单（不作限制）。
 ALLOWED_PARSE_USERS: list[int] = list(bs.allowed_users)

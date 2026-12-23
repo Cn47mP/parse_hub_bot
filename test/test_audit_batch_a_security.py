@@ -437,7 +437,6 @@ def _settings(**kwargs: Any) -> BotSettings:
 
 def test_allowed_users_illegal_entry_errors_like_admin_ids(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ALLOWED_USERS", raising=False)
-    monkeypatch.delenv("ALLOWED_USERS_OVERRIDE", raising=False)
     with pytest.raises(ValidationError):
         _settings(allowed_users="111,abc,222")
     with pytest.raises(ValidationError):
