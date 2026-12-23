@@ -38,6 +38,11 @@ class _CoalescedReporter:
     _pending: tuple[str, dict[str, Any]] | None = None
     _worker: asyncio.Task[None] | None = None
     _closed: bool = False
+    # 固定后缀（如 HDR 开关提示）：跟随每条状态消息，进度编辑不覆盖
+    _status_suffix: str = ""
+
+    def set_status_suffix(self, suffix: str) -> None:
+        self._status_suffix = suffix
 
     def _schedule(self, text: str, kwargs: dict[str, Any]) -> None:
         if self._closed:
@@ -109,7 +114,7 @@ class MessageStatusReporter(_CoalescedReporter, StatusReporter):
     async def report(self, text: str) -> None:
         if self._config.noprogress:
             return
-        self._schedule(format_label(text), {})
+        self._schedule(format_label(text) + self._status_suffix, {})
 
     async def report_error(self, stage: str, error: Exception) -> None:
         await self._flush_stop()
@@ -189,7 +194,7 @@ class InlineStatusReporter(_CoalescedReporter, StatusReporter):
         return self._mid
 
     async def report(self, text: str) -> None:
-        text = format_label(text)
+        text = format_label(text) + self._status_suffix
         full = f"{self._caption}\n{text}" if self._caption else text
         if full == self._last_text:
             return

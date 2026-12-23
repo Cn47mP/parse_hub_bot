@@ -33,6 +33,9 @@ class ForkYtbVideoParseResult(YtbVideoParseResult):
     # 解析阶段由 ForkYtbParse 写入：下载发生在解析上下文之外，
     # ContextVar 那时已撤，不能在 cli_args 里现读。
     hdr_passthrough: bool = False
+    # 格式清单里所有视频档都是 HDR（无 SDR 可选）：pipeline 据此
+    # 在 HDR 开关关时给「下载中」状态消息加提示。
+    hdr_only: bool = False
 
     @property
     def cli_args(self) -> list[str]:
@@ -73,4 +76,17 @@ class ForkYtbParse(YtbParse, register=False):
     async def _do_parse(self, raw_url: str) -> ForkYtbVideoParseResult:
         result = await super()._do_parse(raw_url)
         result.hdr_passthrough = hdr_passthrough_enabled()
+        result.hdr_only = _formats_hdr_only(getattr(result.dl, "info_json", None))
         return result
+
+
+def _formats_hdr_only(info_json: Any) -> bool:
+    """yt-dlp 格式清单里视频档是否全是 HDR（dynamic_range 非 SDR）。"""
+    if not isinstance(info_json, dict):
+        return False
+    ranges = [
+        str(f.get("dynamic_range") or "SDR")
+        for f in info_json.get("formats") or []
+        if isinstance(f, dict) and f.get("vcodec") not in (None, "none")
+    ]
+    return bool(ranges) and all(r != "SDR" for r in ranges)

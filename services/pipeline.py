@@ -36,10 +36,24 @@ from services.lanes import Lane, classify_lane, lanes, url_parse_priority
 from services.media import ProcessedMedia, is_tiny_non_media, process_media_files, process_slideshow_only
 from services.media import progress as fmt_progress
 from utils.helpers import to_list
+from utils.media_probe import probe_file
+from utils.media_video import is_hdr_video
 from utils.retry import extract_retry_after, is_retryable_error, retry_async
 from utils.url_safety import is_public_http_url
 
 logger = logger.bind(name="Pipeline")
+
+# HDR 开关关、源视频只有 HDR（或下载后才探测到 HDR）时的状态提示。
+# 不写「转码为 SDR」：现行转码不做色调映射，准确说法是 HDR 效果丢失。
+# 写 /jxjx 是因为普通重发会被已完成跳过拦住。
+HDR_ONLY_NOTICE = (
+    "\n\n源视频仅有 HDR 版本，「HDR 视频支持」未开启，"
+    "本次转码后 HDR 效果会丢失。如需保留，请在 /cfg 开启后使用 /jxjx 重新解析。"
+)
+HDR_DETECTED_NOTICE = (
+    "\n\n检测到 HDR 视频，「HDR 视频支持」未开启，"
+    "本次转码后 HDR 效果会丢失。如需保留，请在 /cfg 开启后使用 /jxjx 重新解析。"
+)
 
 # 各步总超时（审计第三批 #20）：解析/媒体处理此前无超时，平台挂死
 # 或 ffmpeg 挂住能把请求无限期吊住。媒体处理含转码（上限 3h），
@@ -289,6 +303,8 @@ _inflight: dict[str, _InflightEntry] = {}
 class StatusReporter(Protocol):
     """抽象状态通知，由调用方实现"""
 
+    def set_status_suffix(self, suffix: str) -> None: ...
+
     async def report(self, text: str) -> None: ...
 
     async def report_error(self, stage: str, error: Exception) -> None: ...
@@ -507,6 +523,7 @@ class ParsePipeline:
         self._lane: Lane | None = None  # 已占用的处理道
         self._backlog_held = False  # 已占下载存量名额（进道后释放）
         self._staging_dirs: list[Path] = []  # 下载 staging 目录，cleanup 时清
+        self._hdr_notice_shown = False
 
     def __enter__(self) -> "ParsePipeline":
         return self
@@ -622,6 +639,49 @@ class ParsePipeline:
             lanes.release_backlog()
             self._backlog_held = False
 
+    def _set_hdr_notice(self, notice: str) -> None:
+        """HDR 开关关时给状态消息挂固定提示后缀（只挂一次）。
+
+        后缀跟随每条状态/进度编辑，下载进度刷新不会把它覆盖掉。
+        """
+        if self._hdr_passthrough or self._hdr_notice_shown:
+            return
+        self._hdr_notice_shown = True
+        setter = getattr(self._reporter, "set_status_suffix", None)
+        if callable(setter):
+            setter(self._t(notice))
+        logger.info("HDR 开关未开启，状态消息已添加 HDR 提示")
+
+    async def _maybe_hdr_notice_after_download(self, download_result: DownloadResult) -> None:
+        """单 URL 平台解析时不知道是不是 HDR：下载后探测兜底提示。
+
+        raw/zip 不转码、超阈值跳过转码直发原文件时 HDR 还在，不提示。
+        """
+        if self._hdr_passthrough or self._hdr_notice_shown or self._skip_media_processing:
+            return
+        if not bs.autoplay_safe_transcode:
+            return
+        for media_file in to_list(download_result.media):
+            paths = [getattr(media_file, "path", None)]
+            if getattr(media_file, "video_path", None):
+                paths.append(media_file.video_path)
+            for raw_path in paths:
+                if not raw_path:
+                    continue
+                path = Path(raw_path)
+                try:
+                    if path.stat().st_size > bs.autoplay_skip_transcode_max_size:
+                        continue
+                    probe = await probe_file(path)
+                except Exception:
+                    continue
+                if not probe.has_video or not is_hdr_video(probe):
+                    continue
+                if (probe.duration or 0) > bs.autoplay_skip_transcode_max_duration:
+                    continue
+                self._set_hdr_notice(HDR_DETECTED_NOTICE)
+                return
+
     async def run(self) -> PipelineResult | None:
         """执行流水线，返回 PipelineResult 或 None（失败时已通知）"""
         if self._singleflight:
@@ -690,6 +750,10 @@ class ParsePipeline:
         source_parse_result = parse_result
         parse_result = self._maybe_convert_slideshow(parse_result)
         parse_result = self._maybe_convert_twitter_live_photos(parse_result)
+        # 解析器已知源视频只有 HDR（如 YouTube 格式全是 HDR 档）：
+        # 下载开始前就把提示挂上，「下载中」消息里能看到。
+        if getattr(parse_result, "hdr_only", False):
+            self._set_hdr_notice(HDR_ONLY_NOTICE)
 
         if self._should_skip_download(parse_result):
             logger.info(f"分段耗时: 解析={t_parse:.2f}s (跳过下载)")
@@ -1041,6 +1105,7 @@ class ParsePipeline:
         self._release_backlog()  # 已进道，存量名额让给下一个下载
         logger.debug(f"进入{lane.value}道: url={self._url}")
 
+        await self._maybe_hdr_notice_after_download(download_result)
         await self._reporter.report(self._t("处 理 中..."))
         if self._skip_media_processing:
             # raw/zip 不走媒体处理，≤1KB 非媒体（死链错误响应）

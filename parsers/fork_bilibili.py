@@ -81,11 +81,13 @@ logger = logger.bind(name="ForkBili")
 DASH_MAX_QN = 80
 # 只用 AVC 视频轨：Telegram 不二压，HEV/AV1 在部分老设备上直接不展示。
 _DASH_VIDEO_CODEC_PREFIX = "avc1"
-# HDR 档 id：125 HDR 真彩 / 126 杜比视界（HEVC Main10）。playurl
-# fnval=4048 已含 HDR 位，清单里本来就有这两档，只是默认选流过滤掉；
-# /cfg「HDR 视频直通」开时优先选它们（免费 HDR 视频非大会员也能拿到，
+# HDR 档 id：125 HDR 真彩（HEVC Main10）。126 杜比视界不取：
+# bot 没有保留 DV 的转码（重编码丢 RPU），直通合并后的 DV 信令
+# 也未验证，用户决定先不做 DV（2026-12-23）。playurl fnval=4048
+# 已含 HDR 位，清单里本来就有 125，只是默认选流过滤掉；
+# /cfg「HDR 视频支持」开时优先选它（免费 HDR 视频非大会员也能拿到，
 # 大会员档则取决于 SESSDATA 账号权益，拿不到自动回退 AVC 逻辑）。
-_HDR_STREAM_IDS = {125, 126}
+_HDR_STREAM_IDS = {125}
 
 # 本任务是否开启 HDR 支持：解析段与下载段都要注入，选流时读。
 # B 站在解析段选流，YouTube 的 yt-dlp 选流参数在下载段才求值；
@@ -457,8 +459,9 @@ def select_dash_pair(
     不优先于 AAC），再比 id/bandwidth。主地址不可达但备用可达
     的流提升备用后参与。结构异常的流元素直接过滤。
 
-    prefer_hdr（/cfg「HDR 视频直通」开）：清单里有 HDR 档
-    （id 125/126）就优先选它，音轨规则不变；没有则回退 AVC 逻辑。
+    prefer_hdr（/cfg「HDR 视频支持」开）：清单里有 HDR 档
+    （id 125，不取 126 杜比视界）就优先选它，音轨规则不变；
+    没有则回退 AVC 逻辑。
     """
     if prefer_hdr:
         hdr_videos = []

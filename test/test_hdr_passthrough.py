@@ -319,3 +319,119 @@ def test_youtube_hdr_flag_survives_parse_context() -> None:
     result = ForkYtbVideoParseResult.__new__(ForkYtbVideoParseResult)
     result.hdr_passthrough = True
     assert "dynamic_range=HDR10" in result.cli_args[result.cli_args.index("-f") + 1]
+
+
+def test_bilibili_select_never_picks_dolby_vision_126() -> None:
+    # 用户决定不做 DV：126 不取，有 125 选 125，只有 126 回退 AVC
+    from parsers.fork_bilibili import select_dash_pair
+
+    audios = [{"id": 30280, "codecs": "mp4a.40.2", "mimeType": "audio/mp4",
+               "baseUrl": "https://x/a.m4a", "bandwidth": 100}]
+    videos = [
+        _dash_stream(126, "dvh1.08.06", "https://x/dv.m4s"),
+        _dash_stream(125, "hev1.2.4.L156.90", "https://x/hdr.m4s"),
+        _dash_stream(80, "avc1.640032", "https://x/avc.m4s"),
+    ]
+    sizes = dict.fromkeys(
+        ("https://x/dv.m4s", "https://x/hdr.m4s", "https://x/avc.m4s", "https://x/a.m4a"), 10
+    )
+    pair = select_dash_pair(videos, audios, sizes, prefer_hdr=True)
+    assert pair is not None and pair[0]["id"] == 125
+
+    pair = select_dash_pair([videos[0], videos[2]], audios, sizes, prefer_hdr=True)
+    assert pair is not None and pair[0]["id"] == 80
+
+
+def test_youtube_formats_hdr_only_detection() -> None:
+    from parsers.fork_youtube import _formats_hdr_only
+
+    hdr = {"formats": [
+        {"vcodec": "av01.0.09M.10", "dynamic_range": "HDR10"},
+        {"vcodec": "none", "dynamic_range": "SDR"},
+    ]}
+    assert _formats_hdr_only(hdr) is True
+    mixed = {"formats": [
+        {"vcodec": "av01.0.09M.10", "dynamic_range": "HDR10"},
+        {"vcodec": "avc1.640028", "dynamic_range": "SDR"},
+    ]}
+    assert _formats_hdr_only(mixed) is False
+    assert _formats_hdr_only(None) is False
+    assert _formats_hdr_only({"formats": []}) is False
+
+
+def test_status_reporter_suffix_survives_progress() -> None:
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from plugins.parse.reporters import MessageStatusReporter
+
+    sent: list[str] = []
+    reporter = MessageStatusReporter(
+        cast(Any, SimpleNamespace()),
+        cast(Any, SimpleNamespace()),
+        t=cast(Any, lambda s: s),
+        config=cast(Any, SimpleNamespace(noprogress=False)),
+    )
+
+    async def fake_edit(text: str, **kwargs: Any) -> None:
+        sent.append(text)
+
+    reporter._edit_text = fake_edit  # type: ignore[method-assign]
+    reporter.set_status_suffix("\n\nHDR 提示")
+
+    async def main() -> None:
+        await reporter.report("下 载 中...")
+        await asyncio.sleep(0.05)
+        await reporter.report("下载中 50%")
+        await asyncio.sleep(0.05)
+        await reporter.dismiss()
+
+    asyncio.run(main())
+    assert sent and all(t.endswith("HDR 提示") for t in sent)
+
+
+def test_pipeline_hdr_notice_after_download(tmp_path, monkeypatch) -> None:
+    # 单 URL 平台下载后探测到 HDR + 开关关 → 状态后缀挂提示；
+    # 开关开则不挂。
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    import services.pipeline as pipeline_mod
+    from services.pipeline import HDR_DETECTED_NOTICE, ParsePipeline
+    from utils.media_probe import ProbeResult
+
+    async def fake_probe(path):
+        return ProbeResult(
+            format_name="mov,mp4", has_video=True, duration=10.0,
+            video_codec="hevc", video_color_primaries="bt2020",
+            video_color_transfer="smpte2084",
+        )
+
+    monkeypatch.setattr(pipeline_mod, "probe_file", fake_probe)
+    media = tmp_path / "v.mp4"
+    media.write_bytes(b"v" * 2048)
+    download = SimpleNamespace(media=[SimpleNamespace(path=media)])
+
+    for hdr_on, expected in ((False, HDR_DETECTED_NOTICE), (True, None)):
+        suffixes: list[str] = []
+
+        class _Reporter:
+            def set_status_suffix(self, suffix: str) -> None:
+                suffixes.append(suffix)
+
+            async def report(self, text: str) -> None:
+                pass
+
+            async def report_error(self, stage: str, error: Exception) -> None:
+                pass
+
+            async def dismiss(self) -> None:
+                pass
+
+        pipe = ParsePipeline(
+            "https://example.com/1", "https://example.com/1",
+            cast(Any, _Reporter()), singleflight=False,
+            hdr_passthrough=hdr_on, t=lambda s: s,
+        )
+        asyncio.run(pipe._maybe_hdr_notice_after_download(cast(Any, download)))
+        assert suffixes == ([expected] if expected else [])
