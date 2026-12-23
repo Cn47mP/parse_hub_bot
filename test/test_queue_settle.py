@@ -113,7 +113,7 @@ def test_msg8213_tail_skipped_counted_as_done() -> None:
     assert enqueued == 9
     assert q._message_done.get("1001:8213") == set(urls[9:])
     asyncio.run(_complete_all(q, _enqueued_reqs(q, reqs)))
-    assert msg.delete_calls == 1
+    assert msg.delete_calls == 0  # 含跳过链接, 保留供 /jxjx
     assert persist_calls == [("1001:8213", set(urls))]
 
 
@@ -131,7 +131,7 @@ def test_head_skipped_counted_as_done() -> None:
     assert enqueued == 9
     assert q._message_done.get("1001:8214") == set(urls[:5])
     asyncio.run(_complete_all(q, _enqueued_reqs(q, reqs)))
-    assert msg.delete_calls == 1
+    assert msg.delete_calls == 0  # 含跳过链接, 保留供 /jxjx
 
 
 def test_all_skipped_message_settles_once() -> None:
@@ -146,7 +146,7 @@ def test_all_skipped_message_settles_once() -> None:
     enqueued = asyncio.run(q.submit(reqs))
 
     assert enqueued == 0
-    assert msg.delete_calls == 1
+    assert msg.delete_calls == 0  # 全跳过, 保留供 /jxjx
     assert persist_calls == [("1001:8215", set(urls))]
 
 
@@ -197,7 +197,7 @@ def test_duplicate_in_queue_counts_as_done() -> None:
     assert enqueued == 1
     assert q._message_done.get("1001:8218") == {url}
     asyncio.run(_complete_all(q, _enqueued_reqs(q, reqs)))
-    assert msg.delete_calls == 1
+    assert msg.delete_calls == 1  # 排队中重复不保留, 正常删除
 
 
 def test_skip_is_per_user() -> None:
@@ -243,7 +243,7 @@ def test_single_done_link_skipped() -> None:
     enqueued = asyncio.run(q.submit([_req(msg, url)]))
 
     assert enqueued == 0
-    assert msg.delete_calls == 1
+    assert msg.delete_calls == 0  # 跳过, 保留供 /jxjx
 
 
 def test_single_done_link_bypass_cache_not_skipped() -> None:
@@ -273,7 +273,7 @@ def test_done_skip_ignores_xsec_token() -> None:
     enqueued = asyncio.run(q.submit([_req(msg, new_url)]))
 
     assert enqueued == 0
-    assert msg.delete_calls == 1
+    assert msg.delete_calls == 0  # 跳过, 保留供 /jxjx
 
 
 def test_queue_notice_deleted_after_settle() -> None:
@@ -292,8 +292,8 @@ def test_queue_notice_deleted_after_settle() -> None:
     assert msg.delete_calls == 1
 
 
-def test_queue_notice_registered_after_settle_deleted_immediately() -> None:
-    """全跳过/缓存秒完成时结算先于提示登记，登记即删。"""
+def test_queue_notice_all_skipped_kept_for_jxjx() -> None:
+    """全跳过时原消息与提示都保留，用户靠它们用 /jxjx（2026-12-23）。"""
     q = _queue()
     _no_persist(q)
     msg = FakeMsg(msg_id=8232)
@@ -303,4 +303,22 @@ def test_queue_notice_registered_after_settle_deleted_immediately() -> None:
 
     assert asyncio.run(q.submit([_req(msg, url)])) == 0
     asyncio.run(q.register_notice(msg, notice))
-    assert notice.delete_calls == 1
+    assert notice.delete_calls == 0
+    assert msg.delete_calls == 0
+
+
+def test_queue_partial_skip_keeps_message_and_notice() -> None:
+    """部分跳过：其余链接正常完成，但原消息与提示保留供 /jxjx。"""
+    q = _queue()
+    _no_persist(q)
+    msg = FakeMsg(msg_id=8234)
+    notice = FakeMsg(msg_id=8235)
+    urls = _urls(2)
+    q._done_urls = {dedupe_key(_req(msg, urls[0]))}
+    reqs = [_req(msg, u) for u in urls]
+
+    assert asyncio.run(q.submit(reqs)) == 1
+    asyncio.run(q.register_notice(msg, notice))
+    asyncio.run(_complete_all(q, _enqueued_reqs(q, reqs)))
+    assert notice.delete_calls == 0
+    assert msg.delete_calls == 0

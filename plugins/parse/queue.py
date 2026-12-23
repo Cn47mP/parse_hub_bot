@@ -120,6 +120,9 @@ class ParseQueue:
         self._notice_msgs: dict[str, object] = {}
         # 已结算的消息（提示消息可能在结算后才登记，如全跳过/缓存秒完成）
         self._message_settled: set[str] = set()
+        # 本批有已完成链接被跳过的消息：原消息与队列提示
+        # 都保留，用户要靠它们用 /jxjx 强制重解析（2026-12-23 用户指出）
+        self._message_keep: set[str] = set()
 
     @property
     def worker_count(self) -> int:
@@ -183,6 +186,7 @@ class ParseQueue:
         self._message_decided.clear()
         self._notice_msgs.clear()
         self._message_settled.clear()
+        self._message_keep.clear()
         logger.info("解析队列已停止")
 
     async def submit(self, requests: list[ParseRequest]) -> int:
@@ -227,9 +231,12 @@ class ParseQueue:
             if not req.bypass_cache and _done_key(dkey) in self._done_urls:
                 skipped += 1
                 msg_presettled.setdefault(key, []).append(req.url)
+                if key:
+                    self._message_keep.add(key)
                 continue
             # 队列内去重: 同一用户的同一 URL 已在待处理队列中(无论单条还是批量)一律不再入队。
             if dkey in self._pending_urls:
+                # 排队中重复不保留：原任务本来就会送达，不需要 /jxjx
                 skipped_dup += 1
                 msg_presettled.setdefault(key, []).append(req.url)
                 continue
@@ -297,6 +304,12 @@ class ParseQueue:
         key = message_batch_key(msg)
         if not key or notice is None:
             return
+        if key in self._message_keep:
+            # 有跳过链接：提示保留给 /jxjx，不登记删除；结算后登记的
+            # 在这里消费掉 keep 标记，结算前登记的等结算时再消费
+            if key in self._message_settled:
+                self._message_keep.discard(key)
+            return
         if key in self._message_settled:
             await self._delete_notice_msg(notice)
             return
@@ -312,7 +325,7 @@ class ParseQueue:
     async def _settle_notice(self, key: str) -> None:
         self._message_settled.add(key)
         notice = self._notice_msgs.pop(key, None)
-        if notice is not None:
+        if notice is not None and key not in self._message_keep:
             await self._delete_notice_msg(notice)
 
     async def _settle_message(self, req: ParseRequest, *, succeeded: bool) -> None:
@@ -367,7 +380,12 @@ class ParseQueue:
             self._message_done.pop(key, None)
             await self._settle_notice(key)
             return
-        if req.delete_share_url_msg and await self._delete_share_message(req, log_extra=f", 链接数={len(urls)}"):
+        if key in self._message_keep:
+            logger.info(
+                f"消息含跳过链接, 保留原消息与队列提示供 /jxjx: "
+                f"chat_id={req.chat_id}, msg_id={req.msg.id}"
+            )
+        elif req.delete_share_url_msg and await self._delete_share_message(req, log_extra=f", 链接数={len(urls)}"):
             self._message_decided.add(path)
         self._message_done.pop(key, None)
         await self._settle_notice(key)
