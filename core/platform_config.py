@@ -30,6 +30,18 @@ PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
 # pixiv 是 fork 新增平台，不在上游 Platform 枚举里，但平台配置
 # （cookie/代理）同样按 id 索引，导入校验必须认它。
 KNOWN_PLATFORM_IDS = frozenset({p.id for p in PPlatform} | {"pixiv"})
+# 没配任何代理时默认走 WARP（复用 PIXIV_PROXY 出口）的平台：
+# twitter 的 video.twimg.com/pbs.twimg.com 没有 AAAA 记录，生产机
+# IPv6-only 只能走 DNS64/NAT64 合成地址，2026-12-23 实测下载
+# 1-5KB/s 滴速、封面超时；同一文件走 WARP 4.6-5.8MB/s。
+# 平台级/全局代理配置优先，disable_*_proxy 可强制直连。
+WARP_DEFAULT_PLATFORMS = frozenset({"twitter"})
+
+
+def _warp_default_proxy(platform_id: str) -> str | None:
+    if platform_id in WARP_DEFAULT_PLATFORMS:
+        return bs.pixiv_proxy or None
+    return None
 _TOP_LEVEL_KEYS = frozenset({"default_parser_proxies", "default_downloader_proxies", "platforms"})
 
 
@@ -359,7 +371,7 @@ class PlatformsConfig(BaseModel):
             return None
         if self.default_parser_proxies:
             return str(random.choice(self.default_parser_proxies))
-        return None
+        return _warp_default_proxy(platform_id)
 
     def roll_downloader_proxy(self, platform_id: str) -> str | None:
         if not (pc := self.get(platform_id)):
@@ -373,7 +385,7 @@ class PlatformsConfig(BaseModel):
             return None
         if self.default_downloader_proxies:
             return str(random.choice(self.default_downloader_proxies))
-        return None
+        return _warp_default_proxy(platform_id)
 
 
 pl_cfg = PlatformsConfig.load_config(PLATFORM_CONFIG_FILE)

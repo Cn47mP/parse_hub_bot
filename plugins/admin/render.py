@@ -25,7 +25,7 @@ from pyrogram.types import (
 )
 
 from core import PlatformsConfig, pl_cfg
-from core.platform_config import Platform, url_str
+from core.platform_config import WARP_DEFAULT_PLATFORMS, Platform, url_str
 from plugins.helpers import _r
 from services import CookieAlert, cookie_health
 from utils.helpers import mask_secret
@@ -135,7 +135,11 @@ def _route_label(_t: PreLocaleSelector, pid: str, kind: str) -> str:
         return str(_t("直连"))
     if own := get_proxies(pl_cfg, pid, kind):
         return f"{_t('专用')}·{len(own)}"
-    return str(_t("全局") if get_proxies(pl_cfg, GLOBAL, kind) else _t("直连"))
+    if get_proxies(pl_cfg, GLOBAL, kind):
+        return str(_t("全局"))
+    if pid in WARP_DEFAULT_PLATFORMS:
+        return "WARP"
+    return str(_t("直连"))
 
 
 def _ago(_t: PreLocaleSelector, ts: float) -> str:

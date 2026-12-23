@@ -15,7 +15,7 @@ from utils.media_probe import cached_probe, probe_file
 from utils.media_processing_unit import MediaProcessingUnit
 from utils.media_transcode_runner import TranscodeLimiter, set_default_limiter
 from utils.media_video import VideoProcessor
-from utils.url_safety import stream_public_get
+from utils.url_safety import host_matches_suffixes, stream_public_get
 
 # 转码槽位与分道队列分开限流：固定 1 槽（§15.12，视频道并发 2、转码 1，
 # 图片道与转码完全独立）。进程内所有 MediaProcessingUnit 共用这一个 limiter，
@@ -81,6 +81,12 @@ def make_thumb(
         return None
 
 
+def is_twimg_url(url: str) -> bool:
+    """X/Twitter 媒体 CDN：无 AAAA，生产机直连走 NAT64 滴速/超时，
+    缩略图与封面同样默认走 WARP（与平台代理默认一致）。"""
+    return host_matches_suffixes(url, ("twimg.com",))
+
+
 async def fetch_thumb(
     url: str,
     out_path: str | Path,
@@ -104,7 +110,10 @@ async def fetch_thumb(
                     if len(content) > MAX_THUMB_BYTES:
                         raise ValueError("thumb 响应超过大小上限")
         else:
-            async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as own_client:
+            proxy = (bs.pixiv_proxy or None) if is_twimg_url(url) else None
+            async with httpx.AsyncClient(
+                timeout=15, follow_redirects=False, trust_env=False, proxy=proxy
+            ) as own_client:
                 async with stream_public_get(own_client, url) as resp:
                     resp.raise_for_status()
                     async for chunk in resp.aiter_bytes(64 * 1024):

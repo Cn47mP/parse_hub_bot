@@ -13,7 +13,7 @@ import httpx
 from parsehub.types import AnyMediaRef
 
 from log import logger
-from services.media import ProcessedMedia, fetch_thumb, make_thumb
+from services.media import ProcessedMedia, fetch_thumb, is_twimg_url, make_thumb
 
 logger = logger.bind(name="Covers")
 
@@ -70,7 +70,10 @@ async def prefetch_covers(
 
         async def fetch_one(idx: int, url: str, aspect: float | None) -> str | None:
             async with semaphore:
-                return await fetch_thumb(url, tmpdir / f"_cover_{idx}.jpg", aspect=aspect, client=client)
+                # twimg 无 AAAA、直连 NAT64 滴速：不复用直连共享客户端，
+                # 让 fetch_thumb 自建走 WARP 的客户端。
+                shared = None if is_twimg_url(url) else client
+                return await fetch_thumb(url, tmpdir / f"_cover_{idx}.jpg", aspect=aspect, client=shared)
 
         tasks = [asyncio.create_task(fetch_one(idx, url, aspect)) for idx, url, aspect in jobs]
         done, pending = await asyncio.wait(tasks, timeout=COVER_TOTAL_DEADLINE)
