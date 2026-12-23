@@ -565,10 +565,26 @@ def replace_url(platform: Platform | None, v: str) -> str:
     return v
 
 
+def is_decorative_image_file(path: object) -> bool:
+    """本地图片文件是否小图标/分隔图（文章配图相册过滤用）。
+
+    读不到尺寸（非图片/文件缺失）一律保留，不误删正文配图。
+    """
+    from PIL import Image
+
+    try:
+        with Image.open(path) as img:  # type: ignore[arg-type]
+            return _is_decorative_image(*img.size)
+    except Exception:
+        return False
+
+
 async def create_richtext_telegraph(cli: Client, parse_result: RichTextParseResult) -> str:
     """将富文本解析结果转换为 Telegraph 页面，返回页面 URL"""
     logger.debug(f"富文本转 Telegraph: platform={parse_result.platform}, md_len={len(parse_result.markdown_content)}")
-    md = replace_url(parse_result.platform, parse_result.markdown_content)
+    # 与 TG 富文本路径一致：小图标/分隔图不进 Telegraph 页面
+    filtered = await filter_rich_markdown_images(parse_result.markdown_content)
+    md = replace_url(parse_result.platform, filtered)
     html = clean_article_html(markdown(md))
     return await create_telegraph_page(html, cli, parse_result)
 

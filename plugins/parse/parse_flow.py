@@ -37,6 +37,7 @@ from plugins.helpers import (
     escape_caption_title,
     filter_rich_markdown_images,
     format_label,
+    is_decorative_image_file,
     split_text_chunks,
 )
 from plugins.parse.cache import split_article_text
@@ -425,12 +426,26 @@ async def handle_article_plain(
     """
     title = (parse_result.title or "").strip()
     caption = f"**{escape_caption_title(title)}**" if title and not req.config.hide_title else ""
+    # 与富文本/Telegraph 路径一致：小图标/分隔图不进配图相册。
+    # processed 与 media refs 按下标对齐（封面取用），必须同步过滤。
+    processed_list = result.processed_list
+    media_refs = to_list(parse_result.media)
+    keep = [
+        not is_decorative_image_file(getattr(getattr(p, "source", None), "path", None))
+        for p in processed_list
+    ]
+    if not all(keep):
+        logger.info(f"文章配图过滤小图标/分隔图 {keep.count(False)} 张（共 {len(keep)} 张）")
+        processed_list = [p for p, k in zip(processed_list, keep, strict=True) if k]
+        if len(media_refs) == len(keep):
+            parse_result = copy.copy(parse_result)
+            parse_result.media = [r for r, k in zip(media_refs, keep, strict=True) if k]
     media_cache_entry = None
-    if result.processed_list:
+    if processed_list:
         await reporter.report(req.t_("上 传 中..."))
         try:
             media_cache_entry = await send_media(
-                sender, parse_result, result.processed_list, caption, _t=req.t_
+                sender, parse_result, processed_list, caption, _t=req.t_
             )
         except PartialSendError as e:
             return await _report_partial(reporter, req, e)
@@ -446,16 +461,16 @@ async def handle_article_plain(
         for chunk in _split_article_text(text):
             await sender.text_no_preview(chunk)
             sent_chunks += 1
-        if not result.processed_list and not text:
+        if not processed_list and not text:
             await sender.text_no_preview(caption or raw_url)
     except Exception as e:
-        if result.processed_list or sent_chunks:
+        if processed_list or sent_chunks:
             # 配图/部分文本已发：不整任务重试重复，通知缺失
             return await _report_partial(
                 reporter, req,
                 PartialSendError(
                     f"文章部分发送后失败: {e}",
-                    sent_count=sent_chunks + (1 if result.processed_list else 0),
+                    sent_count=sent_chunks + (1 if processed_list else 0),
                 ),
             )
         await reporter.report_error(req.t_("上传"), e)
