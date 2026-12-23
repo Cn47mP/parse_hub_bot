@@ -668,12 +668,35 @@ async def _try_dash_select(
         return None
 
 
+def _cdn_host_rank(url: str) -> int:
+    """CDN 节点直连优先级（越小越先下）。
+
+    生产机 IPv6-only：Akamai/Cloudflare 海外节点有真实 AAAA 直连快
+    （2026-12-23 实测 akamaized 1.22MB/s）；mirrorcosov 等 ov 镜像
+    的 AAAA 是 NAT64 合成地址，直连 0.03MB/s 还会被下载看门狗掐。
+    主/备地址每次 playurl 还会互换，必须按 host 重排不能信顺序。
+    """
+    host = (urlparse(url).hostname or "").lower()
+    if host.endswith(".akamaized.net"):
+        return 0
+    if "mirrorcf" in host:
+        return 1
+    if "tf-all" in host:
+        return 2
+    if "ov" in host.split(".")[0]:
+        return 4
+    return 3
+
+
 async def _download_range_fallback(
     urls: list[str], dest: Path, *, proxy: str | None, progress: Any = None
 ) -> int:
-    """按 [主地址, *备用] 逐个 Range 下载，首个成功即返回。"""
+    """按节点优先级逐个 Range 下载，首个成功即返回。"""
+    ordered = list(dict.fromkeys(u for u in urls if u))
+    if not proxy:
+        ordered.sort(key=_cdn_host_rank)
     last_error: Exception | None = None
-    for url in dict.fromkeys(u for u in urls if u):
+    for url in ordered:
         try:
             return await _download_range_file(url, dest, proxy=proxy, progress=progress)
         except Exception as e:  # noqa: BLE001 - 备用地址逐个试
@@ -907,7 +930,15 @@ class ForkBiliParse(BiliParse, register=False):
         return None
 
     async def bili_api_parse(self, url: str) -> BiliVideoParseResult | ImageParseResult:
-        async with ForkBiliAPI(proxy=self.proxy) as bili:
+        # API 经 WARP（与短链展开同一出口）：生产机直连 api.bilibili.com
+        # 2026-12-23 实测连接超时/9.9s，WARP 约 0.5-1.7s；探流大小也
+        # 随之走 WARP。配了平台级代理时以配置为准。
+        proxy = self.proxy
+        if not proxy:
+            from parsers.fork_pixiv import _pixiv_proxy
+
+            proxy = _pixiv_proxy()
+        async with ForkBiliAPI(proxy=proxy) as bili:
             video_info = await bili.get_video_info(url)
             if not isinstance(video_info, dict):
                 raise ParseError("获取视频信息失败")

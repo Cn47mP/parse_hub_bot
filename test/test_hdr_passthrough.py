@@ -202,3 +202,16 @@ def test_bilibili_short_url_resolves_via_warp(monkeypatch) -> None:
     parser.proxy = None
     raw = asyncio.run(parser.get_raw_url("https://b23.tv/3f5Tn77"))
     assert raw == "https://www.bilibili.com/video/BV1rp4y1e745?p=2"
+
+
+def test_bilibili_cdn_host_rank_prefers_akamai() -> None:
+    from parsers.fork_bilibili import _cdn_host_rank
+
+    urls = [
+        "https://upos-sz-mirrorcosov.bilivideo.com/x.m4s",
+        "https://upos-hz-mirrorakam.akamaized.net/x.m4s",
+        "https://upos-sz-mirrorcf1ov.bilivideo.com/x.m4s",
+    ]
+    ordered = sorted(urls, key=_cdn_host_rank)
+    assert "akamaized" in ordered[0]
+    assert "mirrorcosov" in ordered[-1]
