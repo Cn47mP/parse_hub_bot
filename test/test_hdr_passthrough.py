@@ -215,3 +215,28 @@ def test_bilibili_cdn_host_rank_prefers_akamai() -> None:
     ordered = sorted(urls, key=_cdn_host_rank)
     assert "akamaized" in ordered[0]
     assert "mirrorcosov" in ordered[-1]
+
+
+def test_youtube_hdr_format_selection(monkeypatch) -> None:
+    from parsers.fork_bilibili import reset_hdr_passthrough, set_hdr_passthrough
+    from parsers.fork_youtube import ForkYtbVideoParseResult
+
+    result = ForkYtbVideoParseResult.__new__(ForkYtbVideoParseResult)
+    token = set_hdr_passthrough(True)
+    try:
+        args = result.cli_args
+    finally:
+        reset_hdr_passthrough(token)
+    assert "dynamic_range=HDR10" in args[args.index("-f") + 1]
+    assert "height<=1080" in args[args.index("-f") + 1]
+    # 开关关：上游原选流（偏好 h264）
+    args_off = result.cli_args
+    assert "+codec:h264,filesize~500M" in args_off
+
+
+def test_youtube_parser_defaults_to_warp(monkeypatch) -> None:
+    import parsers.fork_youtube as fy
+
+    monkeypatch.setattr(fy, "_warp_proxy", lambda: "socks5://127.0.0.1:40000")
+    assert fy.ForkYtbParse().proxy == "socks5://127.0.0.1:40000"
+    assert fy.ForkYtbParse(proxy="socks5://x:1").proxy == "socks5://x:1"

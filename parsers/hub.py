@@ -43,6 +43,7 @@ from .fork_pixiv import ForkPixivParser
 from .fork_weibo import ForkWeiboParser
 from .fork_weixin import ForkWeixinParser
 from .fork_xhs import ForkXhsParser
+from .fork_youtube import ForkYtbParse
 from .hosts import PLATFORM_HOSTS, host_allowed
 
 __all__ = ["PLATFORM_HOSTS", "ForkParseHub", "host_allowed"]
@@ -54,6 +55,7 @@ _FORK_PARSERS: tuple[type[BaseParser], ...] = (
     ForkPixivParser,
     ForkWeixinParser,
     ForkXhsParser,
+    ForkYtbParse,
 )
 
 def _parser_host_allowed(parser: type[BaseParser], url: str) -> bool:

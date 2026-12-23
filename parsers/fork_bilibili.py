@@ -96,6 +96,10 @@ def set_hdr_passthrough(value: bool) -> Token:
 
 def reset_hdr_passthrough(token: Token) -> None:
     _hdr_passthrough_ctx.reset(token)
+
+
+def hdr_passthrough_enabled() -> bool:
+    return _hdr_passthrough_ctx.get()
 _BILI_REFERER = "https://www.bilibili.com"
 # Range 分片下载：一片 4MB，一片最多重试 3 次，4 路并行（限并发防 CDN 429）。
 _DASH_RANGE_CHUNK = 4 * 1024 * 1024
