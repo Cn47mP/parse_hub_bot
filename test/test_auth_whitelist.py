@@ -1,7 +1,8 @@
 """步骤 5 收拢测试：白名单统一鉴权入口。
 
-覆盖 core/auth.py 的判断语义（空名单 / 名单内 / 名单外 / OVERRIDE 开关 /
-无 from_user）与共用 filter，以及访客路径 guest.py 的放行/拦截。
+覆盖 core/auth.py 的判断语义（未配置白名单 / 名单内 / 名单外 /
+管理员默认放行 / 无 from_user）与共用 filter，以及访客路径
+guest.py 的放行/拦截。
 全部用假用户、假消息隔离 Telegram，不发真实请求。
 """
 
@@ -19,12 +20,9 @@ IN_LIST = 111
 OUT_LIST = 999
 
 
-def _set_allowlist(monkeypatch, users):
+def _set_allowlist(monkeypatch, users, admins=()):
     monkeypatch.setattr(auth, "ALLOWED_PARSE_USERS", list(users))
-
-
-def _clear_override(monkeypatch):
-    monkeypatch.delenv("ALLOWED_USERS_OVERRIDE", raising=False)
+    monkeypatch.setattr(auth, "ADMIN_IDS", list(admins))
 
 
 def _fake_update(user_id):
@@ -37,61 +35,46 @@ def _fake_update(user_id):
 
 def test_in_list_allowed(monkeypatch):
     _set_allowlist(monkeypatch, [IN_LIST, 222])
-    _clear_override(monkeypatch)
     assert is_allowed_user(IN_LIST) is True
 
 
 def test_out_of_list_denied(monkeypatch):
     _set_allowlist(monkeypatch, [IN_LIST, 222])
-    _clear_override(monkeypatch)
     assert is_allowed_user(OUT_LIST) is False
 
 
 def test_no_from_user_denied(monkeypatch):
     _set_allowlist(monkeypatch, [IN_LIST])
-    _clear_override(monkeypatch)
     assert is_allowed_user(None) is False
 
 
-# ---- is_allowed_user：空名单 ----
+# ---- is_allowed_user：未配置白名单 ----
 
 
-def test_empty_list_denies_everyone_by_default(monkeypatch):
-    """默认空名单 = 无人可用（需显式配置），与 core/config.py 注释一致。"""
+def test_empty_list_means_no_allowlist(monkeypatch):
+    """没有生效的配置行 = 没有白名单，不作限制。"""
     _set_allowlist(monkeypatch, [])
-    _clear_override(monkeypatch)
-    assert is_allowed_user(IN_LIST) is False
-    assert is_allowed_user(OUT_LIST) is False
-
-
-@pytest.mark.parametrize("value", ["1", "true", "TRUE", "yes", "on", " true "])
-def test_empty_list_with_override_allows_everyone(monkeypatch, value):
-    """ALLOWED_USERS_OVERRIDE=true 时空名单 = 不限制。"""
-    _set_allowlist(monkeypatch, [])
-    monkeypatch.setenv("ALLOWED_USERS_OVERRIDE", value)
     assert is_allowed_user(IN_LIST) is True
     assert is_allowed_user(OUT_LIST) is True
+    assert is_allowed_user(None) is True
 
 
-@pytest.mark.parametrize("value", ["0", "false", "no", "off", ""])
-def test_empty_list_with_override_off_still_denies(monkeypatch, value):
-    _set_allowlist(monkeypatch, [])
+@pytest.mark.parametrize("value", ["1", "true", "0", "false", ""])
+def test_override_env_no_longer_has_effect(monkeypatch, value):
+    """旧 ALLOWED_USERS_OVERRIDE 已删除：残留该环境变量不改变语义。"""
     monkeypatch.setenv("ALLOWED_USERS_OVERRIDE", value)
-    assert is_allowed_user(IN_LIST) is False
-
-
-def test_override_does_not_bypass_nonempty_list(monkeypatch):
-    """名单非空时 OVERRIDE 不改变成员判断：名单外仍拒绝。"""
+    _set_allowlist(monkeypatch, [])
+    assert is_allowed_user(OUT_LIST) is True
     _set_allowlist(monkeypatch, [IN_LIST])
-    monkeypatch.setenv("ALLOWED_USERS_OVERRIDE", "true")
     assert is_allowed_user(IN_LIST) is True
     assert is_allowed_user(OUT_LIST) is False
-
-
-def test_no_from_user_denied_even_with_override(monkeypatch):
-    _set_allowlist(monkeypatch, [])
-    monkeypatch.setenv("ALLOWED_USERS_OVERRIDE", "true")
     assert is_allowed_user(None) is False
+
+
+def test_admin_allowed_even_when_not_in_list(monkeypatch):
+    """管理员默认放行，避免运营者把自己关在门外。"""
+    _set_allowlist(monkeypatch, [IN_LIST], admins=[OUT_LIST])
+    assert is_allowed_user(OUT_LIST) is True
 
 
 # ---- 共用 filter：按更新的 from_user 判断 ----
@@ -99,31 +82,27 @@ def test_no_from_user_denied_even_with_override(monkeypatch):
 
 def test_filter_allows_in_list(monkeypatch):
     _set_allowlist(monkeypatch, [IN_LIST])
-    _clear_override(monkeypatch)
     assert asyncio.run(allowed_users_filter(None, _fake_update(IN_LIST))) is True
 
 
 def test_filter_denies_out_of_list(monkeypatch):
     _set_allowlist(monkeypatch, [IN_LIST])
-    _clear_override(monkeypatch)
     assert asyncio.run(allowed_users_filter(None, _fake_update(OUT_LIST))) is False
 
 
-def test_filter_empty_list_denies_by_default(monkeypatch):
+def test_filter_empty_list_allows_everyone(monkeypatch):
     _set_allowlist(monkeypatch, [])
-    _clear_override(monkeypatch)
-    assert asyncio.run(allowed_users_filter(None, _fake_update(IN_LIST))) is False
+    assert asyncio.run(allowed_users_filter(None, _fake_update(OUT_LIST))) is True
+    assert asyncio.run(allowed_users_filter(None, _fake_update(None))) is True
 
 
-def test_filter_empty_list_with_override_allows(monkeypatch):
-    _set_allowlist(monkeypatch, [])
-    monkeypatch.setenv("ALLOWED_USERS_OVERRIDE", "true")
+def test_filter_admin_allowed_when_not_in_list(monkeypatch):
+    _set_allowlist(monkeypatch, [IN_LIST], admins=[OUT_LIST])
     assert asyncio.run(allowed_users_filter(None, _fake_update(OUT_LIST))) is True
 
 
 def test_filter_no_from_user_denied(monkeypatch):
     _set_allowlist(monkeypatch, [IN_LIST])
-    _clear_override(monkeypatch)
     assert asyncio.run(allowed_users_filter(None, _fake_update(None))) is False
 
 
@@ -133,7 +112,7 @@ def test_filter_no_from_user_denied(monkeypatch):
 def _fake_guest_message(user_id):
     return SimpleNamespace(
         guest_query_id="123",
-        from_user=SimpleNamespace(id=user_id),
+        from_user=SimpleNamespace(id=user_id) if user_id is not None else None,
         text="hello",
         caption=None,
         entities=None,
@@ -147,7 +126,6 @@ def test_guest_denies_out_of_list_without_touching_db(monkeypatch):
     import plugins.parse.guest as guest
 
     _set_allowlist(monkeypatch, [IN_LIST])
-    _clear_override(monkeypatch)
     monkeypatch.setattr(
         guest,
         "get_session",
@@ -161,32 +139,32 @@ def test_guest_denies_out_of_list_without_touching_db(monkeypatch):
     )
 
 
-def test_guest_denies_everyone_when_list_empty(monkeypatch):
-    """空名单默认无人可用：访客路径也不再像旧代码那样放行所有人。"""
+def test_guest_no_from_user_ignored_without_allowlist(monkeypatch):
+    """未配置白名单时无 from_user 不被白名单拦截，但 guest 需用户
+    身份读语言与设置，仍应安静忽略且不查库、不崩溃。"""
     import plugins.parse.guest as guest
 
     _set_allowlist(monkeypatch, [])
-    _clear_override(monkeypatch)
     monkeypatch.setattr(
         guest,
         "get_session",
-        AsyncMock(side_effect=AssertionError("白名单拦截前不应查库")),
+        AsyncMock(side_effect=AssertionError("无 from_user 不应查库")),
     )
     asyncio.run(
         guest.call_guest_parse(
             SimpleNamespace(me=SimpleNamespace(username="testbot")),
-            _fake_guest_message(IN_LIST),
+            _fake_guest_message(None),
         )
     )
 
 
-def test_guest_allows_in_list(monkeypatch):
-    """名单内访客通过白名单检查，进入后续流程（用假服务隔离 DB/解析）。"""
+@pytest.mark.parametrize("users", [[IN_LIST], []])
+def test_guest_allows_in_list_and_without_allowlist(monkeypatch, users):
+    """名单内访客、以及未配置白名单时，均进入后续流程（假服务隔离）。"""
     import plugins.parse.guest as guest
     from repo.settings import SettingsConfig
 
-    _set_allowlist(monkeypatch, [IN_LIST])
-    _clear_override(monkeypatch)
+    _set_allowlist(monkeypatch, users)
 
     class _FakeSession:
         async def __aenter__(self):
@@ -274,7 +252,7 @@ def test_admin_no_from_user_denied(monkeypatch):
 
 
 def test_admin_empty_list_denies_everyone(monkeypatch):
-    """admin_ids 为空时无人可用，没有 OVERRIDE 兜底。"""
+    """admin_ids 为空时无人可用。"""
     _set_admins(monkeypatch, [])
     assert is_admin(ADMIN_ID) is False
     assert is_admin(WHITELISTED_NON_ADMIN) is False
@@ -304,3 +282,26 @@ def test_queue_control_uses_admin_filter():
     assert "admin_filter" in decorator
     assert "allowed_users_filter" not in decorator
     assert '"pause"' in decorator and '"queuestatus"' in decorator
+
+
+# ---- 配置解析：缺失/空值 = 未配置白名单 ----
+
+
+def _bot_settings(monkeypatch, **kwargs):
+    from core.config import BotSettings
+
+    monkeypatch.delenv("ALLOWED_USERS", raising=False)
+    kwargs.setdefault("bot_token", "123:abc")
+    kwargs.setdefault("api_id", "12345")
+    kwargs.setdefault("api_hash", "hash")
+    return BotSettings(_env_file=None, **kwargs)  # type: ignore[call-arg]
+
+
+def test_allowed_users_missing_or_empty_is_unconfigured(monkeypatch):
+    assert _bot_settings(monkeypatch).allowed_users == []
+    assert _bot_settings(monkeypatch, allowed_users="").allowed_users == []
+    assert _bot_settings(monkeypatch, allowed_users=[]).allowed_users == []
+
+
+def test_allowed_users_parsed_and_deduped(monkeypatch):
+    assert _bot_settings(monkeypatch, allowed_users="111, 222,111").allowed_users == [111, 222]

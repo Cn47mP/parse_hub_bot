@@ -123,7 +123,7 @@ BOT_TOKEN=     # Bot token; create one via @BotFather
 
 # 🔲 Optional
 BOT_PROXY=     # Proxy for the bot's Telegram connection, e.g. http://127.0.0.1:7890
-ALLOWED_USERS= # Allowlisted Telegram user IDs, comma-separated; required, empty = nobody can use it (set ALLOWED_USERS_OVERRIDE=true for no restriction)
+# ALLOWED_USERS=123456789,987654321 # Allowlisted Telegram user IDs, comma-separated; optional, comment out or remove this line to disable the allowlist (no restriction); admins are always allowed
 ADMIN_IDS=     # Telegram user IDs of admins, comma-separated, e.g. 123456789,987654321
                # Admins can use /admin in private chat to manage platform config and receive cookie failure alerts
 ```
