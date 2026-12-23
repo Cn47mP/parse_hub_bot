@@ -110,14 +110,40 @@ async def queue_pause_chat(cli: Client, msg: Message) -> None:
     await msg.reply(format_label(text))
 
 
-@Client.on_message(filters.command("queuestatus") & admin_filter)
+@Client.on_message(
+    filters.command(["gpause", "gresume", "gstop", "gstopqueue", "queuestatus"])
+    & admin_filter
+)
 async def queue_control(cli: Client, msg: Message) -> None:
-    """解析队列状态: /queuestatus（全局，仅管理员）"""
+    """管理员全局队列控制: /gpause /gresume /gstop /queuestatus。
+
+    与会话级 /pause /resume /stop 两套并存（2026-12-23 用户决定）：
+    用户管自己会话，管理员管全局。
+    """
     lang = None
     if msg.from_user:
         async with get_session() as session:
             lang = await UserService(session).get_lang(msg.from_user.id)
     _t = t_[lang]
+
+    cmd = msg.command[0]
+    if cmd == "gpause":
+        parse_queue.pause()
+        await msg.reply(format_label(_t("全局解析队列已暂停, 进行中的任务不受影响")))
+        return
+    if cmd == "gresume":
+        parse_queue.resume()
+        await msg.reply(format_label(_t("全局解析队列已恢复")))
+        return
+    if cmd in ("gstop", "gstopqueue"):
+        cleared, cancelled = await parse_queue.stop_all()
+        text = (
+            f"{_t('已全局停止解析')}: "
+            f"{_t('清待处理')} {cleared} {_t('条')}, "
+            f"{_t('取消进行中')} {cancelled} {_t('条')}"
+        )
+        await msg.reply(format_label(text))
+        return
 
     s = parse_queue.status()
     state = _t("运行中") if s["running"] else _t("未启动")

@@ -662,6 +662,17 @@ class ParseQueue:
             )
         return cleared, cancelled
 
+    async def stop_all(self) -> tuple[int, int]:
+        """管理员全局停止：清全部待处理/等重试 + 取消全部进行中。"""
+        cleared = await self.clear_pending()
+        cancelled = 0
+        for task in list(self._running):
+            if not task.done():
+                task.cancel()
+                cancelled += 1
+        logger.info(f"全局停止: 清待处理 {cleared} 条, 取消进行中 {cancelled} 条")
+        return cleared, cancelled
+
     def status(self) -> dict[str, int | bool | dict]:
         # 转码槽位快照（步骤 3）：/queuestatus 可见在跑的转码与排队数。
         # 函数内导入，避免队列模块与媒体处理模块的顶层 import 耦合。
