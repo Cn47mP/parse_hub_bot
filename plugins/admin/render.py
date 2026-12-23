@@ -7,6 +7,8 @@ from parsehub.types import Platform as PPlatform
 from pydantic import AnyUrl
 from pyrogram.enums import ButtonStyle
 from pyrogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     InputRichBlock,
     InputRichBlockButtons,
     InputRichBlockDetails,
@@ -256,25 +258,22 @@ def build_page(
 def build_home(
     _t: PreLocaleSelector, notice: str | None = None, queue_text: str | None = None
 ) -> InputRichMessage:
-    blocks: list[InputRichBlock] = []
+    blocks: list[InputRichBlock] = [_heading(f"⚙️ {_t('管理员设置')}")]
     if queue_text is not None:
-        # 管理员队列控制（2026-12-24 收进面板，替代 g* / /status 指令）
-        blocks.append(_heading(f"📋 {_t('解析队列')}"))
-        blocks.append(InputRichBlockParagraph(text=_r(queue_text)))
+        # 管理员队列控制（2026-12-24 收进面板，替代 g* / /status 指令）：
+        # 队列与平台配置两分区都折叠（默认收起，点开看详情），
+        # 队列按钮在消息下方 inline keyboard（queue_keyboard）。
         blocks.append(
-            InputRichBlockButtons(
-                buttons=[
-                    _button(_t("暂停"), cb("qpause")),
-                    _button(_t("恢复"), cb("qresume")),
-                    _button(_t("停止"), cb("qstop"), ButtonStyle.DANGER),
-                    _button(_t("刷新"), cb("qrefresh")),
-                ],
-                align="center",
+            InputRichBlockDetails(
+                summary=_r(RichTextBold(_r(f"📋 {_t('解析队列')}"))),
+                blocks=[InputRichBlockParagraph(text=_r(queue_text))],
+                is_open=False,
             )
         )
-    blocks.append(_heading(f"🌐 {_t('平台配置')}"))
-    blocks.append(_italic(_t("修改后立即生效，无需重启。")))
-
+    blocks += _notice(notice)
+    # 平台配置分区默认折叠（2026-12-24 用户要求）：队列区始终可见，
+    # 点开才显示平台列表入口；Details 原生展开/收起，无需回调。
+    platform_blocks: list[InputRichBlock] = [_italic(_t("修改后立即生效，无需重启。"))]
     if pl_cfg.platforms:
         header = [
             _cell(RichTextBold(_r(str(x))), is_header=True, align="center")
@@ -291,16 +290,16 @@ def build_home(
             ]
             for pid, pc in pl_cfg.platforms.items()
         )
-        blocks.append(InputRichBlockTable(cells=rows, is_bordered=False, is_compact=True))
+        platform_blocks.append(InputRichBlockTable(cells=rows, is_bordered=False, is_compact=True))
     else:
-        blocks.append(_italic(_t("还没有单独配置的平台，全部使用全局默认代理。")))
+        platform_blocks.append(_italic(_t("还没有单独配置的平台，全部使用全局默认代理。")))
 
     global_rows = []
     for kind in KINDS:
         urls = get_proxies(pl_cfg, GLOBAL, kind)
         value = _lines([RichTextCode(_r(url_str(u))) for u in urls]) if urls else RichTextItalic(_r(_t("未设置")))
         global_rows.append([_cell(RichTextBold(_r(kind_label(_t, kind)))), _cell(value)])
-    blocks.append(
+    platform_blocks.append(
         InputRichBlockDetails(
             summary=_r(RichTextBold(_r(_t("全局默认代理")))),
             blocks=[
@@ -309,8 +308,7 @@ def build_home(
             ],
         )
     )
-    blocks += _notice(notice)
-    blocks += [
+    platform_blocks += [
         InputRichBlockButtons(
             buttons=[
                 _button(_t("导出配置"), cb("export")),
@@ -320,14 +318,33 @@ def build_home(
             align="center",
         ),
         InputRichBlockButtons(
-            buttons=[
-                _button(f"＋ {_t('添加平台')}", cb("open", ADD_PLATFORM), ButtonStyle.SUCCESS),
-                _button(_t("完成"), cb("done"), ButtonStyle.PRIMARY),
-            ],
+            buttons=[_button(f"＋ {_t('添加平台')}", cb("open", ADD_PLATFORM), ButtonStyle.SUCCESS)],
             align="center",
         ),
     ]
+    blocks.append(
+        InputRichBlockDetails(
+            summary=_r(RichTextBold(_r(f"🌐 {_t('平台配置')}"))),
+            blocks=platform_blocks,
+            is_open=False,
+        )
+    )
     return InputRichMessage(blocks=blocks)
+
+
+def queue_keyboard(_t: PreLocaleSelector) -> InlineKeyboardMarkup:
+    """管理员设置面板下方 inline keyboard：队列暂停/恢复/停止/刷新 + 完成。"""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(_t("暂停"), callback_data=cb("qpause")),
+                InlineKeyboardButton(_t("恢复"), callback_data=cb("qresume")),
+                InlineKeyboardButton(_t("停止"), callback_data=cb("qstop")),
+                InlineKeyboardButton(_t("刷新"), callback_data=cb("qrefresh")),
+            ],
+            [InlineKeyboardButton(_t("完成"), callback_data=cb("done"))],
+        ]
+    )
 
 
 def _check_cell(checked: bool, callback_data: str) -> RichBlockTableCell:

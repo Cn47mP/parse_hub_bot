@@ -47,7 +47,7 @@ COMMANDS = {
 }
 
 ADMIN_COMMANDS = {
-    "admin": t_("平台配置"),
+    "admin": t_("管理员设置"),
 }
 
 

@@ -125,7 +125,7 @@ BOT_TOKEN=     # Bot token; create one via @BotFather
 BOT_PROXY=     # Proxy for the bot's Telegram connection, e.g. http://127.0.0.1:7890
 # ALLOWED_USERS=123456789,987654321 # Allowlisted Telegram user IDs, comma-separated; optional, comment out or remove this line to disable the allowlist (no restriction); admins are always allowed
 ADMIN_IDS=     # Telegram user IDs of admins, comma-separated, e.g. 123456789,987654321
-               # Admins can use /admin in private chat to manage platform config and receive cookie failure alerts
+               # Admins can use /admin in private chat to open Admin Settings (queue control + platform config) and receive cookie failure alerts
 ```
 
 See [.env.exa](.env.exa) for the full list of variables (lane concurrency, paths, debug switches, etc.).
@@ -134,13 +134,13 @@ Queue commands: per-chat (whitelisted users, current chat only) `/pause`, `/resu
 
 ### 🌐 Platform Configuration
 
-Configure **proxies** and **cookies** for each parser platform. Managing them online with `/admin` is recommended —
+Configure **proxies** and **cookies** for each parser platform. Managing them online with the `/admin` Admin Settings panel is recommended —
 changes take effect immediately, no restart required.
 
 #### 🛠️ Online Management
 
 1. Set `ADMIN_IDS` in `.env`
-2. Send `/admin` to the bot in a private chat to open the config panel
+2. Send `/admin` to the bot in a private chat to open the Admin Settings panel (queue status/control and platform config, both folded sections)
 
 - **Global default proxies** — Set the default parser / downloader proxy pools
 - **Platform config** — Choose a proxy mode per platform (global / dedicated / direct) and manage dedicated proxy pools

@@ -1,5 +1,5 @@
-"""管理员队列面板（2026-12-24）：/admin 顶部队列状态 + 暂停/恢复/停止/刷新，
-替代 /gpause /gresume /gstop /status 指令。
+"""管理员设置面板（2026-12-24）：/admin 富文本，队列与平台配置两分区
+默认折叠，队列按钮在 inline keyboard；替代 /gpause /gresume /gstop /status。
 """
 
 import asyncio
@@ -7,9 +7,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+from pyrogram.types import InputRichBlockDetails
+
 from i18n import t_
 from plugins.admin import handlers as admin_handlers
-from plugins.admin.render import build_home
+from plugins.admin.render import build_home, queue_keyboard
 from plugins.parse.queue import queue_status_text
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,16 +26,27 @@ def _callbacks(blocks: list) -> list[str]:
     return out
 
 
-def test_home_panel_has_queue_status_and_buttons() -> None:
+def test_home_panel_folded_sections_and_inline_keyboard() -> None:
     _t = t_[None]
     page = build_home(_t, queue_text=queue_status_text(_t))
-    cbs = _callbacks(page.blocks)
-    for act in ("qpause", "qresume", "qstop", "qrefresh"):
-        assert f"adm|{act}" in cbs
-    # 平台配置入口仍在
-    assert "adm|export" in cbs and "adm|done" in cbs
-    text = str(page.blocks[1].text)
-    assert "队列状态" in text
+    assert "管理员设置" in str(page.blocks[0].text)
+    details = [b for b in page.blocks if isinstance(b, InputRichBlockDetails)]
+    # 队列、平台配置两分区默认折叠（平台内还有全局默认代理折叠块）
+    assert len(details) >= 2
+    assert all(b.is_open is False for b in details[:2])
+    assert "解析队列" in str(details[0].summary)
+    assert "队列状态" in str(details[0].blocks)
+    assert "平台配置" in str(details[1].summary)
+    # 平台配置入口在折叠区内
+    inner = _callbacks(details[1].blocks)
+    assert "adm|export" in inner
+    # 队列按钮不在富文本里，在 inline keyboard
+    rich_cbs = _callbacks(page.blocks)
+    assert not any(c.startswith("adm|q") for c in rich_cbs)
+    kb = queue_keyboard(_t)
+    kb_cbs = [b.callback_data for row in kb.inline_keyboard for b in row]
+    for act in ("qpause", "qresume", "qstop", "qrefresh", "done"):
+        assert f"adm|{act}" in kb_cbs
 
 
 class FakeMessage:

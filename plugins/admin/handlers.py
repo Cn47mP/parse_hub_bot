@@ -34,6 +34,7 @@ from plugins.admin.render import (
     list_values,
     platform_name,
     proxy_mode,
+    queue_keyboard,
 )
 from plugins.helpers import format_label
 from plugins.parse.queue import parse_queue, queue_status_text
@@ -121,7 +122,10 @@ async def admin(_: Client, msg: Message) -> None:
     if not msg.from_user:
         return
     _t = await _get_t(msg.from_user.id)
-    await msg.reply_rich(rich_message=build_page(_t, HOME, queue_text=queue_status_text(_t)))
+    await msg.reply_rich(
+        rich_message=build_page(_t, HOME, queue_text=queue_status_text(_t)),
+        reply_markup=queue_keyboard(_t),
+    )
 
 
 def _set_proxies(cfg: PlatformsConfig, pid: str, kind: str, urls: list[AnyUrl] | None) -> None:
@@ -283,6 +287,7 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
 
     await _edit_panel(
         cq.message,
+        queue_keyboard(_t) if page == HOME else None,
         build_page(
             _t,
             page,
@@ -294,9 +299,9 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
     await cq.answer()
 
 
-async def _edit_panel(msg: Message, rich_message: object) -> None:
+async def _edit_panel(msg: Message, reply_markup: object, rich_message: object) -> None:
     try:
-        await msg.edit_text(rich_message=rich_message)  # type: ignore[arg-type]
+        await msg.edit_text(rich_message=rich_message, reply_markup=reply_markup)  # type: ignore[arg-type]
     except MessageNotModified:
         pass
 
@@ -493,11 +498,20 @@ async def _refresh_panel(cli: Client, _t: PreLocaleSelector, pending: PendingInp
         queue_text=queue_status_text(_t) if pending.pid == HOME else None,
     )
     try:
-        await cli.edit_message_text(pending.panel_chat_id, pending.panel_message_id, rich_message=page)
+        await cli.edit_message_text(
+            pending.panel_chat_id,
+            pending.panel_message_id,
+            rich_message=page,
+            reply_markup=queue_keyboard(_t) if pending.pid == HOME else None,
+        )
     except MessageNotModified:
         pass
     except RPCError:
-        await cli.send_rich_message(pending.panel_chat_id, page)
+        await cli.send_rich_message(
+            pending.panel_chat_id,
+            page,
+            reply_markup=queue_keyboard(_t) if pending.pid == HOME else None,
+        )
 
 
 def _parse_test_url(_t: PreLocaleSelector, pid: str, raw: str) -> str:
