@@ -252,7 +252,6 @@ def test_pipeline_download_step_injects_hdr_context(tmp_path, monkeypatch) -> No
 
     from parsehub import DownloadResult
     from parsehub.types import VideoRef
-    from parsehub.types.media_file import VideoFile
 
     import services.pipeline as pipeline_mod
     from parsers.fork_bilibili import hdr_passthrough_enabled
@@ -280,7 +279,7 @@ def test_pipeline_download_step_injects_hdr_context(tmp_path, monkeypatch) -> No
             seen["cli_args"] = yt_result.cli_args
             out = Path(staging) / "v.mp4"
             out.write_bytes(b"v" * 2048)
-            return DownloadResult(VideoFile(path=out), Path(staging))
+            return DownloadResult(SimpleNamespace(path=out), Path(staging))
 
     async def _noop(*a: Any, **k: Any) -> None:
         return None
