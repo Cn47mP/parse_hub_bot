@@ -461,7 +461,7 @@ def test_dispatch_does_not_leak_xsec_token_into_parse_cache(monkeypatch: Any) ->
     assert shared.raw_url == normalized
 
 
-# ── #6 /stopqueue 清 held + 结算 ────────────────────────────────
+# ── #6 /gs 清 held + 结算 ────────────────────────────────
 
 
 def test_clear_pending_clears_held_task_and_settles(monkeypatch: Any) -> None:

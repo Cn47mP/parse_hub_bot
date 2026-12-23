@@ -59,9 +59,10 @@ def _cover_file_id(v) -> str | None:
     (send_video.py:348 / input_media_video.py:183), 传 Thumbnail 会抛
     "Expected PHOTO, got THUMBNAIL file id instead"。
 
-    本项目上传封面用的是 thumb=, 落在 v.thumbs(Thumbnail 类型), 因此**不能**用它当封面;
-    v.video_cover 才是真正的 InputPhoto 字段, 只有它可用。取不到就让 Telegram 自动抽首帧,
-    与原设计「封面不可用时退回 TG 抽帧」一致。
+    首发封面同时走 thumb= 与 video_cover=: 前者落 v.thumbs
+    (Thumbnail 类型, 不能当封面重发), 后者落 v.video_cover
+    (Photo 类型), 缓存提取它重发才保留封面。历史缓存只有
+    Thumbnail 时取不到, 让 Telegram 自动抽首帧。
     """
     photo = getattr(v, "video_cover", None)
     if photo and getattr(photo, "file_id", None):

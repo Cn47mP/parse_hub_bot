@@ -72,7 +72,7 @@ __all__ = [
 
 
 def transcode_status() -> dict:
-    """默认共享转码 limiter 的快照（槽位占用/排队/在跑任务），供 /queuestatus 用。"""
+    """默认共享转码 limiter 的快照（槽位占用/排队/在跑任务），供 /qs 用。"""
     return get_default_limiter().status()
 
 

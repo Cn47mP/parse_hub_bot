@@ -359,7 +359,7 @@ def test_queue_partial_skip_keeps_message_and_notice() -> None:
 
 
 def test_stop_chat_only_clears_own_chat() -> None:
-    """会话级 /stop：只清本会话待处理，其他会话原样保留。"""
+    """会话级 /s：只清本会话待处理，其他会话原样保留。"""
     q = _queue()
     msg_a = FakeMsg(chat_id=1001, msg_id=8301)
     msg_b = FakeMsg(chat_id=2002, msg_id=8302)
@@ -378,7 +378,7 @@ def test_stop_chat_only_clears_own_chat() -> None:
 
 
 def test_pause_chat_holds_only_own_chat() -> None:
-    """会话级 /pause：暂存本会话任务，/resume 重新入队；/stop 能清暂存。"""
+    """会话级 /p：暂存本会话任务，/r 重新入队；/s 能清暂存。"""
     q = _queue()
     msg_a = FakeMsg(chat_id=1001, msg_id=8311)
     msg_b = FakeMsg(chat_id=2002, msg_id=8312)

@@ -13,6 +13,7 @@
 """
 
 import asyncio
+import bisect
 import os
 import shutil
 import uuid
@@ -22,6 +23,7 @@ from pathlib import Path
 from utils.helpers import run_subprocess
 from utils.media_probe import (
     FFMPEG,
+    FFPROBE,
     ProbeResult,
     audio_can_copy,
     detect_hw_encoder,
@@ -495,13 +497,12 @@ class VideoProcessor:
         split_dir 带 uuid 唯一化；整段分割占一个转码槽（调用方
         _finalize_video 不在转码槽内，不嵌套）。
 
-        keyframe 缺口说明：-ss 输入 seek + -c copy 只能从 keyframe
-        切，ffmpeg 会 seek 到 cur 之前（含）最近的 keyframe 并把
-        pre-roll 包写进产物（产物 start_time 可能为负，反映 pre-roll
-        长度）。推进量用产物 probe 的 start_time+duration 估算实际
-        覆盖终点，再减 keep_sec 重叠；但 pre-roll 时间戳被重置为
-        ~0 的容器无法从产物反推真实起点，copy seek 无法保证零缺口，
-        keep_sec 重叠是缓解而非保证（要零缺口只能重编码切分）。
+        keyframe 对齐（审查残余 2026-12-23）：先探全片关键帧时刻表，
+        每段终点落在关键帧上、下一段从同一关键帧开始，copy 切分
+        零缺口零重叠且不重编码（不降画质、HDR 直通源也不被破坏）。
+        探不到关键帧表时退回旧行为：-ss seek 到最近 keyframe +
+        keep_sec 重叠推进。段产物被 -fs 截断（没切到计划终点）时
+        不按计划终点推进，改按产物实际覆盖推进，避免跳过内容。
         """
         if ffmpeg_args is None:
             ffmpeg_args = ["-c", "copy"]
@@ -532,6 +533,10 @@ class VideoProcessor:
 
         output_paths: list[Path] = []
         async with self.transcode_limiter.slot(f"{file_path.name}#split", total_duration):
+            keyframes = await self._probe_keyframe_times(file_path)
+            if keyframes and keyframes[0] > 0.5:
+                # 首关键帧不在片头（异常 start_time）：对齐不可靠，退回旧行为
+                keyframes = []
             cur = 0.0
             part = 1
             while cur < total_duration - 0.01:
@@ -539,10 +544,24 @@ class VideoProcessor:
                     raise RuntimeError(f"split video 超过段数上限 {MAX_SPLIT_PARTS}: {file_path}")
                 out_file = split_dir / f"{base}_part_{part:03d}.{ext}"
                 seg_dur: float | None = None
+                aligned_end: float | None = None
                 if bytes_per_sec > 0:
                     estimate = fs_limit / bytes_per_sec
                     if estimate < total_duration - cur:
                         seg_dur = estimate
+                        if keyframes:
+                            target = cur + estimate
+                            idx = bisect.bisect_right(keyframes, target + 0.001) - 1
+                            candidate = keyframes[idx] if idx >= 0 else None
+                            if candidate is not None and candidate > cur + 0.01:
+                                aligned_end = candidate
+                            else:
+                                # 单 GOP 比目标段还长：切到下一个关键帧
+                                nxt = bisect.bisect_right(keyframes, cur + 0.01)
+                                if nxt < len(keyframes):
+                                    aligned_end = keyframes[nxt]
+                            if aligned_end is not None:
+                                seg_dur = aligned_end - cur
                 rc = -1
                 for _attempt in range(4):
                     cmd = [
@@ -581,7 +600,17 @@ class VideoProcessor:
                     part_size = out_file.stat().st_size
                     if part_size <= size_limit:
                         break
-                    # 超限：按超限比例收缩段时长重试（-fs 粒度/keyframe 对齐）。
+                    # 超限：对齐模式先退到上一个关键帧重试（仍零缺口）；
+                    # 无更早关键帧才按超限比例收缩段时长（放弃对齐）。
+                    if aligned_end is not None and keyframes:
+                        idx = bisect.bisect_left(keyframes, aligned_end - 0.001) - 1
+                        prev = keyframes[idx] if idx >= 0 else None
+                        if prev is not None and prev > cur + 0.01:
+                            aligned_end = prev
+                            seg_dur = aligned_end - cur
+                            self.logger(f"分割 part {part} 产物超限，退到上一关键帧 {prev:.1f}s 重试")
+                            continue
+                        aligned_end = None
                     current_dur = seg_dur if seg_dur is not None else total_duration - cur
                     seg_dur = current_dur * (fs_limit / part_size) * 0.9
                     self.logger(
@@ -607,6 +636,13 @@ class VideoProcessor:
                 if new_dur <= 0:
                     raise RuntimeError(f"split video 产物时长为 0: {file_path} (part {part})")
                 output_paths.append(out_file)
+                if aligned_end is not None and new_dur >= (seg_dur or 0) - 0.5:
+                    # 切到了计划关键帧：下一段从同一关键帧开始，零缺口零重叠
+                    if aligned_end >= total_duration - 0.01:
+                        break
+                    cur = aligned_end
+                    part += 1
+                    continue
                 if cur + covered >= total_duration - 0.01:
                     break
                 # 前进量必须为正：段长 <= keep_sec 时重叠取段长一半，
@@ -623,3 +659,30 @@ class VideoProcessor:
             raise RuntimeError(f"split video 未产出任何分段: {file_path}")
         self.logger(f"视频分割完成: {len(output_paths)} 段")
         return output_paths, split_dir
+
+
+    async def _probe_keyframe_times(self, file_path: Path) -> list[float]:
+        """探全片视频关键帧时刻（秒，升序去重）；失败返回 [] 走旧行为。"""
+        cmd = [
+            FFPROBE, "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "packet=pts_time,flags",
+            "-of", "csv=p=0",
+            str(file_path),
+        ]
+        try:
+            rc, out, _ = await run_subprocess(cmd, timeout=120)
+        except (TimeoutError, OSError):
+            return []
+        if rc != 0:
+            return []
+        times: list[float] = []
+        for line in out.decode(errors="ignore").splitlines():
+            parts = line.strip().split(",")
+            if len(parts) < 2 or "K" not in parts[1]:
+                continue
+            try:
+                times.append(float(parts[0]))
+            except ValueError:
+                continue
+        return sorted(set(times))

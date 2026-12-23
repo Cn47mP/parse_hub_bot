@@ -11,7 +11,7 @@
 - 槽位数默认 1（与生产 services/media.py 的 TRANSCODE_LIMITER 一致，
   分道后视频道并发 2、转码槽 1，图片道不受转码堵塞）。
 - 进度可见性：limiter.status() 快照（槽位占用、排队数、在跑任务的文件名/
-  源时长/已跑秒数）+ 开始/排队/完成日志；/queuestatus 经 ParseQueue.status()
+  源时长/已跑秒数）+ 开始/排队/完成日志；/qs 经 ParseQueue.status()
   一并返回（见 plugins/parse/queue.py）。
 - remux/merge/split/拆帧同样占转码槽（批次 D #17）：它们是 -c copy
   快操作，但大文件 copy 也吃 IO/CPU，不限流会与转码抢资源。
@@ -176,7 +176,7 @@ def set_default_limiter(limiter: TranscodeLimiter) -> TranscodeLimiter:
     """把给定的 limiter 设为进程内默认共享 limiter（生产调用方在启动时调一次）。
 
     此后新建的 MediaProcessingUnit 与 transcode_status() 都用它，
-    /queuestatus 看到的才是真正限流的那个 limiter。
+    /qs 看到的才是真正限流的那个 limiter。
     """
     global _default_limiter
     _default_limiter = limiter

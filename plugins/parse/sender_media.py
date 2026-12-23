@@ -192,6 +192,11 @@ async def build_input_media(
                         InputMediaVideo(
                             media=file_path_str,
                             thumb=thumb,
+                            # thumb 落 Thumbnail 型、缓存重发不能当封面；
+                            # 同图再走 video_cover 落 Photo 型，缓存提取
+                            # v.video_cover.file_id 后重发保留封面
+                            # （审查残余 2026-12-23）。
+                            video_cover=thumb,
                             duration=duration,
                             width=width,
                             height=height,
@@ -203,6 +208,7 @@ async def build_input_media(
                         InputMediaVideo(
                             media=processed.source.video_path,
                             thumb=file_path_str if video_cover else None,
+                            video_cover=file_path_str if video_cover else None,
                             duration=duration,
                             width=width,
                             height=height,
@@ -245,6 +251,7 @@ async def send_single(
                         media_input(single.media),
                         caption=caption,
                         thumb=single.thumb,
+                        video_cover=single.video_cover,
                         duration=single.duration,
                         width=single.width,
                         height=single.height,

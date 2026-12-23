@@ -130,7 +130,7 @@ ADMIN_IDS=     # Telegram user IDs of admins, comma-separated, e.g. 123456789,98
 
 See [.env.exa](.env.exa) for the full list of variables (lane concurrency, paths, debug switches, etc.).
 
-Admin queue commands: `/queuestatus` (queue status), `/pause` / `/resume` (pause/resume parsing), `/stopqueue` (stop and clear the queue).
+Queue commands: per-chat `/p` (pause), `/r` (resume), `/s` (stop); admin global `/gp`, `/gr`, `/gs`, `/qs` (queue status).
 
 ### 🌐 Platform Configuration
 

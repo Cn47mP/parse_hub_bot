@@ -41,7 +41,7 @@ _INITIAL_STATE_RE = re.compile(r"window\.__INITIAL_STATE__\s*=\s*(\{.*)", re.DOT
 
 
 class ForkXhsVideoParseResult(VideoParseResult):
-    """带轮播原图列表的视频结果（imageList >= 3 时才用这个子类）。"""
+    """带轮播原图列表的视频结果（imageList >= 2 时才用这个子类）。"""
 
     def __init__(
         self,
@@ -210,7 +210,10 @@ class ForkXhsParser(XHSParser, register=False):
                 # 提取失败只降级为普通视频（拆帧路径），但要留痕可排查
                 logger.warning(f"轮播 imageList 提取失败，降级普通视频: {type(e).__name__}: {redact_text(str(e))}")
                 urls = []
-            if len(urls) >= 3:
+            # >=2 即轮播：普通视频笔记 imageList 只有 1 张封面，
+            # 2 张起是轮播原图（审查残余 2026-12-23，原 >=3 把
+            # 2 图轮播挡在原图路径外、降级拆帧丢图）。
+            if len(urls) >= 2:
                 converted = ForkXhsVideoParseResult(
                     title=result.title,
                     video=result.media,
