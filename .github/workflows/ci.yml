@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# 连续 push 时作废旧运行，避免同一错误重复发邮件
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
