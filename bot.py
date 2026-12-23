@@ -21,6 +21,7 @@ from plugins.helpers import ADMIN_COMMANDS, COMMANDS
 from plugins.parse.queue import parse_queue
 from services import cookie_health, parse_cache
 from utils.event_loop import setup_optimized_event_loop
+from utils.telegram_network import dc_address, detect_ipv6
 
 pillow_heif.register_heif_opener()
 
@@ -68,9 +69,55 @@ class Bot(Client):
             # 4 路并发传输（单文件内部分片本就并行，收益在多文件/多作品）。
             max_concurrent_transmissions=4,
             proxy=self.cfg.bot_proxy,
-            ipv6=self.cfg.bot_ipv6,
+            # 未配置时先按 IPv4 构造，start() 里探测后再定（见 _resolve_ipv6）
+            ipv6=bool(self.cfg.bot_ipv6),
             workdir=self.cfg.sessions_path,
         )
+
+    async def _resolve_ipv6(self) -> None:
+        """定连接 Telegram 的地址族：配置填了按配置，没填自动探测。
+
+        探测 IPv4 优先，真的不通才切 IPv6。配了代理时不探测，
+        地址族由代理出口决定，保持 IPv4 形态。
+        """
+        if self.cfg.bot_ipv6 is not None:
+            self.ipv6 = self.cfg.bot_ipv6
+            return
+        if self.cfg.bot_proxy:
+            self.ipv6 = False
+            return
+        self.ipv6 = await detect_ipv6()
+        logger.info(
+            "Telegram 连接地址族自动探测: "
+            + ("IPv4 不通，使用 IPv6" if self.ipv6 else "使用 IPv4")
+        )
+        await self._align_session_address()
+
+    async def _align_session_address(self) -> None:
+        """session 里存的 DC 地址与探测结果地址族不一致时先换好。
+
+        kurigram 启动先按 session 存的地址连接，地址族对齐（set_dc）
+        在连上之后才做；存的是不通的那个地址族时第一步就失败，
+        所以要在连接前把存的地址换成同 DC 的目标地址族地址。
+        """
+        if getattr(self.storage, "in_memory", False):
+            return
+        await self.storage.open()
+        try:
+            address = await self.storage.server_address()
+            dc_id = await self.storage.dc_id()
+            if not address or dc_id is None:
+                return
+            if (":" in address) == self.ipv6:
+                return
+            target = dc_address(dc_id, self.ipv6)
+            if target is None:
+                return
+            await self.storage.server_address(target)
+            await self.storage.port(443)
+            logger.info(f"session DC{dc_id} 地址已对齐为 {target}")
+        finally:
+            await self.storage.close()
 
     async def _close_client(self) -> None:
         """按连接状态关 client：未 initialized 时 super().stop() 必抛
@@ -109,6 +156,7 @@ class Bot(Client):
 
             parse_cache.start_cleanup()
             cookie_health.set_notifier(partial(send_cookie_alert, self))
+            await self._resolve_ipv6()
             await super().start(*args, **kwargs)
             connected = True
         except BaseException:
