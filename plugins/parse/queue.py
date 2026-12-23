@@ -201,6 +201,11 @@ class ParseQueue:
         # 调度器已取走、正卡在 resume 等待的任务（暂停时 /stopqueue
         # 也要能清掉它，批次 B #6）
         self._held_req: ParseRequest | None = None
+        # 会话级暂停：暂停的会话集合 + 被调度器暂存的该会话任务
+        # （各自会话各自的权限，2026-12-23 用户决定；全局 pause
+        # 只剩停机内部用，不再有指令入口）
+        self._paused_chats: set[int] = set()
+        self._chat_held: list[ParseRequest] = []
         # 已完成键（有序，FIFO 有界）+ 不带文案判定的任意完成计数
         self._done_urls: dict[DoneKey, None] = {}
         self._done_any_counts: dict[tuple[int, int, str, str], int] = {}
@@ -243,7 +248,10 @@ class ParseQueue:
     @property
     def pending(self) -> int:
         held = 1 if self._held_req is not None else 0
-        return self._queue.qsize() + len(self._running) + len(self._retry_waiting) + held
+        return (
+            self._queue.qsize() + len(self._running)
+            + len(self._retry_waiting) + held + len(self._chat_held)
+        )
 
     def _is_done(self, key: DoneKey) -> bool:
         """已完成判定（不对称）：带自定义文案只认同文案完成记录；
@@ -307,6 +315,8 @@ class ParseQueue:
         self._retry_waiting.clear()
         self._dispatcher = None
         self._held_req = None
+        self._paused_chats.clear()
+        self._chat_held.clear()
         self._running.clear()
         self._started = False
         self._batch_active = False
@@ -542,13 +552,35 @@ class ParseQueue:
         return True
 
     def pause(self) -> None:
-        """只阻断新任务，进行中的任务不打断。"""
+        """全局暂停（内部用，无指令入口）：只阻断新任务。"""
         self._resume_event.clear()
         logger.info("解析队列已暂停(进行中的任务不受影响)")
 
     def resume(self) -> None:
         self._resume_event.set()
         logger.info("解析队列已恢复")
+
+    def pause_chat(self, chat_id: int) -> None:
+        """暂停某会话的新任务，进行中的不受影响，其他会话照常。"""
+        self._paused_chats.add(chat_id)
+        logger.info(f"会话解析已暂停: chat_id={chat_id}")
+
+    def resume_chat(self, chat_id: int) -> int:
+        """恢复某会话，被暂存的任务重新入队。返回重新入队数。"""
+        self._paused_chats.discard(chat_id)
+        requeued = 0
+        held, self._chat_held = self._chat_held, []
+        for req in held:
+            if req.chat_id == chat_id:
+                self._queue.put_nowait(req)
+                requeued += 1
+            else:
+                self._chat_held.append(req)
+        logger.info(f"会话解析已恢复: chat_id={chat_id}, 重新入队 {requeued} 条")
+        return requeued
+
+    def chat_paused(self, chat_id: int) -> bool:
+        return chat_id in self._paused_chats
 
     async def clear_pending(self, chat_id: int | None = None) -> int:
         """清空未执行任务（含调度器已取走卡在暂停等待的、退避等待的），
@@ -585,6 +617,14 @@ class ParseQueue:
                 held, self._held_req = self._held_req, None
                 self._pending_urls.discard(dedupe_key(held))
                 cleared_reqs.append(held)
+            held_kept: list[ParseRequest] = []
+            for req in self._chat_held:
+                if _match(req):
+                    self._pending_urls.discard(dedupe_key(req))
+                    cleared_reqs.append(req)
+                else:
+                    held_kept.append(req)
+            self._chat_held = held_kept
             for key, (task, req) in list(self._retry_waiting.items()):
                 if not _match(req):
                     continue
@@ -917,6 +957,12 @@ class ParseQueue:
                 self._queue.task_done()
                 self._queue.put_nowait(req)
                 return
+            if req.chat_id is not None and req.chat_id in self._paused_chats:
+                # 会话级暂停：暂存本会话任务，继续调度其他会话；
+                # /resume 时重新入队，/stop 时一并清掉。
+                self._chat_held.append(req)
+                self._queue.task_done()
+                continue
             task = asyncio.ensure_future(self._run_one(req))
             self._running.add(task)
             self._running_reqs[task] = req

@@ -340,3 +340,24 @@ def test_stop_chat_only_clears_own_chat() -> None:
     assert (cleared, cancelled) == (2, 0)
     assert q._queue.qsize() == 1
     assert q._queue.get_nowait().url == "https://example.com/b1"
+
+
+def test_pause_chat_holds_only_own_chat() -> None:
+    """会话级 /pause：暂存本会话任务，/resume 重新入队；/stop 能清暂存。"""
+    q = _queue()
+    msg_a = FakeMsg(chat_id=1001, msg_id=8311)
+    msg_b = FakeMsg(chat_id=2002, msg_id=8312)
+    req_a = _req(msg_a, "https://example.com/pa")
+    req_b = _req(msg_b, "https://example.com/pb")
+    q.pause_chat(1001)
+    assert q.chat_paused(1001) and not q.chat_paused(2002)
+    q._chat_held.extend([req_a, req_b])
+    q._pending_urls.update({dedupe_key(req_a), dedupe_key(req_b)})
+
+    assert q.resume_chat(1001) == 1
+    assert q._queue.get_nowait().url == "https://example.com/pa"
+    assert [r.url for r in q._chat_held] == ["https://example.com/pb"]
+
+    cleared, _ = asyncio.run(q.stop_chat(2002))
+    assert cleared == 1
+    assert q._chat_held == []

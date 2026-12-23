@@ -85,45 +85,60 @@ async def queue_stop_chat(cli: Client, msg: Message) -> None:
 
 
 @Client.on_message(
-    filters.command(["pause", "resume", "queuestatus"])
-    & admin_filter
+    filters.command(["pause", "resume"]) & allowed_users_filter
 )
+async def queue_pause_chat(cli: Client, msg: Message) -> None:
+    """会话级暂停/恢复: /pause /resume 只管当前会话。
+
+    除全局状态外都是用户自己的事（2026-12-23 用户决定）；
+    真要停全局直接找服务端，不在 bot 里留全局开关。
+    """
+    lang = None
+    if msg.from_user:
+        async with get_session() as session:
+            lang = await UserService(session).get_lang(msg.from_user.id)
+    _t = t_[lang]
+    chat_id = msg.chat.id if msg.chat else None
+    if chat_id is None:
+        return
+    if msg.command[0] == "pause":
+        parse_queue.pause_chat(chat_id)
+        text = _t("本会话解析已暂停, 进行中的任务不受影响")
+    else:
+        requeued = parse_queue.resume_chat(chat_id)
+        text = f"{_t('本会话解析已恢复')}, {_t('重新入队')} {requeued} {_t('条')}"
+    await msg.reply(format_label(text))
+
+
+@Client.on_message(filters.command("queuestatus") & admin_filter)
 async def queue_control(cli: Client, msg: Message) -> None:
-    """解析队列控制: /pause /resume /queuestatus（全局，仅管理员）"""
+    """解析队列状态: /queuestatus（全局，仅管理员）"""
     lang = None
     if msg.from_user:
         async with get_session() as session:
             lang = await UserService(session).get_lang(msg.from_user.id)
     _t = t_[lang]
 
-    cmd = msg.command[0]
-    if cmd == "pause":
-        parse_queue.pause()
-        text = _t("解析队列已暂停, 进行中的任务不受影响")
-    elif cmd == "resume":
-        parse_queue.resume()
-        text = _t("解析队列已恢复")
-    else:  # queuestatus
-        s = parse_queue.status()
-        state = _t("运行中") if s["running"] else _t("未启动")
-        if s["paused"]:
-            state = _t("已暂停")
-        tc = s["transcode"]
-        transcode_line = f"\n{_t('转码')}: {tc['active']}/{tc['max_slots']}"
-        if tc["waiting"]:
-            transcode_line += f" ({_t('排队')}: {tc['waiting']})"
-        if tc["jobs"]:
-            names = ", ".join(f"{j['name']}({j['elapsed']:.0f}s)" for j in tc["jobs"])
-            transcode_line += f"\n{names}"
-        ln = s["lanes"]
-        text = (
-            f"{_t('队列状态')}: {state}\n"
-            f"{_t('已完成')}: {s['done']} / {_t('总数')}: {s['total']}\n"
-            f"{_t('剩余')}: {s['pending']}\n"
-            f"{_t('图片道')}: {ln['image_in_use']}/{ln['image_limit']}, "
-            f"{_t('视频道')}: {ln['video_in_use']}/{ln['video_limit']}"
-            f"{transcode_line}"
-        )
+    s = parse_queue.status()
+    state = _t("运行中") if s["running"] else _t("未启动")
+    if s["paused"]:
+        state = _t("已暂停")
+    tc = s["transcode"]
+    transcode_line = f"\n{_t('转码')}: {tc['active']}/{tc['max_slots']}"
+    if tc["waiting"]:
+        transcode_line += f" ({_t('排队')}: {tc['waiting']})"
+    if tc["jobs"]:
+        names = ", ".join(f"{j['name']}({j['elapsed']:.0f}s)" for j in tc["jobs"])
+        transcode_line += f"\n{names}"
+    ln = s["lanes"]
+    text = (
+        f"{_t('队列状态')}: {state}\n"
+        f"{_t('已完成')}: {s['done']} / {_t('总数')}: {s['total']}\n"
+        f"{_t('剩余')}: {s['pending']}\n"
+        f"{_t('图片道')}: {ln['image_in_use']}/{ln['image_limit']}, "
+        f"{_t('视频道')}: {ln['video_in_use']}/{ln['video_limit']}"
+        f"{transcode_line}"
+    )
     await msg.reply(format_label(text))
 
 
