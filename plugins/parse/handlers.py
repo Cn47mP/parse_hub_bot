@@ -111,11 +111,11 @@ async def queue_pause_chat(cli: Client, msg: Message) -> None:
 
 
 @Client.on_message(
-    filters.command(["gpause", "gresume", "gstop", "queuestatus"])
+    filters.command(["gpause", "gresume", "gstop", "status"])
     & admin_filter
 )
 async def queue_control(cli: Client, msg: Message) -> None:
-    """管理员全局队列控制: /gpause /gresume /gstop /queuestatus。
+    """管理员全局队列控制: /gpause /gresume /gstop /status。
 
     与会话级 /pause /resume /stop 两套并存（2026-12-23 用户决定）：
     用户管自己会话，管理员管全局。

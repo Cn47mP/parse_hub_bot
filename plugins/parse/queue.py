@@ -251,7 +251,7 @@ class ParseQueue:
 
     @property
     def worker_count(self) -> int:
-        # 分道总并发（图片道 + 视频道），/queuestatus 展示用。
+        # 分道总并发（图片道 + 视频道），/status 展示用。
         return bs.image_lane_concurrency + bs.video_lane_concurrency
 
     @property
@@ -687,7 +687,7 @@ class ParseQueue:
         return cleared, cancelled
 
     def status(self) -> dict[str, int | bool | dict]:
-        # 转码槽位快照（步骤 3）：/queuestatus 可见在跑的转码与排队数。
+        # 转码槽位快照（步骤 3）：/status 可见在跑的转码与排队数。
         # 函数内导入，避免队列模块与媒体处理模块的顶层 import 耦合。
         from services.lanes import lanes
         from utils.media_processing_unit import transcode_status

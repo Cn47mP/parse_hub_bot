@@ -143,7 +143,7 @@ def test_mpu_instances_share_default_limiter() -> None:
 
 def test_services_media_limiter_reserves_one_worker() -> None:
     """生产调用方：转码槽位固定 1（§15.12 分道后视频道并发 2、转码 1）；
-    且它就是默认共享 limiter，/queuestatus 读到的是同一个。"""
+    且它就是默认共享 limiter，/status 读到的是同一个。"""
     from services.media import TRANSCODE_LIMITER
 
     assert TRANSCODE_LIMITER.max_slots == 1

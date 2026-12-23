@@ -1,8 +1,8 @@
 """白名单统一鉴权入口 + 管理员统一入口。
 
 所有解析相关入口共用 ``is_allowed_user()`` / ``allowed_users_filter``，
-判断只写在这里。队列控制命令（/pause、/resume、/stopqueue、
-/queuestatus）是管理操作，不走白名单，改走 ``is_admin()`` /
+判断只写在这里。全局队列控制命令（/gpause、/gresume、/gstop、
+/status）是管理操作，不走白名单，改走 ``is_admin()`` /
 ``admin_filter``：只有 ``core/config.py`` 的 ``admin_ids``
 （.env 的 ``ADMIN_IDS``）内的用户可用。
 
