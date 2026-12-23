@@ -275,6 +275,41 @@ def test_done_skip_ignores_xsec_token() -> None:
     assert msg.delete_calls == 0  # 跳过, 保留供 /jxjx
 
 
+def test_queue_dedupe_ignores_twitter_share_params() -> None:
+    """同一条 X 帖子带不同 a/s 分享参数同批发送，队列只入一条。
+
+    2026-12-23 实测：两个 a 值不同，队列没认出重复，两条都入队，
+    第二条在 pipeline singleflight 撞上第一条，回复「已有相同任务
+    正在解析」等着，成功后还会再从缓存发一遍。
+    """
+
+    q = _queue()
+    _no_persist(q)
+    msg = FakeMsg(msg_id=8225)
+    url1 = "https://x.com/someone/status/123?a=AAA&s=19"
+    url2 = "https://x.com/someone/status/123?a=BBB&s=19"
+
+    enqueued = asyncio.run(q.submit([_req(msg, url1), _req(msg, url2)]))
+
+    assert enqueued == 1
+
+
+def test_done_skip_ignores_twitter_share_params() -> None:
+    """已完成的 X 帖子换个分享参数重发也应跳过。"""
+
+    q = _queue()
+    _no_persist(q)
+    msg = FakeMsg(msg_id=8226)
+    done_url = "https://x.com/someone/status/123?a=AAA&s=19"
+    new_url = "https://x.com/someone/status/123?a=BBB&s=20&t=xyz"
+    q._add_done(done_key(_req(msg, done_url)))
+
+    enqueued = asyncio.run(q.submit([_req(msg, new_url)]))
+
+    assert enqueued == 0
+    assert msg.delete_calls == 0  # 跳过, 保留供 /jxjx
+
+
 def test_queue_notice_deleted_after_settle() -> None:
     """「已加入解析队列」提示在批次结算后删除（2026-12-23）。"""
     q = _queue()

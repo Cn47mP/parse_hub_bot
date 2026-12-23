@@ -29,14 +29,27 @@ RETRY_DELAYS: tuple[float, ...] = (60, 300, 900)  # 1min / 5min / 15min
 # 每次分享都会变的追踪参数：小红书 xsec_token 每次分享都不同，
 # 不去掉的话同一笔记重新分享就认不出已完成、又重复发一遍。
 _VOLATILE_PARAMS = frozenset({"xsec_token", "xsec_source"})
+# X/Twitter 分享链接的 a/s/t 同样每次分享都不同（2026-12-23 实测：
+# 同一条帖子两个 a 值同批入队，队列没认出重复，靠 pipeline 的
+# singleflight 才撞上，回复「已有相同任务正在解析」）。
+_TWITTER_HOSTS = frozenset(
+    {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "fixupx.com", "www.fixupx.com"}
+)
+_TWITTER_VOLATILE_PARAMS = frozenset({"a", "s", "t"})
 
 
 def normalize_done_url(url: str) -> str:
     """URL 归一化：只去掉易变追踪参数，其余原样。"""
-    if "xsec_" not in url:
-        return url
     parts = urlsplit(url)
-    query = urlencode([(k, v) for k, v in parse_qsl(parts.query) if k not in _VOLATILE_PARAMS])
+    if not parts.query:
+        return url
+    volatile = _VOLATILE_PARAMS
+    if (parts.hostname or "").lower() in _TWITTER_HOSTS:
+        volatile = volatile | _TWITTER_VOLATILE_PARAMS
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    if not any(k in volatile for k, _ in pairs):
+        return url
+    query = urlencode([(k, v) for k, v in pairs if k not in volatile])
     return urlunsplit(parts._replace(query=query))
 
 
