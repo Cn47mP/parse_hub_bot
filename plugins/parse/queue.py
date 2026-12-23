@@ -198,7 +198,7 @@ class ParseQueue:
         self._resume_event.set()
         self._started = False
         self._stopping = False
-        # 调度器已取走、正卡在 resume 等待的任务（暂停时 /stopqueue
+        # 调度器已取走、正卡在 resume 等待的任务（暂停时 /stop
         # 也要能清掉它，批次 B #6）
         self._held_req: ParseRequest | None = None
         # 会话级暂停：暂停的会话集合 + 被调度器暂存的该会话任务
@@ -955,7 +955,7 @@ class ParseQueue:
                 return
             req = await self._queue.get()
             # 先取后等：pause 后已醒来的调度器也不得开始新解析。
-            # held 登记使暂停期间 /stopqueue 能清掉这条（批次 B #6：
+            # held 登记使暂停期间 /stop 能清掉这条（批次 B #6：
             # 此前它不在队列里，clear 清不到、resume 后照跑）。
             self._held_req = req
             await self._resume_event.wait()

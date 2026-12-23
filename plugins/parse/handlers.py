@@ -59,10 +59,10 @@ def _extract_parse_urls(text: str) -> tuple[list[str], bool]:
 
 
 @Client.on_message(
-    filters.command(["stop", "stopqueue"]) & allowed_users_filter
+    filters.command("stop") & allowed_users_filter
 )
 async def queue_stop_chat(cli: Client, msg: Message) -> None:
-    """会话级停止: /stop /stopqueue 只停当前会话的解析。
+    """会话级停止: /stop 只停当前会话的解析。
 
     各自会话各自的权限（2026-12-23 用户决定），白名单用户即可，
     不需要管理员；其他会话的任务不受影响。
@@ -111,7 +111,7 @@ async def queue_pause_chat(cli: Client, msg: Message) -> None:
 
 
 @Client.on_message(
-    filters.command(["gpause", "gresume", "gstop", "gstopqueue", "queuestatus"])
+    filters.command(["gpause", "gresume", "gstop", "queuestatus"])
     & admin_filter
 )
 async def queue_control(cli: Client, msg: Message) -> None:
@@ -135,7 +135,7 @@ async def queue_control(cli: Client, msg: Message) -> None:
         parse_queue.resume()
         await msg.reply(format_label(_t("全局解析队列已恢复")))
         return
-    if cmd in ("gstop", "gstopqueue"):
+    if cmd == "gstop":
         cleared, cancelled = await parse_queue.stop_all()
         text = (
             f"{_t('已全局停止解析')}: "
