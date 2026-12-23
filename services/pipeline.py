@@ -760,7 +760,11 @@ class ParsePipeline:
         # 批量链接后面的任务不会还没开始干活就超时（审计第五批 #2）。
         await lanes.acquire_parse(priority=url_parse_priority(self._url))
         try:
-            return await self._step("解析", lambda: ps.parse(self._url), timeout=PARSE_STEP_TIMEOUT)
+            return await self._step(
+                "解析",
+                lambda: ps.parse(self._url, hdr_passthrough=self._hdr_passthrough),
+                timeout=PARSE_STEP_TIMEOUT,
+            )
         finally:
             lanes.release_parse()
 

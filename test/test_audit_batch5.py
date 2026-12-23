@@ -221,7 +221,7 @@ def test_parse_queue_wait_not_counted_in_timeout(monkeypatch):
     pipe = _pipeline()
 
     class _PS:
-        async def parse(self, url):
+        async def parse(self, url, **kwargs):
             return "parsed"
 
     async def main():

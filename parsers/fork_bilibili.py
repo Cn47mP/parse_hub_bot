@@ -46,6 +46,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -78,6 +79,23 @@ logger = logger.bind(name="ForkBili")
 DASH_MAX_QN = 80
 # 只用 AVC 视频轨：Telegram 不二压，HEV/AV1 在部分老设备上直接不展示。
 _DASH_VIDEO_CODEC_PREFIX = "avc1"
+# HDR 档 id：125 HDR 真彩 / 126 杜比视界（HEVC Main10）。playurl
+# fnval=4048 已含 HDR 位，清单里本来就有这两档，只是默认选流过滤掉；
+# /cfg「HDR 视频直通」开时优先选它们（免费 HDR 视频非大会员也能拿到，
+# 大会员档则取决于 SESSDATA 账号权益，拿不到自动回退 AVC 逻辑）。
+_HDR_STREAM_IDS = {125, 126}
+
+# 本任务是否开启 HDR 直通：ParseService.parse 注入，解析器选流时读。
+# ContextVar 按任务隔离，并发任务互不串扰。
+_hdr_passthrough_ctx: ContextVar[bool] = ContextVar("hdr_passthrough", default=False)
+
+
+def set_hdr_passthrough(value: bool) -> Token:
+    return _hdr_passthrough_ctx.set(value)
+
+
+def reset_hdr_passthrough(token: Token) -> None:
+    _hdr_passthrough_ctx.reset(token)
 _BILI_REFERER = "https://www.bilibili.com"
 # Range 分片下载：一片 4MB，一片最多重试 3 次，4 路并行（限并发防 CDN 429）。
 _DASH_RANGE_CHUNK = 4 * 1024 * 1024
@@ -412,6 +430,8 @@ def select_dash_pair(
     video_streams: list[dict[str, Any]],
     audio_streams: list[dict[str, Any]],
     sizes: dict[str, int],
+    *,
+    prefer_hdr: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """从 DASH 清单里挑一对音视频流：AVC、64≤画质≤1080p。
 
@@ -419,7 +439,38 @@ def select_dash_pair(
     同 id 比 bandwidth/分辨率；音频优先 mp4a（Dolby ec-3/FLAC
     不优先于 AAC），再比 id/bandwidth。主地址不可达但备用可达
     的流提升备用后参与。结构异常的流元素直接过滤。
+
+    prefer_hdr（/cfg「HDR 视频直通」开）：清单里有 HDR 档
+    （id 125/126）就优先选它，音轨规则不变；没有则回退 AVC 逻辑。
     """
+    if prefer_hdr:
+        hdr_videos = []
+        for s in video_streams if isinstance(video_streams, list) else []:
+            if not isinstance(s, dict):
+                continue
+            if not str(s.get("mimeType") or "").startswith("video/"):
+                continue
+            if _stream_id(s) not in _HDR_STREAM_IDS or not s.get("baseUrl"):
+                continue
+            if promoted := _promote_reachable(s, sizes):
+                hdr_videos.append(promoted)
+        if hdr_videos:
+            hdr_videos.sort(
+                key=lambda s: (
+                    _stream_id(s),
+                    _stream_num(s, "bandwidth"),
+                    _stream_num(s, "width") * _stream_num(s, "height"),
+                ),
+                reverse=True,
+            )
+            audios = _select_audio(audio_streams, sizes)
+            if audios:
+                logger.info(
+                    f"HDR 直通选流: id={_stream_id(hdr_videos[0])} "
+                    f"codecs={hdr_videos[0].get('codecs')} "
+                    f"{_stream_num(hdr_videos[0], 'width')}x{_stream_num(hdr_videos[0], 'height')}"
+                )
+                return hdr_videos[0], audios[0]
     videos = []
     for s in video_streams if isinstance(video_streams, list) else []:
         if not isinstance(s, dict):
@@ -440,6 +491,16 @@ def select_dash_pair(
         ),
         reverse=True,
     )
+    audios = _select_audio(audio_streams, sizes)
+    if not videos or not audios:
+        return None
+    return videos[0], audios[0]
+
+
+def _select_audio(
+    audio_streams: list[dict[str, Any]], sizes: dict[str, int]
+) -> list[dict[str, Any]]:
+    """音频流排序：mp4a（AAC）优先，再比 id/bandwidth；不可达的剔除。"""
     audios = []
     for s in audio_streams if isinstance(audio_streams, list) else []:
         if not isinstance(s, dict):
@@ -456,9 +517,7 @@ def select_dash_pair(
         ),
         reverse=True,
     )
-    if not videos or not audios:
-        return None
-    return videos[0], audios[0]
+    return audios
 
 
 class ForkBiliAPI(BiliAPI):
@@ -591,7 +650,7 @@ async def _try_dash_select(
         sizes = dict(
             zip(probe_urls, await asyncio.gather(*(probe_one(u) for u in probe_urls)), strict=True)
         )
-        pair = select_dash_pair(videos, audios, sizes)
+        pair = select_dash_pair(videos, audios, sizes, prefer_hdr=_hdr_passthrough_ctx.get())
         if pair is None:
             logger.info("DASH 无可用流组合，回退匿名 mp4")
             return None

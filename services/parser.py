@@ -44,6 +44,7 @@ from urlextract import URLExtract
 
 from core import pl_cfg
 from log import logger, redact_text, redact_url
+from parsers.fork_bilibili import reset_hdr_passthrough, set_hdr_passthrough
 from parsers.hub import ForkParseHub
 from utils.helpers import to_list
 
@@ -548,7 +549,17 @@ class ParseService:
             cookie = pl_cfg.roll_cookie(platform_id, exclude=tried)
         return cookie.get_secret_value() if cookie else None
 
-    async def parse(self, url: str, *, timeout: float | None = None) -> AnyParseResult:
+    async def parse(
+        self, url: str, *, timeout: float | None = None, hdr_passthrough: bool = False
+    ) -> AnyParseResult:
+        # HDR 直通开关注入解析器上下文（B 站选流据此优先 HDR 档）
+        token = set_hdr_passthrough(hdr_passthrough)
+        try:
+            return await self._parse(url, timeout=timeout)
+        finally:
+            reset_hdr_passthrough(token)
+
+    async def _parse(self, url: str, *, timeout: float | None = None) -> AnyParseResult:
         url = self._pick_url(url)
         p = self.get_platform(url)
         logger.debug(f"开始解析 platform={p.id} host={_log_host(url)}")

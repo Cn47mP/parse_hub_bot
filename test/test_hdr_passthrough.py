@@ -159,3 +159,30 @@ def test_hdr_switch_off_transcodes_to_h264(tmp_path: Path) -> None:
     stream = _video_stream(result.output_paths[0])
     assert stream["codec_name"] == "h264"
     assert stream["pix_fmt"] == "yuv420p"
+
+
+def _dash_stream(sid: int, codecs: str, url: str, **kw) -> dict:
+    return {"id": sid, "codecs": codecs, "mimeType": "video/mp4",
+            "baseUrl": url, "width": 3840, "height": 1920, "bandwidth": 1000, **kw}
+
+
+def test_bilibili_select_prefers_hdr_when_enabled() -> None:
+    from parsers.fork_bilibili import select_dash_pair
+
+    videos = [
+        _dash_stream(125, "hev1.2.4.L156.90", "https://x/hdr.m4s"),
+        _dash_stream(80, "avc1.640032", "https://x/avc.m4s"),
+    ]
+    audios = [{"id": 30280, "codecs": "mp4a.40.2", "mimeType": "audio/mp4",
+               "baseUrl": "https://x/a.m4a", "bandwidth": 100}]
+    sizes = dict.fromkeys(("https://x/hdr.m4s", "https://x/avc.m4s", "https://x/a.m4a"), 10)
+
+    pair = select_dash_pair(videos, audios, sizes, prefer_hdr=True)
+    assert pair is not None and pair[0]["id"] == 125
+    # 开关关：照旧 AVC 1080p，不拿 HDR
+    pair = select_dash_pair(videos, audios, sizes)
+    assert pair is not None and pair[0]["id"] == 80
+    # HDR 流不可达：回退 AVC，不整单失败
+    sizes["https://x/hdr.m4s"] = 0
+    pair = select_dash_pair(videos, audios, sizes, prefer_hdr=True)
+    assert pair is not None and pair[0]["id"] == 80

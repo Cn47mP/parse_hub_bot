@@ -136,7 +136,9 @@ async def call_inline_parse(cli: Client, inline_query: InlineQuery) -> None:
 
         parse_result = await parse_cache.get(raw_url)
         if parse_result is None:
-            parse_result = await ParseService().parse(inline_query.query, timeout=60)
+            parse_result = await ParseService().parse(
+                inline_query.query, timeout=60, hdr_passthrough=config.hdr_passthrough
+            )
             await parse_cache.set(raw_url, parse_result)
 
         results = await build_inline_results(parse_result, cli, lang, config)
