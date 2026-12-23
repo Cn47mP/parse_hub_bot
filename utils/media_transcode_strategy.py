@@ -11,12 +11,33 @@ test/test_media_transcode.py::test_sw_transcode_tiers / test_hw_transcode_cmd �
   （2026-12-19）。720 以下没测过，保持 slow/medium 不动。
 - 只有 >1800s 且 height > 720 时才降到 720p（scale=-2:720）；4K 输出保留。
 - 奇数宽高偶数化（trunc/2*2）：yuv420p 要求偶数尺寸，奇数源必转码失败。
-- 硬件两档：<=600s p5/23；>600s p4/26（nvenc/qsv/videotoolbox 同表）。
+- 硬件两档（<=600s / >600s）按编码器分参数（批次 D #7，参数表在
+  media_probe.hw_encoder_quality_args，与探测试跑共享）：
+  nvenc p5/p4 + -rc vbr -cq 23/26；qsv -preset fast
+  -global_quality 23/26；videotoolbox -q:v 55/45（越大越好）。
+
+命令统一：-nostdin -nostats（不读 stdin、不刷进度到 stderr，
+批次 D #10）；-map 0:v:0 与 -map 0:a:0? 显式选主视频/第一音轨，
+与探测层跳过 attached_pic 的判定统一（批次 D #9）；音频重编码
+统一 -c:a aac -ac 2 -b:a 192k（降混成立体声，不让多声道/高码率
+原样进 mp4）。
 """
 
 from pathlib import Path
 
-from utils.media_probe import FFMPEG
+from utils.media_probe import FFMPEG, hw_encoder_quality_args
+
+# 音频重编码统一参数：AAC 立体声 192k（SW/HW/pad/remux/merge 共用语义）。
+AUDIO_REENCODE_ARGS = ["-c:a", "aac", "-ac", "2", "-b:a", "192k"]
+
+
+def audio_args(has_audio: bool, audio_copy: bool) -> list[str]:
+    """按判定生成音频参数：无音轨不加；可 copy 直接 copy；否则统一重编码。"""
+    if not has_audio:
+        return []
+    # AAC-LC/MP3 立体声直接 copy 不重编码（判定见 media_probe.audio_can_copy，
+    # HE-AAC/多声道/Opus 等回退重编码）；省 CPU 且避免音质二次损失
+    return ["-c:a", "copy"] if audio_copy else list(AUDIO_REENCODE_ARGS)
 
 
 def build_sw_transcode_cmd(
@@ -48,8 +69,13 @@ def build_sw_transcode_cmd(
 
     cmd = [
         FFMPEG,
+        "-nostdin",
+        "-nostats",
         "-i",
         str(file_path),
+        "-map",
+        "0:v:0",
+        *(["-map", "0:a:0?"] if has_audio else []),
         "-c:v",
         "libx264",
         "-preset",
@@ -61,12 +87,10 @@ def build_sw_transcode_cmd(
         "yuv420p",
         "-movflags",
         "+faststart",
+        *audio_args(has_audio, audio_copy),
+        "-y",
+        str(out),
     ]
-    if has_audio:
-        # AAC-LC 立体声直接 copy 不重编码（判定见 media_probe.audio_can_copy，
-        # HE-AAC/多声道回退重编码）；省 CPU 且避免音质二次损失
-        cmd += ["-c:a", "copy" if audio_copy else "aac"]
-    cmd += ["-y", str(out)]
     return cmd
 
 
@@ -79,33 +103,31 @@ def build_hw_transcode_cmd(
     has_audio: bool,
     audio_copy: bool = False,
 ) -> list[str]:
-    """硬件编码命令（映射到等效 crf 档位）；失败回退 libx264 由调用方处理"""
-    crf_map = {
-        "h264_nvenc": {"short": "23", "long": "26"},
-        "h264_qsv": {"short": "23", "long": "26"},
-        "h264_videotoolbox": {"short": "23", "long": "26"},
-    }
-    crf = crf_map.get(encoder, {"short": "23", "long": "26"})["long" if duration > 600 else "short"]
+    """硬件编码命令（按编码器分 preset/质量参数）；失败回退 libx264 由调用方处理。
+
+    height 只为与 SW 签名对齐：硬件路径不降分辨率（全分辨率保留），
+    仅偶数化。
+    """
     cmd = [
         FFMPEG,
+        "-nostdin",
+        "-nostats",
         "-i",
         str(file_path),
+        "-map",
+        "0:v:0",
+        *(["-map", "0:a:0?"] if has_audio else []),
         "-c:v",
         encoder,
-        "-preset",
-        "p5" if duration <= 600 else "p4",
-        "-crf",
-        crf,
+        *hw_encoder_quality_args(encoder, duration),
         "-vf",
         "scale=trunc(iw/2)*2:trunc(ih/2)*2",
         "-pix_fmt",
         "yuv420p",
         "-movflags",
         "+faststart",
+        *audio_args(has_audio, audio_copy),
+        "-y",
+        str(out),
     ]
-    if has_audio:
-        # AAC-LC 立体声直接 copy 不重编码（判定见 media_probe.audio_can_copy，
-        # HE-AAC/多声道回退重编码）；省 CPU 且避免音质二次损失
-        cmd += ["-c:a", "copy" if audio_copy else "aac"]
-    cmd += ["-y", str(out)]
     return cmd

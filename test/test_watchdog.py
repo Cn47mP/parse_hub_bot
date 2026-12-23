@@ -22,6 +22,7 @@ def watchdog_state(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     monkeypatch.setattr(watchdog, "STOP_TIMEOUT", 0.03)
     watchdog._grace_task = None
     watchdog._disconnected_at = None
+    watchdog._stopping = False
     return exit_codes
 
 

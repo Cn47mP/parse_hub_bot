@@ -62,8 +62,8 @@ def test_callback_counts_as_progress(tmp_path):
     cb = PipelineProgressCallback(cast(Any, SimpleNamespace()), _t=cast(Any, lambda s: s))
 
     async def progressing_via_callback():
-        for _i in range(10):
-            cb.last_progress_at = time.monotonic()
+        for i in range(10):
+            await cb((i + 1) * 1000, 100_000, "bytes")
             await asyncio.sleep(0.1)
         return "done"
 

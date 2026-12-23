@@ -83,18 +83,37 @@ _BILI_REFERER = "https://www.bilibili.com"
 _DASH_RANGE_CHUNK = 4 * 1024 * 1024
 _DASH_RANGE_RETRIES = 3
 _DASH_RANGE_CONCURRENCY = 4
+# 单文件总量上限：与 pipeline 单任务下载总量上限（8GB）衔接，
+# probe 出的 total 超限在建文件/预分配/建任务前就拒绝（批次 D #2）。
+_RANGE_MAX_TOTAL_BYTES = 8 * 1024**3
 
 
 class _RetryableFetch(Exception):
     """Range 分片下载里可重试的失败（网络抖动、429、5xx）。"""
 
 
-def _parse_content_range_total(header: str | None) -> int | None:
-    """从 Content-Range: bytes 0-0/9073844 取总量；格式不对返回 None。"""
+def _parse_content_range(header: str | None) -> tuple[int, int, int | None] | None:
+    """解析 Content-Range: bytes <start>-<end>/<total|*>。
+
+    返回 (start, end, total)；total 为 * 时 total=None；
+    头缺失/格式不对返回 None。start>end 也算格式不对。
+    """
     if not header:
         return None
-    match = re.fullmatch(r"bytes\s+\d+-\d+/(\d+)", header.strip(), re.IGNORECASE)
-    return int(match.group(1)) if match else None
+    match = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", header.strip(), re.IGNORECASE)
+    if not match:
+        return None
+    start, end = int(match.group(1)), int(match.group(2))
+    if start > end:
+        return None
+    total = None if match.group(3) == "*" else int(match.group(3))
+    return start, end, total
+
+
+def _parse_content_range_total(header: str | None) -> int | None:
+    """从 Content-Range: bytes 0-0/9073844 取总量；格式不对返回 None。"""
+    parsed = _parse_content_range(header)
+    return parsed[2] if parsed else None
 
 
 def _dash_range_headers() -> dict[str, str]:
@@ -126,13 +145,37 @@ async def _probe_range_total(
             **({"extensions": extensions} if extensions else {}),
         ) as response:
             if response.status_code == 206:
-                return _parse_content_range_total(response.headers.get("Content-Range"))
+                parsed = _parse_content_range(response.headers.get("Content-Range"))
+                # 探的是 bytes=0-0，回的区间错位说明节点不可信，总量不能用
+                if parsed is None or parsed[0] != 0 or parsed[1] != 0:
+                    return None
+                return parsed[2]
             if response.status_code == 200:
                 length = response.headers.get("Content-Length")
                 return int(length) if length and length.isdigit() else None
             return None
     except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, httpx.ReadError):
         return None
+
+
+async def _read_range_body(response: httpx.Response, expected: int) -> bytes:
+    """流式读分片 body，累计超 expected 立即断开判可重试失败。
+
+    不 aread() 全量入内存：服务器回整文件/超长 body 时最多多读一块
+    就退出 async with 断开连接，不把任意大的 body 吞进内存（批次 D #2）。
+    """
+    buf = bytearray()
+    async for chunk in response.aiter_bytes():
+        if not chunk:
+            continue
+        buf += chunk
+        if len(buf) > expected:
+            raise _RetryableFetch(
+                f"分片大小不匹配: 期望 {expected} 字节, 实际超过 {expected} 字节（已断开）"
+            )
+    if len(buf) != expected:
+        raise _RetryableFetch(f"分片大小不匹配: 期望 {expected} 字节, 实际 {len(buf)} 字节")
+    return bytes(buf)
 
 
 async def _fetch_range(
@@ -144,8 +187,13 @@ async def _fetch_range(
     max_retries: int = _DASH_RANGE_RETRIES,
     headers: dict[str, str] | None = None,
     extensions: dict | None = None,
+    total: int | None = None,
 ) -> bytes:
-    """拿一段 Range 字节；只重试网络抖动/429/5xx，4xx 等系统性失败直接抛。"""
+    """拿一段 Range 字节；只重试网络抖动/429/5xx 与分片内容不一致
+    （Content-Range 错位、长度截断/超长、200 整文件），4xx 等系统性
+    失败直接抛。total 是下载层 probe 出的文件总量（可为 None），
+    206 的 Content-Range total 为数字时必须与它一致（批次 D #2）。
+    """
     expected = end - start + 1
     last_error: Exception | None = None
     for attempt in range(max_retries + 1):
@@ -159,19 +207,66 @@ async def _fetch_range(
                 status = response.status_code
                 if status == 429 or 500 <= status < 600:
                     raise _RetryableFetch(f"HTTP {status}")
+                if status == 200:
+                    # 服务器忽略 Range 回整文件：只有「从 0 开始且整文件
+                    # 恰好就是这一片」（total==expected，或未知 total 时
+                    # 流式读到恰好 expected 字节，超长会断开判失败）才
+                    # 接受；否则绝不把整文件当分片拼，判可重试失败换节点。
+                    if start != 0 or (total is not None and total != expected):
+                        raise _RetryableFetch(
+                            f"分片下载失败: HTTP 200 整文件响应与请求区间 {start}-{end} 不符"
+                        )
+                    return await _read_range_body(response, expected)
                 if status != 206:
                     raise DownloadError(f"分片下载失败: HTTP {status}")
-                data = await response.aread()
-            if len(data) != expected:
-                raise DownloadError(f"分片大小不匹配: 期望 {expected} 字节, 实际 {len(data)} 字节")
-            return data
+                parsed = _parse_content_range(response.headers.get("Content-Range"))
+                if parsed is None or parsed[0] != start or parsed[1] != end:
+                    raise _RetryableFetch(
+                        f"分片 Content-Range 错位: 请求 {start}-{end}, "
+                        f"响应 {response.headers.get('Content-Range')!r}"
+                    )
+                range_total = parsed[2]
+                if range_total is not None and (
+                    range_total <= end or (total is not None and range_total != total)
+                ):
+                    raise _RetryableFetch(
+                        f"分片 Content-Range 总量不一致: 响应总量 {range_total}, "
+                        f"probe 总量 {total}"
+                    )
+                # 不拿 Content-Length 提前判：gzip 等编码下它与解码后
+                # 长度不一致，流式累计校验已覆盖截断/超长。
+                return await _read_range_body(response, expected)
         except _RetryableFetch as e:
             last_error = e
-        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, httpx.ReadError) as e:
+        except (
+            httpx.TimeoutException,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+            httpx.ReadError,
+            httpx.StreamError,
+        ) as e:
             last_error = e
         if attempt < max_retries:
             await asyncio.sleep(2**attempt)
-    raise DownloadError(f"分片下载失败（重试 {max_retries} 次）: {type(last_error).__name__}")
+    # 自家 _RetryableFetch 的文案不含 URL 可带上；httpx 异常文案可能带
+    # 带签名的完整 URL，只报类型名。
+    detail = str(last_error) if isinstance(last_error, _RetryableFetch) else type(last_error).__name__
+    raise DownloadError(f"分片下载失败（重试 {max_retries} 次）: {detail}")
+
+
+def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
+    """pwrite 循环写满：部分写就补写剩余部分，返回值 <=0 报错。
+
+    os.pwrite 不保证一次写满（信号打断/配额等），只写一半就当成功
+    会在预分配文件里留零洞且总大小还对得上（批次 D #2）。
+    """
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.pwrite(fd, view[written:], offset + written)
+        if n <= 0:
+            raise OSError(f"pwrite 返回 {n}，分片写入未完成（已写 {written}/{len(view)} 字节）")
+        written += n
 
 
 async def _download_range_file(
@@ -184,46 +279,70 @@ async def _download_range_file(
     concurrency: int = _DASH_RANGE_CONCURRENCY,
     headers: dict[str, str] | None = None,
     extensions: dict | None = None,
+    max_total: int = _RANGE_MAX_TOTAL_BYTES,
 ) -> Path:
-    """用 Range 分片并行下载一条 DASH 流（.m4s），写到 dest。
+    """用 Range 分片并行下载一条流（B 站 .m4s / 抖音视频共用），写到 dest。
 
     B 站 CDN 对 .m4s 不接受整文件 GET（回 567），必须按 Range 一段段拿；
-    先 Range 0-0 探总量，预分配文件后按 chunk_size 分段、限并发并行拿，
-    各段 pwrite 到自己的偏移，拿完校验总字节数。单段重试在 _fetch_range
-    内（网络抖动/429/5xx）；任一段系统性失败等全部段收尾后抛
-    DownloadError，不静默产出坏文件。
+    先 Range 0-0 探总量，probe total 超 max_total（默认 8GB，与 pipeline
+    单任务上限衔接）在建 dest/预分配/建任务前抛 DownloadError。
+    之后预分配文件，固定 concurrency 个 worker 从分片索引迭代器拉片
+    （不为每片建 task、不物化分片列表，百万片不爆内存），各段 pwrite
+    到自己的偏移；任一 worker 失败取消其余 worker。单段重试在
+    _fetch_range 内（网络抖动/429/5xx/内容不一致）。成功以实际累计
+    downloaded == total 为准，不只看预分配后的 st_size。
     """
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size 必须为正: {chunk_size}")
+    if max_total <= 0:
+        raise ValueError(f"max_total 必须为正: {max_total}")
     async with httpx.AsyncClient(
         proxy=proxy, timeout=httpx.Timeout(120.0, connect=15.0)
     ) as client:
         total = await _probe_range_total(client, url, headers=headers, extensions=extensions)
-        if not total:
+        if not total or total <= 0:
             raise DownloadError(f"DASH 流大小探测失败: host={urlparse(url).hostname}")
+        if total > max_total:
+            raise DownloadError(
+                f"Range 下载总量超限: probe 总量 {total} 字节 > 上限 {max_total} 字节"
+            )
         dest.parent.mkdir(parents=True, exist_ok=True)
-        ranges = [
-            (start, min(start + chunk_size - 1, total - 1))
-            for start in range(0, total, chunk_size)
-        ]
-        semaphore = asyncio.Semaphore(max(1, concurrency))
+        chunk_count = (total + chunk_size - 1) // chunk_size
+        # 索引迭代器是惰性的 range 迭代，不物化分片列表；worker 拉取
+        # 索引与自增之间没有 await，单线程事件循环里不会重复拉同一片。
+        chunk_indexes = iter(range(chunk_count))
         downloaded = 0
         fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
         try:
             os.ftruncate(fd, total)
 
-            async def fetch_one(start: int, end: int) -> None:
+            async def worker() -> None:
                 nonlocal downloaded
-                async with semaphore:
-                    data = await _fetch_range(client, url, start, end, headers=headers, extensions=extensions)
-                # pwrite 带偏移写，并行段互不干扰；写盘是同步 IO 但 4MB 量级可接受
-                os.pwrite(fd, data, start)
-                downloaded += len(data)
-                if progress is not None:
-                    await progress(downloaded, total)
+                for index in chunk_indexes:
+                    start = index * chunk_size
+                    end = min(start + chunk_size - 1, total - 1)
+                    data = await _fetch_range(
+                        client, url, start, end,
+                        headers=headers, extensions=extensions, total=total,
+                    )
+                    # pwrite 带偏移写，并行段互不干扰；写盘是同步 IO 但 4MB 量级可接受
+                    try:
+                        _pwrite_all(fd, data, start)
+                    except OSError as e:
+                        raise DownloadError(f"分片写入失败: {e}") from e
+                    downloaded += len(data)
+                    if progress is not None:
+                        await progress(downloaded, total)
 
-            # 任一段失败取消其余段，不再等全部段下完才报错（审计第五批 #4）
-            await gather_cancel_others(*(fetch_one(start, end) for start, end in ranges))
+            # 固定 worker 池；任一失败取消其余 worker，不等全部片下完才报错
+            worker_count = max(1, min(concurrency, chunk_count))
+            await gather_cancel_others(*(worker() for _ in range(worker_count)))
         finally:
             os.close(fd)
+        if downloaded != total:
+            raise DownloadError(
+                f"DASH 流下载不完整: 期望 {total} 字节, 实际累计下载 {downloaded} 字节"
+            )
         if dest.stat().st_size != total:
             raise DownloadError(
                 f"DASH 流下载不完整: 期望 {total} 字节, 实际 {dest.stat().st_size} 字节"
@@ -488,19 +607,27 @@ class ForkBiliVideoParseResult(BiliVideoParseResult):
                 continue
             video_path = Path(mf.path)
             audio_path = output_dir / f"{video_path.stem}_audio.m4a"
-            await _download_file(
-                audio_url,
-                audio_path,
-                headers={"referer": _BILI_REFERER, "User-Agent": UA},
-                proxy=proxy,
-                connections=connections,
-            )
+            merged: Path | None = None
             try:
-                merged = await merge_av_tracks(video_path, audio_path, output_dir, logger=logger.info)
-            except Exception as e:
-                raise DownloadError(f"DASH 音视频合并失败: {type(e).__name__}: {redact_text(str(e))}") from e
+                await _download_file(
+                    audio_url,
+                    audio_path,
+                    headers={"referer": _BILI_REFERER, "User-Agent": UA},
+                    proxy=proxy,
+                    connections=connections,
+                )
+                try:
+                    merged = await merge_av_tracks(video_path, audio_path, output_dir, logger=logger.info)
+                except Exception as e:
+                    raise DownloadError(f"DASH 音视频合并失败: {type(e).__name__}: {redact_text(str(e))}") from e
             finally:
-                audio_path.unlink(missing_ok=True)
+                # 合并成功/失败都删双轨（失败重试会重下）：残留的
+                # _video.m4s/_audio.m4a 会被 /zip 一起打包（批次 D #5）。
+                # merged 与某轨同路径时（原地合并）不删产物本身。
+                if merged is None or Path(merged) != audio_path:
+                    audio_path.unlink(missing_ok=True)
+                if merged is None or Path(merged) != video_path:
+                    video_path.unlink(missing_ok=True)
             mf.path = merged
         return result
 
@@ -533,17 +660,25 @@ class ForkBiliVideoParseResult(BiliVideoParseResult):
             stem = self.name if len(refs) == 1 else f"{i + 1:03d}_{self.name}"
             video_path = output_dir / f"{stem}_video.m4s"
             audio_path = output_dir / f"{stem}_audio.m4a"
-            # 音视频双轨并行下载（各轨内部分片再并行，单段重试防 429）
-            await gather_cancel_others(
-                _download_range_file(ref.url, video_path, proxy=proxy, progress=dl_progress),
-                _download_range_file(ref.dash_audio_url, audio_path, proxy=proxy),
-            )
+            merged: Path | None = None
             try:
-                merged = await merge_av_tracks(video_path, audio_path, output_dir, logger=logger.info)
-            except Exception as e:
-                raise DownloadError(f"DASH 音视频合并失败: {type(e).__name__}: {redact_text(str(e))}") from e
+                # 音视频双轨并行下载（各轨内部分片再并行，单段重试防 429）
+                await gather_cancel_others(
+                    _download_range_file(ref.url, video_path, proxy=proxy, progress=dl_progress),
+                    _download_range_file(ref.dash_audio_url, audio_path, proxy=proxy),
+                )
+                try:
+                    merged = await merge_av_tracks(video_path, audio_path, output_dir, logger=logger.info)
+                except Exception as e:
+                    raise DownloadError(f"DASH 音视频合并失败: {type(e).__name__}: {redact_text(str(e))}") from e
             finally:
-                audio_path.unlink(missing_ok=True)
+                # 合并成功/失败（及下载失败）都删双轨，失败重试会重下；
+                # 残留 _video.m4s 会被 /zip 一起打包（批次 D #5）。
+                # merged 与某轨同路径时（原地合并）不删产物本身。
+                if merged is None or Path(merged) != video_path:
+                    video_path.unlink(missing_ok=True)
+                if merged is None or Path(merged) != audio_path:
+                    audio_path.unlink(missing_ok=True)
             files.append(
                 VideoFile(path=merged, width=ref.width, height=ref.height, duration=ref.duration)
             )

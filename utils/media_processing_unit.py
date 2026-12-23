@@ -27,6 +27,7 @@ from utils.media_image import ImageProcessor
 from utils.media_probe import (
     FFMPEG,
     FFPROBE,
+    IMAGE_CODEC_EXTENSIONS,
     _encoder_really_works,
     _safe_float,
     detect_hw_encoder,
@@ -37,12 +38,15 @@ from utils.media_probe import (
     get_video_codec,
     get_video_height,
     is_faststart,
+    is_static_image_probe,
+    probe_file,
 )
 from utils.media_transcode_runner import (
     DEFAULT_TRANSCODE_SLOTS,
     Executor,
     TranscodeLimiter,
     get_default_limiter,
+    reserve_unique_output,
     run_transcode,
 )
 from utils.media_transcode_strategy import (
@@ -135,29 +139,34 @@ class MediaProcessingUnit:
     # ------------------------------------------------------------------ #
 
     async def process(self, file_path: str | Path) -> MediaProcessResult:
+        # 内容嗅探以 probe 为准（批次 D #14）：.jpg 装视频判 video，
+        # .mov 装 JPEG 判 image，扩展名只在 probe 为空时兜底。
         media_type = await get_media_type_by_mime(file_path)
-        # 扩展名是视频（如 .mov）但内容其实是单帧 JPEG 的情况：微博实况照片的静态部分
-        # 经常被下载成 .mov，ffprobe 报 format_name=jpeg_pipe / codec=mjpeg / 无时长。
-        # 按视频走转码只会得到一帧伪视频，且取时长时因 'N/A' 崩溃，故改判为图片。
-        if media_type == "video":
+        if media_type == "image":
+            # 静态图容器泛化（原 jpeg_pipe 特例）：*_pipe/image codec
+            # 静态图按 codec 规范扩展名。微博实况静态部分常被下载成
+            # .mov（jpeg_pipe/mjpeg），Telegram 发送照片会因后缀非法
+            # 报 400 PHOTO_EXT_INVALID，故复制成规范后缀再按图片处理。
+            # 目标名唯一化防同 stem 碰撞。
             try:
-                container = await get_container(file_path)
+                probe = await probe_file(Path(file_path))
             except Exception:
-                container = ""
-            if container == "jpeg_pipe":
-                self.logger(f"扩展名判为视频但实为静态图片(jpeg_pipe)，按图片处理: {file_path}")
-                media_type = "image"
-                # 这类文件常被命名为 .mov/.mp4（内容其实是 JPEG）。Telegram 发送照片时
-                # 会因后缀非法报 400 PHOTO_EXT_INVALID，故复制成 .jpg 再按图片处理。
+                probe = None
+            if probe is not None and is_static_image_probe(probe):
+                canonical_ext = IMAGE_CODEC_EXTENSIONS.get(probe.video_codec)
                 src = Path(file_path)
-                if src.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
-                    dst = self.output_dir / (src.stem + ".jpg")
+                if canonical_ext and src.suffix.lower() not in {
+                    canonical_ext,
+                    ".jpeg" if canonical_ext == ".jpg" else canonical_ext,
+                }:
+                    dst = reserve_unique_output(self.output_dir, src.stem, "", canonical_ext)
                     try:
                         shutil.copyfile(src, dst)
                         self.logger(f"规范图片扩展名: {src.name} -> {dst.name}")
                         file_path = dst
                     except Exception as e:
-                        self.logger(f"复制图片为 .jpg 失败(忽略): {e}")
+                        dst.unlink(missing_ok=True)
+                        self.logger(f"复制图片规范扩展名失败(忽略): {e}")
         self.logger(f"开始处理媒体: path={file_path}, type={media_type}")
         if media_type == "image":
             return await self.process_image(Path(file_path))

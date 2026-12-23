@@ -1,16 +1,25 @@
 """媒体探测 — ffprobe 封装：容器 / 编解码 / 时长 / 尺寸 / 硬件编码器。
 
-从 utils/media_processing_unit.py 纯搬移而来，行为不变。
+从 utils/media_processing_unit.py 纯搬移而来。
 同一文件在一次视频处理里会被多次探测（process_video/ensure_h264/remux_to_mp4），
 因此探测结果按文件 memo 化：probe_file() 一次 `-show_format -show_streams`
 拿回全部字段，get_* 访问器都读这份结果，不再每次各起一个 ffprobe 子进程。
 memo 的 key 是（解析后路径，mtime_ns，size），文件被覆写后 key 变化，旧结果失效。
+
+批次 D 审计修复要点：
+- attached_pic（封面图）video 流不算主视频，纯音频+封面判 audio；
+- 时长回退链 format → 视频流 → 音频流；_safe_float 拒绝 inf/nan/负数；
+- fps 的 avg_frame_rate 为 0 时回退 r_frame_rate；
+- memo per-key 锁防并发重复探测，探完复查 size/mtime 未变才缓存
+  （防半成品毒化），返回拷贝防调用方改共享对象，不存 ffprobe 原文；
+- 内容嗅探以 probe 为准，扩展名只在 probe 为空时兜底。
 """
 
 import asyncio
+import dataclasses
 import json
+import math
 import mimetypes
-import os
 import shutil
 import sys
 from dataclasses import dataclass
@@ -31,18 +40,35 @@ else:
     FFPROBE = shutil.which("ffprobe") or "ffprobe"
 
 
-def _safe_float(value: str | None) -> float | None:
+def _safe_float(value: object) -> float | None:
     """把 ffprobe 输出解析成 float；空串、'N/A' 等非数值返回 None 而不是抛异常。
 
     ffprobe 对部分输入（如扩展名是 .mov 但实为单帧 JPEG 的 jpeg_pipe、部分流式源）
     会把 format/stream 的 duration 输出成 'N/A'，直接 float() 会崩掉整条媒体处理链。
+    inf/nan/负数同样拒绝：时长为 inf 会让超时/分割计算失控，负时长无意义。
     """
-    if not value:
+    if value is None or value == "":
         return None
     try:
-        return float(value.strip())
+        result = float(str(value).strip())
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(result) or result < 0:
+        return None
+    return result
+
+
+def _safe_start_time(value: object) -> float | None:
+    """start_time 专用解析：允许负数（copy seek 产物的 keyframe
+    pre-roll 以负 start_time 呈现，分割推进要靠它估算覆盖终点），
+    但拒绝 inf/nan。"""
+    if value is None or value == "":
+        return None
+    try:
+        result = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
 
 
 def _safe_int(value: object) -> int:
@@ -58,17 +84,27 @@ class ProbeResult:
     """一次 `-show_format -show_streams` 探测的全部结果。
 
     字段含义与原来各次单独探测一致：format_name 对应 get_container，
-    duration（容器时长，取不到时回退到视频流时长）对应 get_duration，
-    video_codec/video_height 对应 get_video_codec/_get_video_height，
-    audio_codec 对应 get_audio_codec（无音轨为空字符串）。
+    duration（容器时长，取不到时回退到视频流、再回退到音频流时长）
+    对应 get_duration，video_codec/video_height 对应
+    get_video_codec/_get_video_height，audio_codec 对应 get_audio_codec
+    （无音轨为空字符串）。
+
+    video_profile/video_pix_fmt 用于 Hi10P 与非 yuv420p 的强制转码判定；
+    video_nb_frames/video_start_time 用于轮播帧数预估与分割推进。
+    raw 字段保留兼容旧构造，但不再存 ffprobe 原文（批次 D #19：
+    原文可能很长且会被拼进错误信息）。
     """
 
     format_name: str = ""
     duration: float | None = None
     video_codec: str = ""
+    video_profile: str = ""
+    video_pix_fmt: str = ""
     video_height: int = 0
     video_width: int = 0
     video_fps: float = 0.0
+    video_nb_frames: int = 0
+    video_start_time: float | None = None
     audio_codec: str = ""
     audio_profile: str = ""
     audio_channels: int = 0
@@ -82,6 +118,9 @@ class ProbeResult:
 # 长期驻留的条目没有意义）。
 _PROBE_CACHE_MAX = 512
 _probe_cache: dict[tuple[str, int, int], ProbeResult] = {}
+# per-key 探测锁（带引用计数，用完即删，避免跨事件循环复用锁对象）：
+# 同一文件并发探测只跑一次 ffprobe，其余等结果读 memo。
+_probe_locks: dict[tuple[str, int, int], list] = {}
 
 
 def _probe_cache_key(file_path: Path) -> tuple[str, int, int] | None:
@@ -104,13 +143,27 @@ def probe_cache_size() -> int:
     return len(_probe_cache)
 
 
+def _parse_frame_rate(stream: dict) -> float:
+    """avg_frame_rate 为 0/缺失时回退 r_frame_rate（部分容器只填后者）。"""
+    for field in ("avg_frame_rate", "r_frame_rate"):
+        num, _, den = str(stream.get(field) or "0/1").partition("/")
+        try:
+            fps = int(num) / int(den) if int(den) else 0.0
+        except ValueError:
+            fps = 0.0
+        if fps > 0 and math.isfinite(fps):
+            return fps
+    return 0.0
+
+
 def _parse_probe_json(raw: str) -> ProbeResult:
     """解析一次 combined ffprobe 的 JSON 输出；解析失败返回空结果（不抛异常）。
 
     空结果的语义与原来一致：get_video_codec/get_audio_codec 返回 ""，
     get_duration 回退到 0.0，get_container 由调用方按 format_name 缺失抛错。
+    不存 raw 原文。
     """
-    result = ProbeResult(raw=raw)
+    result = ProbeResult()
     try:
         data = json.loads(raw)
     except (ValueError, TypeError):
@@ -121,27 +174,45 @@ def _parse_probe_json(raw: str) -> ProbeResult:
     if isinstance(fmt, dict):
         result.format_name = str(fmt.get("format_name") or "")
         result.duration = _safe_float(fmt.get("duration"))
+    video_duration: float | None = None
+    audio_duration: float | None = None
     streams = data.get("streams") or []
     for stream in streams:
         if not isinstance(stream, dict):
             continue
-        if stream.get("codec_type") == "video" and not result.has_video:
+        disposition = stream.get("disposition") or {}
+        is_attached_pic = isinstance(disposition, dict) and _safe_int(
+            disposition.get("attached_pic")
+        ) == 1
+        if stream.get("codec_type") == "video" and not is_attached_pic and not result.has_video:
+            # attached_pic 是封面图不是主视频：跳过，否则纯音频+封面会被判成视频，
+            # -map 0:v:0 也会把封面当视频轨（与命令层 map 判定统一）。
             result.has_video = True
             result.video_codec = str(stream.get("codec_name") or "").lower()
+            result.video_profile = str(stream.get("profile") or "")
+            result.video_pix_fmt = str(stream.get("pix_fmt") or "").lower()
             result.video_height = _safe_int(stream.get("height"))
             result.video_width = _safe_int(stream.get("width"))
-            num, _, den = str(stream.get("avg_frame_rate") or "0/1").partition("/")
-            try:
-                result.video_fps = int(num) / int(den) if int(den) else 0.0
-            except ValueError:
-                result.video_fps = 0.0
-            if result.duration is None:
-                result.duration = _safe_float(stream.get("duration"))
+            result.video_fps = _parse_frame_rate(stream)
+            result.video_nb_frames = _safe_int(stream.get("nb_frames"))
+            result.video_start_time = _safe_start_time(stream.get("start_time"))
+            video_duration = _safe_float(stream.get("duration"))
         elif stream.get("codec_type") == "audio" and not result.audio_codec:
             result.audio_codec = str(stream.get("codec_name") or "").lower()
             result.audio_profile = str(stream.get("profile") or "")
             result.audio_channels = _safe_int(stream.get("channels"))
+            audio_duration = _safe_float(stream.get("duration"))
+    if result.duration is None:
+        # 回退链：视频流 → 音频流（纯音频文件容器时长缺失时靠音频流）。
+        result.duration = video_duration if video_duration is not None else audio_duration
     return result
+
+
+async def _probe_uncached(file_path: Path) -> ProbeResult:
+    out = await run_cmd(
+        FFPROBE, "-v", "error", "-show_format", "-show_streams", "-of", "json", str(file_path)
+    )
+    return _parse_probe_json(out)
 
 
 async def probe_file(file_path: Path) -> ProbeResult:
@@ -150,27 +221,50 @@ async def probe_file(file_path: Path) -> ProbeResult:
     同一文件在一次视频处理里会被 get_container/get_video_codec/
     get_audio_codec/get_duration/get_video_height 各探测一次（实测 7 次），
     这里合并成一次 `-show_format -show_streams`，后续调用读 memo。
+
+    并发同文件只探一次（per-key 锁）；探完复查 size/mtime，未变才缓存，
+    防止探测期间文件还在写（半成品）毒化 memo。返回拷贝，调用方
+    改字段不影响共享 memo。
     """
     key = _probe_cache_key(file_path)
-    if key is not None and key in _probe_cache:
-        return _probe_cache[key]
-    out = await run_cmd(
-        FFPROBE, "-v", "error", "-show_format", "-show_streams", "-of", "json", str(file_path)
-    )
-    result = _parse_probe_json(out)
-    # 空结果（ffprobe 失败/文件未写完）不进 memo：否则同路径文件补完后
-    # 仍读到毒化的空探测（审计第五批小项）。
-    if key is not None and (result.format_name or result.has_video or result.audio_codec):
-        if len(_probe_cache) >= _PROBE_CACHE_MAX:
-            _probe_cache.clear()
-        _probe_cache[key] = result
-    return result
+    if key is None:
+        return await _probe_uncached(file_path)
+    cached = _probe_cache.get(key)
+    if cached is not None:
+        return dataclasses.replace(cached)
+
+    entry = _probe_locks.get(key)
+    if entry is None:
+        entry = [asyncio.Lock(), 0]
+        _probe_locks[key] = entry
+    entry[1] += 1
+    try:
+        async with entry[0]:
+            cached = _probe_cache.get(key)
+            if cached is not None:
+                return dataclasses.replace(cached)
+            result = await _probe_uncached(file_path)
+            # 空结果（ffprobe 失败/文件未写完）不进 memo：否则同路径文件补完后
+            # 仍读到毒化的空探测（审计第五批小项）。
+            # 探完复查 key：文件在探测期间被改写则结果对应旧内容，不缓存。
+            if (result.format_name or result.has_video or result.audio_codec) and (
+                _probe_cache_key(file_path) == key
+            ):
+                if len(_probe_cache) >= _PROBE_CACHE_MAX:
+                    _probe_cache.clear()
+                _probe_cache[key] = dataclasses.replace(result)
+            return result
+    finally:
+        entry[1] -= 1
+        if entry[1] <= 0 and _probe_locks.get(key) is entry:
+            del _probe_locks[key]
 
 
 def cached_probe(file_path: Path) -> ProbeResult | None:
-    """同步读探测 memo（不触发 ffprobe）；未命中返回 None。"""
+    """同步读探测 memo（不触发 ffprobe）；未命中返回 None。返回拷贝。"""
     key = _probe_cache_key(file_path)
-    return _probe_cache.get(key) if key is not None else None
+    cached = _probe_cache.get(key) if key is not None else None
+    return dataclasses.replace(cached) if cached is not None else None
 
 
 async def get_video_codec(file_path: Path) -> str:
@@ -185,32 +279,39 @@ async def get_audio_codec(file_path: Path) -> str:
 def is_faststart(file_path: Path) -> bool:
     """扫描 mp4 顶层 box，判断 moov 是否出现在 mdat 之前。
 
-    解析 8 字节 box header（size+type）；size==1 时读 64 位扩展 size，
-    size==0 表示该 box 延伸到文件尾。非 mp4/无法解析时返回 False。
+    记录每个 box 的起始偏移，按 start+size 跳到下一个 box：
+    size==1 时读 64 位 largesize（header 16 字节），size==0 表示
+    该 box 延伸到文件尾。先校验 size>=header 长度再判 moov/mdat，
+    否则畸形 size 会让 seek 倒退/原地打转。非 mp4/无法解析返回 False。
     """
     try:
+        file_size = Path(file_path).stat().st_size
         with open(file_path, "rb") as f:
             seen_mdat = False
-            while True:
+            offset = 0
+            while offset + 8 <= file_size:
+                f.seek(offset)
                 header = f.read(8)
                 if len(header) < 8:
                     break
                 size = int.from_bytes(header[:4], "big")
                 box_type = header[4:8]
+                header_len = 8
                 if size == 1:
                     ext = f.read(8)
                     if len(ext) < 8:
                         return False
                     size = int.from_bytes(ext, "big")
+                    header_len = 16
                 elif size == 0:
-                    size = os.path.getsize(file_path) - f.tell() + 8
+                    size = file_size - offset
+                if size < header_len:
+                    return False
+                if box_type == b"moov":
+                    return not seen_mdat
                 if box_type == b"mdat":
                     seen_mdat = True
-                elif box_type == b"moov":
-                    return not seen_mdat
-                if size < 8:
-                    return False
-                f.seek(size - 8, 1)
+                offset += size
     except Exception:
         return False
     return False
@@ -219,14 +320,14 @@ def is_faststart(file_path: Path) -> bool:
 async def get_container(file_path: Path) -> str:
     result = await probe_file(file_path)
     if not result.format_name:
-        raise ValueError(f"ffprobe failed to get container: {result.raw}")
+        # 不带 ffprobe 原文（可能很长）；路径足够定位问题。
+        raise ValueError(f"ffprobe failed to get container: {file_path}")
     return result.format_name
 
 
 async def get_duration(file_path: Path) -> float:
     # 优先取容器 format 级时长；容器未提供（jpeg_pipe 单帧图 / 部分流式源
-    # 会输出 'N/A'）→ 回退到视频流时长；都没有 → 0.0。
-    # 以前是两次独立 ffprobe，现在同一份 combined 探测结果里都有。
+    # 会输出 'N/A'）→ 回退到视频流时长 → 音频流时长；都没有 → 0.0。
     result = await probe_file(file_path)
     return result.duration if result.duration is not None else 0.0
 
@@ -239,7 +340,85 @@ async def get_video_fps(file_path: Path) -> float:
     return (await probe_file(file_path)).video_fps
 
 
+# 静态图 codec：出现在 *_pipe/image2 容器或单帧时是图片不是视频。
+IMAGE_CODECS = {
+    "mjpeg",
+    "jpeg",
+    "png",
+    "apng",
+    "webp",
+    "bmp",
+    "tiff",
+    "gif",
+    "avif",
+    "heic",
+    "heif",
+    "jpeg2000",
+    "ppm",
+    "pgm",
+    "pbm",
+    "pam",
+}
+
+# 静态图 codec → 规范扩展名（发送照片时后缀必须合法且与内容一致）。
+IMAGE_CODEC_EXTENSIONS = {
+    "mjpeg": ".jpg",
+    "jpeg": ".jpg",
+    "png": ".png",
+    "apng": ".png",
+    "webp": ".webp",
+    "bmp": ".bmp",
+    "tiff": ".tiff",
+    "gif": ".gif",
+    "avif": ".avif",
+    "heic": ".heic",
+    "heif": ".heif",
+}
+
+
+def is_static_image_probe(result: ProbeResult) -> bool:
+    """探测结果是否为静态图（jpeg_pipe/png_pipe 等 *_pipe、image2、
+    或 image codec 的单帧）。动图 WebP/APNG/GIF 也算图片类。"""
+    fmt = result.format_name.lower()
+    if fmt.endswith("_pipe") or fmt in {"image2", "gif", "webp", "apng"}:
+        return True
+    if result.has_video and result.video_codec in IMAGE_CODECS:
+        # 真 Motion-JPEG 视频（多帧 + 有时长）不算静态图。
+        if (result.duration or 0) > 0.5 and result.video_nb_frames > 1:
+            return False
+        return True
+    return False
+
+
+def probe_media_kind(result: ProbeResult) -> str | None:
+    """按探测内容判定 image/video/audio；探不到（空结果）返回 None。"""
+    if not result.format_name and not result.has_video and not result.audio_codec:
+        return None
+    if is_static_image_probe(result):
+        return "image"
+    if result.has_video:
+        return "video"
+    if result.audio_codec:
+        return "audio"
+    return None
+
+
 async def get_media_type_by_mime(file_path: str | Path) -> str:
+    """判定媒体类型：以 ffprobe 内容为准，扩展名只在 probe 为空时兜底。
+
+    扩展名误导必须纠正：.jpg 装视频 → video，.mp3 装视频 → video，
+    无扩展名 PNG → image，.mov 装 JPEG → image，纯音频+封面
+    （attached_pic）→ audio。文件不存在时不跑 ffprobe，直接按扩展名
+    （调用方拿不存在路径问类型时保持旧语义）。
+    """
+    path = Path(file_path)
+    if path.exists():
+        try:
+            kind = probe_media_kind(await probe_file(path))
+        except Exception:
+            kind = None
+        if kind is not None:
+            return kind
     mime, _ = mimetypes.guess_type(str(file_path))
     if mime:
         if mime.startswith("image/"):
@@ -248,14 +427,31 @@ async def get_media_type_by_mime(file_path: str | Path) -> str:
             return "video"
         if mime.startswith("audio/"):
             return "audio"
-    # 扩展名未知（如 B 站 .unknown_video），用 ffprobe 内容嗅探兜底。
-    # 以前是单独一次 codec_type 探测，现在读同一份 combined 探测结果。
-    try:
-        if (await probe_file(Path(file_path))).has_video:
-            return "video"
-    except Exception:
-        pass
     return "unknown"
+
+
+def hw_encoder_quality_args(encoder: str, duration: float) -> list[str]:
+    """硬件编码器的 preset/质量参数（按编码器分表，批次 D #7）。
+
+    放在 probe 层小表：strategy import probe（FFMPEG），probe 的
+    _encoder_really_works 试跑必须带与真实转码一致的参数（否则试跑
+    通过、真转码因参数不支持失败），共享这一份避免循环 import。
+
+    两档与旧表一致：<=600s 高质量档，>600s 省时档。
+    - nvenc：-preset p5/p4 -rc vbr -cq 23/26（-crf 不是 nvenc 参数）；
+    - qsv：-preset fast -global_quality 23/26（无 p5/crf，数值越小越好）；
+    - videotoolbox：-q:v 55/45。注意 q:v 方向与 crf 相反——越大越好
+      （约 1~100），55/45 是与 cq23/26 粗略对应的映射；无 preset/crf。
+    """
+    long = duration > 600
+    if encoder == "h264_nvenc":
+        return ["-preset", "p4" if long else "p5", "-rc", "vbr", "-cq", "26" if long else "23"]
+    if encoder == "h264_qsv":
+        return ["-preset", "fast", "-global_quality", "26" if long else "23"]
+    if encoder == "h264_videotoolbox":
+        return ["-q:v", "45" if long else "55"]
+    # 未知硬件编码器：保守只给 crf（探测候选只有上面三个，正常走不到）。
+    return ["-crf", "26" if long else "23"]
 
 
 async def _encoder_really_works(encoder: str) -> bool:
@@ -264,9 +460,13 @@ async def _encoder_really_works(encoder: str) -> bool:
     `ffmpeg -encoders` 只说明这个 ffmpeg 构建**编进了**该编码器，不代表
     机器上有对应硬件。例如没有 NVIDIA 显卡的机器同样会列出 h264_nvenc,
     真跑时报 "Error while opening encoder" 失败。因此必须实测。
+    试跑带与真实转码一致的质量/preset 参数（hw_encoder_quality_args
+    短档），参数本身不被本机驱动支持时也在探测期就排除。
     """
     cmd = [
         FFMPEG,
+        "-nostdin",
+        "-nostats",
         "-hide_banner",
         "-loglevel",
         "error",
@@ -278,6 +478,7 @@ async def _encoder_really_works(encoder: str) -> bool:
         "1",
         "-c:v",
         encoder,
+        *hw_encoder_quality_args(encoder, 0),
         "-pix_fmt",
         "yuv420p",
         "-f",
@@ -350,13 +551,13 @@ async def _detect_hw_encoder_uncached() -> str | None:
 def audio_can_copy(result: ProbeResult) -> bool:
     """音轨能否 -c:a copy 进自动播放 mp4（不重编码）。
 
-    只放行 AAC-LC 且声道数 ≤2：HE-AAC/HE-AACv2（SBR/PS）在部分
-    Telegram 客户端上无声或不自动播放，必须重编码成 AAC-LC；
-    多声道 AAC 同理回退重编码（ffmpeg 默认降混成立体声）。
-    profile 探不到（空）时保守重编码，不赌。
+    白名单：AAC-LC ≤2 声道，或 MP3 ≤2 声道（mp4 容器可装 mp3，
+    Telegram 可播）。HE-AAC/HE-AACv2（SBR/PS）在部分客户端上无声
+    或不自动播放，必须重编码成 AAC-LC；多声道同理回退重编码降混。
+    AAC profile 探不到（空）时保守重编码，不赌。
     """
-    return (
-        result.audio_codec == "aac"
-        and result.audio_profile == "LC"
-        and 0 < result.audio_channels <= 2
-    )
+    if not (0 < result.audio_channels <= 2):
+        return False
+    if result.audio_codec == "mp3":
+        return True
+    return result.audio_codec == "aac" and result.audio_profile == "LC"

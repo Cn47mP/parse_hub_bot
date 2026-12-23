@@ -10,7 +10,7 @@ from PIL import Image
 
 from core import bs
 from log import logger
-from utils.helpers import gather_cancel_others, to_list
+from utils.helpers import gather_cancel_others, sniff_media_format, to_list
 from utils.media_probe import cached_probe, probe_file
 from utils.media_processing_unit import MediaProcessingUnit
 from utils.media_transcode_runner import TranscodeLimiter, set_default_limiter
@@ -168,20 +168,81 @@ def progress(current: int, total: int, unit: ProgressUnit, _t: PreLocaleSelector
     return None
 
 
-# 下载到的是错误页/JSON 而非媒体的判定上限：真实媒体（哪怕小图）走图片/
-# 视频/音频分支，不会落到 Unsupported；落到 Unsupported 且不超过 1KB 的，
-# 是上游回退层把死链的错误响应（实测 38 字节 {"code":-404,...}）当媒体
-# 下载下来的假成功，重下多少次都是同一份错误响应。
+# 下载到的是错误页/JSON 而非媒体的判定上限：≤1KB 且内容非媒体
+# （magic 未知且 ffprobe 探不到 format/stream）的，是上游回退层
+# 把死链的错误响应（实测 38 字节 {"code":-404,...}）当媒体下载
+# 下来的假成功，重下多少次都是同一份错误响应（批次 D #14：
+# 不再只认 Unsupported 文案——改名 .mp3 的 JSON 会被音频分支
+# 直通、PIL 报错文案也各异，都靠内容判定）。
 _TINY_NON_MEDIA_MAX_BYTES = 1024
 
 
-def _is_tiny_non_media(path: Path, err: BaseException) -> bool:
-    if not (isinstance(err, ValueError) and str(err).startswith("Unsupported media type")):
-        return False
+def _tiny_head(path: Path) -> tuple[int, bytes] | None:
+    """(大小, 头部字节)；非 ≤1KB 小文件或读失败返回 None。"""
     try:
-        return path.stat().st_size <= _TINY_NON_MEDIA_MAX_BYTES
+        size = path.stat().st_size
+        if size > _TINY_NON_MEDIA_MAX_BYTES:
+            return None
+        with path.open("rb") as f:
+            return size, f.read(1024)
     except OSError:
+        return None
+
+
+def _is_tiny_non_media(path: Path, err: BaseException | None = None) -> bool:
+    """同步版（magic 判定）：≤1KB 且 magic 未知即非媒体。
+
+    err 参数保留兼容旧调用，但不再只认 Unsupported 文案。
+    合法小 mp3（ID3/帧同步）/小图 magic 已知，不误判；magic
+    未知但 ffprobe 能探到流的 exotic 小文件由异步版放行。
+    """
+    del err
+    info = _tiny_head(path)
+    if info is None:
         return False
+    return sniff_media_format(info[1]) is None
+
+
+async def is_tiny_non_media(path: Path) -> bool:
+    """异步版：magic 未知时再 ffprobe 确认探不到 format/stream。
+
+    只对 ≤1KB 文件调用，探一次的成本可忽略；处理阶段已探过的
+    文件读 memo（cached_probe）不重复探。probe 基础设施本身
+    失败时不判永久（False），避免 ffprobe 故障误杀。
+    """
+    info = _tiny_head(path)
+    if info is None:
+        return False
+    if sniff_media_format(info[1]) is not None:
+        return False
+    probe = cached_probe(path)
+    if probe is None:
+        try:
+            probe = await probe_file(path)
+        except Exception as e:
+            logger.warning(f"tiny 文件 ffprobe 失败，不判永久({path}): {e}")
+            return False
+    # ffprobe 会按扩展名硬凑 demuxer：JSON 改名 .jpg 也能探出
+    # format=image2 / mjpeg 流但宽高为 0，那不是真媒体。要求
+    # 音频编码或有真实尺寸的视频流才算探到媒体。
+    if probe.audio_codec:
+        return False
+    if probe.has_video and probe.video_width > 0 and probe.video_height > 0:
+        return False
+    return True
+
+
+# 旧名别名：pipeline raw/zip 路径与本模块共用同一判定
+_is_tiny_non_media_async = is_tiny_non_media
+
+
+def _mark_tiny_permanent(path: Path) -> None:
+    # gather 子任务里标记，靠 parser 的共享 holder 回传父任务
+    # （bool ContextVar 在子任务 set 不回传，批次 B 已修）。
+    from services.parser import mark_permanent_failure
+
+    mark_permanent_failure()
+    logger.warning(f"下载到非媒体小文件(疑似死链错误响应), 判定永久失败: {path}")
 
 
 async def process_media_files(
@@ -201,24 +262,33 @@ async def process_media_files(
     )
     media_files = to_list(download_result.media)
     logger.debug(f"开始媒体处理: 文件数={len(media_files)}, output_dir={processed_dir}")
-    # 图集内并行处理（限 3 路防与转码抢 CPU），gather 保序；
-    # 视频转码仍由 TranscodeLimiter 串行，不受影响。
-    semaphore = asyncio.Semaphore(3)
+    # 图片与视频分开信号量（批次 D #17）：旧版共用 3 路，3 个视频
+    # 占满后图片全堵在等转码槽的视频后面（转码槽只有 1 个，其余
+    # 视频纯等）。图片 3 路、视频 2 路（1 转码 + 1 探/预处理），
+    # 转码仍由 TranscodeLimiter 串行；gather 保序与取消语义不变。
+    # 实况照片处理的是静态图、动图/音乐走图片侧，都不占视频路。
+    image_semaphore = asyncio.Semaphore(3)
+    video_semaphore = asyncio.Semaphore(2)
 
     async def process_one(media_file: AnyMediaFile) -> ProcessedMedia:
+        semaphore = video_semaphore if isinstance(media_file, VideoFile) else image_semaphore
         async with semaphore:
             logger.debug(f"处理文件: {media_file.path}")
+            path = Path(media_file.path)
+            # tiny 非媒体预检：改名 .mp3 的 JSON 等会被处理器直通
+            # 假成功，必须在处理前按内容拦下并标永久。
+            if await is_tiny_non_media(path):
+                _mark_tiny_permanent(path)
+                err = ValueError(f"Unsupported media type: {path}")
+                err.non_retryable = True  # type: ignore[attr-defined]
+                raise err
             try:
                 result = await processor.process(media_file.path)
             except ValueError as e:
-                if _is_tiny_non_media(Path(media_file.path), e):
-                    # 死链假成功下载的错误响应：永久失败，队列不要 1/5/15min 重试。
-                    # 这里在 gather 子任务里标记，靠 parser 的共享 holder
-                    # 回传父任务（bool ContextVar 在子任务 set 不回传）。
-                    from services.parser import mark_permanent_failure
-
-                    mark_permanent_failure()
-                    logger.warning(f"下载到非媒体小文件(疑似死链错误响应), 判定永久失败: {media_file.path}")
+                # 预检时 probe 基础设施失败放行、处理器又报
+                # Unsupported 且 magic 未知：仍是死链错误响应。
+                if str(e).startswith("Unsupported media type") and _is_tiny_non_media(path, e):
+                    _mark_tiny_permanent(path)
                 raise
             logger.debug(f"处理结果: output_paths={result.output_paths}")
             return ProcessedMedia(media_file, result.output_paths, result.temp_dir, result.as_photos)

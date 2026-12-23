@@ -13,20 +13,27 @@
 - 进度可见性：limiter.status() 快照（槽位占用、排队数、在跑任务的文件名/
   源时长/已跑秒数）+ 开始/排队/完成日志；/queuestatus 经 ParseQueue.status()
   一并返回（见 plugins/parse/queue.py）。
-- remux（-c:v copy）很快，不占转码槽位，直接跑。
+- remux/merge/split/拆帧同样占转码槽（批次 D #17）：它们是 -c copy
+  快操作，但大文件 copy 也吃 IO/CPU，不限流会与转码抢资源。
+  调用方核实：remux/merge/split/frames 都不在已占转码槽的上下文里
+  调用（ensure_h264/_pad_fps 的槽在 run_transcode 内、返回即释放），
+  不会嵌套死锁。
 
 executor 可注入：测试用假执行器代替真实 ffmpeg，不跑真实长转码。
 """
 
 import asyncio
+import os
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from utils.helpers import run_subprocess
-from utils.media_probe import FFMPEG, get_audio_codec
+from utils.media_probe import FFMPEG, audio_can_copy, probe_file
+from utils.media_transcode_strategy import AUDIO_REENCODE_ARGS
 
 # 默认转码槽位数：与生产一致（services/media.py 固定 1 槽）。
 DEFAULT_TRANSCODE_SLOTS = 1
@@ -49,6 +56,30 @@ async def _default_executor(cmd: list[str], timeout: float) -> tuple[int, str]:
     if rc != 0:
         return rc, stderr.decode(errors="replace")[-200:]
     return 0, ""
+
+
+def reserve_unique_output(output_dir: Path, stem: str, tag: str, ext: str) -> Path:
+    """为产物预留唯一路径，防同 stem 并发碰撞（批次 D #6）。
+
+    先试 ``{stem}{tag}{ext}``（如 ``v_h264.mp4``），已被占用
+    （文件存在，包括另一并发任务的占位）时退到
+    ``{stem}_{uuid8}{tag}{ext}``，始终保留 ``{tag}{ext}`` 结尾
+    （endswith ``_h264.mp4`` 等判定不变）。用 O_CREAT|O_EXCL
+    原子建空占位文件：并发同 stem 时只有一个能拿到 plain 名，
+    其余自动带 uuid，不会互相覆写。ffmpeg -y / PIL save 直接
+    覆写占位即可；失败路径由调用方删除产物。
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    candidates = [output_dir / f"{stem}{tag}{ext}"]
+    candidates += [output_dir / f"{stem}_{uuid.uuid4().hex[:8]}{tag}{ext}" for _ in range(8)]
+    for candidate in candidates:
+        try:
+            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return candidate
+    raise RuntimeError(f"无法为产物预留唯一路径: {output_dir / (stem + tag + ext)}")
 
 
 @dataclass
@@ -89,7 +120,11 @@ class TranscodeLimiter:
 
     @asynccontextmanager
     async def slot(self, job_name: str, duration: float = 0.0):
-        """占一个转码槽位；满了就排队等，不占解析队列 worker 之外的资源。"""
+        """占一个转码槽位；满了就排队等，不占解析队列 worker 之外的资源。
+
+        同名 job 并发时登记 key 加 uuid 后缀，避免 status 互相覆盖
+        （唯一产物名已基本避免同名，这里兜底）。
+        """
         job = TranscodeJob(name=job_name, duration=duration)
         # 有空闲槽位时 acquire() 在同一回合内完成（不让出事件循环），
         # _waiting 只在真正排队时才保持 >0，计数准确。
@@ -98,11 +133,14 @@ class TranscodeLimiter:
             await self._sem.acquire()
         finally:
             self._waiting -= 1
-        self._active[job_name] = job
+        key = job_name
+        if key in self._active:
+            key = f"{job_name}#{uuid.uuid4().hex[:6]}"
+        self._active[key] = job
         try:
             yield job
         finally:
-            self._active.pop(job_name, None)
+            self._active.pop(key, None)
             self._sem.release()
 
     def status(self) -> dict:
@@ -153,13 +191,22 @@ async def run_transcode(
     limiter: TranscodeLimiter | None = None,
     job_name: str = "",
     executor: Executor | None = None,
+    source_size: int | None = None,
 ) -> bool:
     """在转码槽位内运行转码命令，按源时长估算超时；超时/失败视为失败（不卡死 bot）。
 
     超时规则：max(600, duration * 30) 秒，绝对上限 TRANSCODE_TIMEOUT_CAP
     ——2 小时视频按旧规则能占死唯一转码槽 60 小时（审计第三批 #17）。
+    duration 探不到（0）时按源文件大小放宽（批次 D #8）：假设最慢
+    约 0.5 MiB/s 的等效处理速度，timeout = max(600, size/MiB * 2)，
+    仍受绝对上限约束；否则大文件未知时长只有 600s 必超时。
     """
-    timeout = min(TRANSCODE_TIMEOUT_CAP, max(600, int(duration * 30)))
+    if duration > 0:
+        timeout = min(TRANSCODE_TIMEOUT_CAP, max(600, int(duration * 30)))
+    elif source_size:
+        timeout = min(TRANSCODE_TIMEOUT_CAP, max(600, int(source_size / (1024 * 1024) * 2)))
+    else:
+        timeout = 600
     run = executor or _default_executor
     lim = limiter or get_default_limiter()
     name = job_name or (Path(cmd[cmd.index("-y") + 1]).name if "-y" in cmd else "transcode")
@@ -176,23 +223,40 @@ async def run_transcode(
     return True
 
 
-async def remux_to_mp4(file_path: Path, output_dir: Path, *, logger) -> Path:
+async def remux_to_mp4(
+    file_path: Path,
+    output_dir: Path,
+    *,
+    logger,
+    limiter: TranscodeLimiter | None = None,
+) -> Path:
     """重封装到 faststart mp4（视频 -c:v copy 零重编码）。
 
-    音频为 opus/vorbis/flac 等非 mp4 常规编码时改用 -c:a aac 转码音频；
-    失败（返回码非 0 或产物为空）抛异常，不静默产出坏文件。
-    remux 很快，不占转码槽位。
+    音频判定复用 audio_can_copy 白名单（AAC-LC/MP3 ≤2 声道 copy，
+    其余 Opus/HE-AAC/多声道等统一 -c:a aac -ac 2 -b:a 192k）；
+    失败（返回码非 0 或产物为空）抛异常并删产物，不静默产出坏文件。
+    占转码槽（批次 D #17）；调用方不在转码槽内，不嵌套。
     """
-    out = output_dir / (file_path.stem + "_remux" + ".mp4")
-    acodec = await get_audio_codec(file_path)
-    audio_args: list[str] = []
-    if acodec in {"opus", "vorbis", "flac"}:
-        logger(f"音频编码 {acodec} 不兼容 mp4，音频转 aac（视频仍 copy）")
-        audio_args = ["-c:a", "aac"]
+    out = reserve_unique_output(output_dir, file_path.stem, "_remux", ".mp4")
+    probe = await probe_file(file_path)
+    has_audio = bool(probe.audio_codec)
+    if has_audio and audio_can_copy(probe):
+        audio_args = ["-c:a", "copy"]
+    elif has_audio:
+        logger(f"音频 {probe.audio_codec}/{probe.audio_profile}/{probe.audio_channels}ch "
+               "不可 copy，音频转 aac 立体声（视频仍 copy）")
+        audio_args = list(AUDIO_REENCODE_ARGS)
+    else:
+        audio_args = []
     cmd = [
         FFMPEG,
+        "-nostdin",
+        "-nostats",
         "-i",
         str(file_path),
+        "-map",
+        "0:v:0",
+        *(["-map", "0:a:0?"] if has_audio else []),
         "-c:v",
         "copy",
         *audio_args,
@@ -201,40 +265,78 @@ async def remux_to_mp4(file_path: Path, output_dir: Path, *, logger) -> Path:
         "-y",
         str(out),
     ]
-    rc, _, stderr = await run_subprocess(cmd, timeout=600, stdout=asyncio.subprocess.DEVNULL)
+    lim = limiter or get_default_limiter()
+    try:
+        async with lim.slot(out.name, probe.duration or 0.0):
+            rc, _, stderr = await run_subprocess(
+                cmd, timeout=600, stdout=asyncio.subprocess.DEVNULL
+            )
+    except BaseException:
+        out.unlink(missing_ok=True)
+        raise
     if rc != 0 or not out.exists() or out.stat().st_size == 0:
         logger(f"remux 失败(rc={rc}): {stderr.decode(errors='replace')[-300:]}")
+        out.unlink(missing_ok=True)
         raise RuntimeError(f"remux to mp4 failed: {file_path}")
     return out
 
 
-async def merge_av_tracks(video_path: Path, audio_path: Path, output_dir: Path, *, logger) -> Path:
-    """DASH 音视频合并：视频轨 + 音频轨 -c copy 零重编码 + faststart，输出 mp4。
+async def merge_av_tracks(
+    video_path: Path,
+    audio_path: Path,
+    output_dir: Path,
+    *,
+    logger,
+    limiter: TranscodeLimiter | None = None,
+) -> Path:
+    """DASH 音视频合并：视频轨 + 音频轨合成 faststart mp4。
 
     给 B 站登录态 DASH 用：playurl 的 DASH 流音视频是分离的（视频轨无声），
     下游转码/发送只认单文件视频，所以这里先合成一个文件再往下走。
-    与 remux_to_mp4 同一模式：600 秒超时，超时先杀子进程再往上抛；
-    失败（返回码非 0 或产物为空）抛异常，不静默产出坏文件。
-    copy 合并很快，不占转码槽位。
+    视频 -c:v copy；音频判定复用 audio_can_copy（AAC-LC/MP3 ≤2 声道
+    copy，Opus 等统一转 aac -ac 2 -b:a 192k，批次 D #17）。
+    map 显式选轨：0:v:0 / 1:a:0。600 秒超时；失败抛异常并删产物。
+    占转码槽；调用方（B 站解析）不在转码槽内，不嵌套。
     """
-    out = output_dir / (video_path.stem + "_merged.mp4")
+    out = reserve_unique_output(output_dir, video_path.stem, "_merged", ".mp4")
+    audio_probe = await probe_file(audio_path)
+    if audio_can_copy(audio_probe):
+        audio_args = ["-c:a", "copy"]
+    else:
+        logger(f"合并音频 {audio_probe.audio_codec}/{audio_probe.audio_profile}/"
+               f"{audio_probe.audio_channels}ch 不可 copy，转 aac 立体声")
+        audio_args = list(AUDIO_REENCODE_ARGS)
     cmd = [
         FFMPEG,
-        "-y",
+        "-nostdin",
+        "-nostats",
         "-i",
         str(video_path),
         "-i",
         str(audio_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
         "-c:v",
         "copy",
-        "-c:a",
-        "copy",
+        *audio_args,
         "-movflags",
         "+faststart",
+        "-y",
         str(out),
     ]
-    rc, _, stderr = await run_subprocess(cmd, timeout=600, stdout=asyncio.subprocess.DEVNULL)
+    lim = limiter or get_default_limiter()
+    try:
+        async with lim.slot(out.name, audio_probe.duration or 0.0):
+            rc, _, stderr = await run_subprocess(
+                cmd, timeout=600, stdout=asyncio.subprocess.DEVNULL
+            )
+    except BaseException:
+        out.unlink(missing_ok=True)
+        raise
     if rc != 0 or not out.exists() or out.stat().st_size == 0:
         logger(f"音视频合并失败(rc={rc}): {stderr.decode(errors='replace')[-300:]}")
+        out.unlink(missing_ok=True)
         raise RuntimeError(f"merge av tracks failed: {video_path} + {audio_path}")
     return out

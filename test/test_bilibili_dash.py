@@ -345,6 +345,11 @@ class _FakeRangeResp:
     async def aread(self):
         return self._body
 
+    async def aiter_bytes(self):
+        # 分片下载已改流式读（批次 D #2），fake 也按块产出
+        for i in range(0, len(self._body), 64):
+            yield self._body[i : i + 64]
+
 
 class _FakeRangeStreamCtx:
     def __init__(self, resp):
@@ -428,6 +433,11 @@ def test_download_range_file_fails_on_short_chunk(monkeypatch, tmp_path):
 
     fake = _FakeRangeClient(bytes(range(256)) * 4, short_chunk=True)
     _patch_range_client(monkeypatch, fake)
+    # 长度不符已纳入分片重试（批次 D #2），退避 sleep 打桩免等 7 秒
+    async def _no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
 
     with pytest.raises(DownloadError, match="分片大小不匹配"):
         asyncio.run(_download_range_file("https://example.com/v.m4s", tmp_path / "v.m4s", chunk_size=300))
@@ -643,7 +653,7 @@ def test_merge_av_tracks_real_ffmpeg(tmp_path):
 
     merged = asyncio.run(merge_av_tracks(video_only, audio_only, tmp_path, logger=lambda m: None))
 
-    assert merged == tmp_path / "v_merged.mp4"
+    assert merged.parent == tmp_path and merged.name.endswith(".mp4")
     assert merged.exists() and merged.stat().st_size > 0
     probe = json.loads(
         subprocess.run(

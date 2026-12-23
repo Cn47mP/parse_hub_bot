@@ -52,79 +52,205 @@ else:
     _FFPROBE = shutil.which("ffprobe") or "ffprobe"
 
 
-async def _has_audio_stream(path: str | Path) -> bool:
-    """探测文件是否有音频流，复用 media_probe 的 memo 化 probe_file。
+async def _probe_live_video(path: str | Path):
+    """probe 实况视频段；探测失败返回 None（调用方 fail-open 原样发送）。
 
-    探测失败（ffprobe 无输出/文件缺失损坏）时 fail-open 返回 True，
-    避免把带真实音频的视频误判成无音轨。
+    复用 media_probe 的 memo 化 probe_file，只用既有 ProbeResult 字段
+    （format_name/video_codec/audio_codec/audio_channels/duration）。
     """
     from utils.media_probe import probe_file
 
     try:
         result = await probe_file(Path(path))
     except Exception:
-        return True
+        return None
     if not result.format_name:
+        return None
+    return result
+
+
+async def _has_audio_stream(path: str | Path) -> bool:
+    """探测文件是否有音频流。
+
+    探测失败（ffprobe 无输出/文件缺失损坏）时 fail-open 返回 True，
+    避免把带真实音频的视频误判成无音轨。
+    """
+    result = await _probe_live_video(path)
+    if result is None:
         return True
     return bool(result.audio_codec)
 
 
-async def _mux_silent_audio(src: str | Path, dst: str | Path) -> bool:
-    """给无音轨视频混一条静音 AAC 音轨；视频流原样 copy，不重编码。
+def _needs_normalize(path: Path, probe) -> bool:
+    """实况视频段是否需要规范化为 h264+aac mp4（批次 D #16）。
 
-    成功返回 True；失败返回 False（调用方原样返回源文件，绝不阻断发送）。
+    触发：视频非 h264、音频非 aac（opus/ac3/mp3 等）、aac 声道 >2、
+    无音轨、容器非 mp4。容器判定：ffprobe 对 mp4 与 mov 都报
+    format_name="mov,mp4,m4a,3gp,3g2,mj2" 分不开，format_name 不含
+    mp4（如 matroska/webm）判非 mp4，另以 .mov/.qt 后缀识别 mov；
+    已是 h264+aac+mp4 直通不转。
+    """
+    if probe.video_codec != "h264":
+        return True
+    if not probe.audio_codec or probe.audio_codec != "aac":
+        return True
+    if probe.audio_channels > 2:
+        return True
+    if "mp4" not in {t.strip() for t in probe.format_name.split(",")}:
+        return True
+    if path.suffix.lower() in {".mov", ".qt"}:
+        return True
+    return False
+
+
+async def _valid_normalized(dst: str | Path) -> bool:
+    """规范化产物校验：存在、非空、probe 时长 >0 才算成功。
+
+    mkstemp 预创建的空文件不算成功（ffmpeg rc=0 但没写出东西时
+    旧逻辑靠 exists() 误判成功，批次 D #16）。
+    """
+    dst_path = Path(dst)
+    try:
+        if not dst_path.is_file() or dst_path.stat().st_size <= 0:
+            return False
+    except OSError:
+        return False
+    result = await _probe_live_video(dst_path)
+    return bool(result and result.duration and result.duration > 0)
+
+
+async def _run_ffmpeg_normalize(cmd: list[str], dst: str | Path, what: str) -> bool:
+    """跑规范化 ffmpeg 并校验产物；失败返回 False（调用方原样发送）。
+
+    取消（CancelledError）不吞：run_subprocess 先 kill 回收 ffmpeg
+    再抛，临时文件由 _ensure_audio_track 清理。
     """
     try:
         rc, _, stderr = await run_subprocess(
-            [_FFMPEG,
-            "-y",
-            "-v",
-            "error",
-            "-i",
-            str(src),
-            "-f",
-            "lavfi",
-            "-i",
-            "anullsrc",
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-shortest",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-movflags",
-            "+faststart",
-            str(dst)],
-            timeout=120,
-            stdout=asyncio.subprocess.DEVNULL,
+            cmd, timeout=120, stdout=asyncio.subprocess.DEVNULL
         )
     except TimeoutError:
         return False
     except OSError:
         return False
     if rc != 0:
-        logger.warning(f"补静音音轨失败(原样发送): src={src}, error={stderr.decode(errors='ignore').strip()}")
+        logger.warning(f"{what}失败(原样发送): error={stderr.decode(errors='ignore').strip()}")
         return False
-    return Path(dst).exists()
+    if not await _valid_normalized(dst):
+        logger.warning(f"{what}产物无效(原样发送): dst={dst}")
+        return False
+    return True
+
+
+async def _mux_silent_audio(src: str | Path, dst: str | Path) -> bool:
+    """给无音轨视频混一条静音 AAC 音轨；视频流原样 copy，不重编码。
+
+    成功（产物存在非空且时长>0）返回 True；失败返回 False
+    （调用方原样返回源文件，绝不阻断发送）。
+    """
+    return await _run_ffmpeg_normalize(
+        [_FFMPEG,
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(src),
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=channel_layout=stereo:sample_rate=44100",
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-shortest",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        str(dst)],
+        dst,
+        "补静音音轨",
+    )
+
+
+async def _normalize_live_video(src: Path, dst: Path, probe) -> bool:
+    """把实况视频段规范化为 h264+aac(-ac 2)+faststart mp4。
+
+    视频已是 h264 时 copy 不重编码（只换容器/转音频）；非 h264 才
+    libx264 重编码（yuv420p 保证兼容）。有音轨转 aac，无音轨补静音。
+    成功返回 True；失败返回 False（调用方删临时文件原样发送）。
+    """
+    if probe.video_codec == "h264":
+        video_args = ["-c:v", "copy"]
+    else:
+        video_args = [
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",  # yuv420p 要求偶数宽高
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-pix_fmt", "yuv420p", "-profile:v", "high",
+        ]
+    if probe.audio_codec:
+        cmd = [
+            _FFMPEG, "-y", "-v", "error",
+            "-i", str(src),
+            "-map", "0:v:0",
+            "-map", "0:a:0",
+            *video_args,
+            "-c:a", "aac", "-ac", "2", "-b:a", "128k",
+            "-movflags", "+faststart",
+            str(dst),
+        ]
+    else:
+        cmd = [
+            _FFMPEG, "-y", "-v", "error",
+            "-i", str(src),
+            "-f", "lavfi",
+            "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-shortest",
+            *video_args,
+            "-c:a", "aac", "-ac", "2",
+            "-movflags", "+faststart",
+            str(dst),
+        ]
+    return await _run_ffmpeg_normalize(cmd, dst, "实况视频段规范化")
 
 
 async def _ensure_audio_track(path: str | Path) -> Path:
-    """保证实况视频段带音轨（Telegram 实况照片的硬性要求，无音轨会报 400 VIDEO_INVALID）。
+    """保证实况视频段是 Telegram 能收的 h264+aac mp4 且带音轨。
 
-    有音轨 / 探测失败 / 合成失败都原样返回源文件；仅无音轨且合成成功时返回临时文件。
+    无音轨会报 400 VIDEO_INVALID；非 h264/非 aac/非 mp4 容器同样
+    可能被拒或不播放，统一在这里规范化为 h264+aac+faststart mp4
+    临时文件（批次 D #16）。已是 h264+aac+mp4 直通；探测失败
+    fail-open 原样返回（不阻断发送）；规范化失败删临时文件原样返回。
     调用方用完后必须删除与原路径不同的返回文件。
     """
     src = Path(path)
-    if await _has_audio_stream(src):
+    probe = await _probe_live_video(src)
+    if probe is None:
         return src
-    fd, tmp_name = tempfile.mkstemp(prefix="livephoto_audio_", suffix=".mp4")
+    if not _needs_normalize(src, probe):
+        return src
+    fd, tmp_name = tempfile.mkstemp(prefix="livephoto_norm_", suffix=".mp4")
     os.close(fd)
     tmp = Path(tmp_name)
-    if await _mux_silent_audio(src, tmp):
-        logger.info(f"实况视频无音轨，已补静音 AAC: src={src}")
+    try:
+        ok = await _normalize_live_video(src, tmp, probe)
+    except BaseException:
+        # 取消等异常路径也要清临时文件，不能留孤儿 tmp（批次 D #16）
+        tmp.unlink(missing_ok=True)
+        raise
+    if ok:
+        logger.info(
+            f"实况视频段已规范化为 h264+aac mp4: src={src}, "
+            f"format={probe.format_name}, vcodec={probe.video_codec}, "
+            f"acodec={probe.audio_codec or '无'}"
+        )
         return tmp
     tmp.unlink(missing_ok=True)
     return src
@@ -175,8 +301,11 @@ async def _upload_video(
     invoke: InvokeFn = _plain_invoke,
     business_connection_id: str | None = None,
 ) -> raw.types.InputDocument:
-    # 实况视频段必须带音轨（B 站 dyn_video 等无音轨源会报 400 VIDEO_INVALID）：
-    # 上传前统一在这里补静音音轨，所有平台的实况都走这一个入口，不再按平台单打。
+    # 实况视频段必须带音轨且为 h264+aac mp4（B 站 dyn_video 等无音轨源
+    # 会报 400 VIDEO_INVALID）：上传前统一在这里规范化，所有平台的实况
+    # 都走这一个入口，不再按平台单打。规范化后 mime video/mp4 名实相符。
+    # _ensure_audio_track 取消时自清临时文件；其后 save_file/invoke
+    # 取消由下面 finally 清理（批次 D #16）。
     upload_path = await _ensure_audio_track(path)
     try:
         uploaded = await invoke(

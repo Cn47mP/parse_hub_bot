@@ -116,7 +116,13 @@ def test_image_download_retries_single_image(tmp_path: Path, monkeypatch):
         attempts[key] = attempts.get(key, 0) + 1
         if "flaky" in key and attempts[key] < 3:
             raise httpx.ConnectError("reset", request=request)
-        return httpx.Response(200, content=b"\xff\xd8\xff" + b"x" * 100)
+        import io
+
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (10, 10)).save(buf, "JPEG")
+        return httpx.Response(200, content=buf.getvalue())
 
     transport = httpx.MockTransport(handler)
     real_client = httpx.AsyncClient

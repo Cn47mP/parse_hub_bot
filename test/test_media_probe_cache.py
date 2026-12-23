@@ -75,13 +75,15 @@ def test_process_video_probes_file_once(tmp_path: Path, monkeypatch: pytest.Monk
 
     assert result.output_paths[0].name == "vp9_h264.mp4"
     ffprobe = counter.ffprobe_calls()
-    assert len(ffprobe) == 1
+    # 源文件只探 1 次（memo）；另 1 次是批次 D 转码产物校验探产物文件
+    assert len([c for c in ffprobe if c[-1] == str(video)]) == 1
+    assert len(ffprobe) == 2
     assert "-show_format" in ffprobe[0] and "-show_streams" in ffprobe[0]
     # 探测值本身没变：容器/vcodec/acodec/时长都从同一次探测里读出来
     assert asyncio.run(probe.get_video_codec(video)) == "vp9"
     assert asyncio.run(probe.get_audio_codec(video)) == "opus"
     assert asyncio.run(probe.get_duration(video)) == pytest.approx(2.0, abs=0.1)
-    assert len(counter.ffprobe_calls()) == 1  # 这些访问器读的都是 memo，不再起子进程
+    assert len(counter.ffprobe_calls()) == 2  # 访问器读 memo，不再起子进程
 
 
 def test_probe_memo_survives_second_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -90,12 +92,14 @@ def test_probe_memo_survives_second_run(tmp_path: Path, monkeypatch: pytest.Monk
     counter = _CallCounter(monkeypatch)
     mpu_a = MediaProcessingUnit(tmp_path / "out", logger=lambda *a, **k: None)
     asyncio.run(mpu_a.process_video(video))
-    assert len(counter.ffprobe_calls()) == 1
+    assert len([c for c in counter.ffprobe_calls() if c[-1] == str(video)]) == 1
 
     counter.calls.clear()
     mpu_b = MediaProcessingUnit(tmp_path / "out", logger=lambda *a, **k: None)
     asyncio.run(mpu_b.process_video(video))
-    assert counter.ffprobe_calls() == []
+    # 源文件走 memo 0 次；只有新产物校验探 1 次
+    assert [c for c in counter.ffprobe_calls() if c[-1] == str(video)] == []
+    assert len(counter.ffprobe_calls()) == 1
 
 
 def test_probe_memo_invalidates_on_overwrite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

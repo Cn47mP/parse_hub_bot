@@ -103,21 +103,28 @@ def test_sw_transcode_tiers(duration, height, has_audio, preset, crf, scale) -> 
 
 
 @pytest.mark.parametrize(
-    "duration,encoder,preset,crf",
+    "duration,encoder,expected_args,forbidden",
     [
-        (100, "h264_nvenc", "p5", "23"),
-        (601, "h264_nvenc", "p4", "26"),
-        (100, "h264_qsv", "p5", "23"),
-        (601, "h264_videotoolbox", "p4", "26"),
+        # nvenc: -preset p5/p4 -rc vbr -cq 23/26（无 -crf）
+        (100, "h264_nvenc", {"-preset": "p5", "-rc": "vbr", "-cq": "23"}, ["-crf"]),
+        (601, "h264_nvenc", {"-preset": "p4", "-rc": "vbr", "-cq": "26"}, ["-crf"]),
+        # qsv: -preset fast -global_quality 23/26（无 p5/crf）
+        (100, "h264_qsv", {"-preset": "fast", "-global_quality": "23"}, ["-crf", "-cq"]),
+        (601, "h264_qsv", {"-preset": "fast", "-global_quality": "26"}, ["-crf", "-cq"]),
+        # videotoolbox: -q:v 55/45（越大越好；无 preset/crf）
+        (100, "h264_videotoolbox", {"-q:v": "55"}, ["-preset", "-crf", "-cq"]),
+        (601, "h264_videotoolbox", {"-q:v": "45"}, ["-preset", "-crf", "-cq"]),
     ],
 )
-def test_hw_transcode_cmd(duration, encoder, preset, crf) -> None:
+def test_hw_transcode_cmd(duration, encoder, expected_args, forbidden) -> None:
     mpu = MediaProcessingUnit("/tmp", logger=lambda *a, **k: None)
     cmd = mpu._build_hw_transcode_cmd(Path("/tmp/in.mp4"), Path("/tmp/out.mp4"), duration, 1080, encoder, True)
 
     assert cmd[cmd.index("-c:v") + 1] == encoder
-    assert cmd[cmd.index("-preset") + 1] == preset
-    assert cmd[cmd.index("-crf") + 1] == crf
+    for flag, value in expected_args.items():
+        assert cmd[cmd.index(flag) + 1] == value
+    for flag in forbidden:
+        assert flag not in cmd
 
 
 @pytest.mark.parametrize(
@@ -330,12 +337,23 @@ def test_exceeds_skip_threshold(tmp_path: Path) -> None:
 
 def test_finalize_video_splits_over_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """超过 TG 2000MB 上限的视频会被分割；用缩小的上限触发同一分支。"""
-    video = _make_video(tmp_path / "v.mp4", faststart=True)
-    monkeypatch.setattr(MediaProcessingUnit, "TG_MAX_VIDEO_SIZE", 1000)
+    # 带周期关键帧的视频：单 GOP 时 -c copy 每段都从 0 号 keyframe 开始，
+    # 产物必然超限（真实视频 GOP 2-10s）。
+    video = tmp_path / "v.mp4"
+    _ffmpeg(
+        "-f", "lavfi", "-i", "testsrc=duration=6:size=320x240:rate=30",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "30",
+        "-c:a", "aac", "-shortest", "-movflags", "+faststart", str(video),
+    )
+    # 上限须现实：1000 字节连 moov+首 keyframe 都装不下，产物校验会抛错；
+    # 用源文件一半触发真分割。
+    limit = video.stat().st_size // 2
+    monkeypatch.setattr(MediaProcessingUnit, "TG_MAX_VIDEO_SIZE", limit)
     result = asyncio.run(_mpu(tmp_path)._finalize_video(video))
 
     assert len(result.output_paths) >= 1
-    assert all(p.exists() for p in result.output_paths)
+    assert all(p.exists() and p.stat().st_size <= limit for p in result.output_paths)
     assert result.temp_dir is not None
 
 
@@ -345,6 +363,8 @@ class _HangingProc:
     def __init__(self) -> None:
         self.killed = False
         self.returncode = None
+        self.stdout = None
+        self.stderr = None
         self._killed = asyncio.Event()
 
     async def wait(self) -> int:
@@ -393,5 +413,7 @@ def test_split_video_normal_still_works(tmp_path: Path) -> None:
 
     assert len(paths) >= 1
     assert all(p.exists() and p.stat().st_size > 0 for p in paths)
-    assert split_dir == tmp_path / "out" / "v_split"
+    # split_dir 唯一化（uuid 后缀，批次 D #1/#6）
+    assert split_dir.parent == tmp_path / "out"
+    assert split_dir.name.startswith("v_split_")
     assert asyncio.run(MediaProcessingUnit.get_duration(paths[0])) == pytest.approx(6.0, abs=0.2)

@@ -45,7 +45,14 @@ def test_process_media_files_parallel_preserves_order(tmp_path: Path, monkeypatc
     files = []
     for i in range(6):
         p = tmp_path / f"{i}.jpg"
-        p.write_bytes(b"x")
+        # 真实 JPEG：≤1KB 非媒体文件会被 tiny 预检拦下（批次 D #14）
+        import io
+
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (10, 10)).save(buf, "JPEG")
+        p.write_bytes(buf.getvalue())
         files.append(ImageFile(path=p, width=10, height=10))
     peak = 0
     cur = 0
