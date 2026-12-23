@@ -152,10 +152,10 @@ def _ago(_t: PreLocaleSelector, ts: float) -> str:
     return str(_t(f"{days} 天前"))
 
 
-def _cookie_status(_t: PreLocaleSelector, cookie: str) -> str:
-    if cookie_health.is_testing(cookie):
+def _cookie_status(_t: PreLocaleSelector, cookie: str, pid: str = "") -> str:
+    if cookie_health.is_testing(cookie, pid):
         return f"⏳ {_t('测试中')}"
-    stat = cookie_health.get(cookie)
+    stat = cookie_health.get(cookie, pid)
     if stat is None:
         return f"— {_t('暂无记录')}"
     if stat.fail_streak:
@@ -169,9 +169,9 @@ def _cookie_status(_t: PreLocaleSelector, cookie: str) -> str:
 
 def _cookie_status_cell(_t: PreLocaleSelector, pid: str, index: int, cookie: str) -> RichBlockTableCell:
     """详情页状态列: 红=连续失败, 绿=最近成功, 点击弹出该条详情"""
-    stat = cookie_health.get(cookie)
+    stat = cookie_health.get(cookie, pid)
     label, style = "—", ButtonStyle.DEFAULT
-    if cookie_health.is_testing(cookie):
+    if cookie_health.is_testing(cookie, pid):
         label = str(_t("测试中"))
     elif stat and stat.fail_streak:
         count = stat.fail_streak
@@ -188,9 +188,9 @@ def cookie_detail_text(_t: PreLocaleSelector, pid: str, index: int) -> str:
         return str(_t("列表已变化，请刷新后重试"))
     cookie = cookies[index]
     lines = [f"#{index + 1} {mask_secret(cookie, stars=3)}"]
-    if cookie_health.is_testing(cookie):
+    if cookie_health.is_testing(cookie, pid):
         lines.append(str(_t("测试中")))
-    stat = cookie_health.get(cookie)
+    stat = cookie_health.get(cookie, pid)
     if not stat:
         lines.append(str(_t("暂无记录")))
     else:
@@ -213,7 +213,7 @@ def _cookie_summary_cell(pid: str, pc: Platform) -> RichBlockTableCell:
     """首页 cookie 列: 条数按钮, 红=有失败, 绿=都成功过, 点击弹出每条状态"""
     if not pc.cookies:
         return _cell("—", align="center")
-    stats = [cookie_health.get(c.get_secret_value()) for c in pc.cookies]
+    stats = [cookie_health.get(c.get_secret_value(), pid) for c in pc.cookies]
     style = ButtonStyle.DEFAULT
     if any(s and s.fail_streak for s in stats):
         style = ButtonStyle.DANGER
@@ -226,7 +226,7 @@ def cookie_status_text(_t: PreLocaleSelector, pid: str) -> str:
     """cookie 状态弹窗文本, 不超过 callback answer 的 200 字限制"""
     pc = pl_cfg.get(pid) or Platform()
     lines = [f"{platform_name(pid)} Cookie"]
-    lines += [f"#{i + 1} {_cookie_status(_t, c.get_secret_value())}" for i, c in enumerate(pc.cookies or [])]
+    lines += [f"#{i + 1} {_cookie_status(_t, c.get_secret_value(), pid)}" for i, c in enumerate(pc.cookies or [])]
     text = "\n".join(lines)
     return text if len(text) <= 200 else f"{text[:199]}…"
 

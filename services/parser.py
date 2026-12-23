@@ -26,7 +26,7 @@ import asyncio
 import re
 from contextvars import ContextVar
 from typing import Self
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from parsehub import Platform
 from parsehub.errors import ParseHubError
@@ -37,6 +37,7 @@ from parsehub.types import (
     FallbackAttempt,
     FallbackError,
     LivePhotoRef,
+    LoginRequiredError,
     ParseError,
 )
 from urlextract import URLExtract
@@ -53,17 +54,98 @@ logger = logger.bind(name="ParseService")
 _url_extractor = URLExtract()
 
 _NON_ASCII_URL_CHARS = re.compile(r"[^!-~]+")
-_HTTP_PROTO = re.compile(r"(https?://)")
+_HTTP_PROTO = re.compile(r"(https?://)", re.I)
+
+
+_SHORT_LINK_RE = re.compile(
+    r"^(?:https?://)?(?P<host>(?:www\.)?b23\.tv|bili2233\.cn|v\.douyin\.com)/(?P<code>[A-Za-z0-9_-]+)",
+    re.I,
+)
+_TRAILING_PUNCT = ")]}\'\"，。；：、,.!?！？;:"
+
+
+def canonicalize_short_link(url: str) -> str:
+    """只保留短链首段 code，裁掉粘连噪声（原 handlers 逻辑下沉至此，
+    inline/guest/admin 等所有入口共用，批次 E #6）。
+
+    b23.tv/bili2233.cn code 固定 7 位按 7 位截断；裸域名与 www.
+    前缀也认。抖音短链保留尾斜杠形态。
+    """
+    m = _SHORT_LINK_RE.match(url.strip())
+    if not m:
+        return url
+    host = m.group("host").lower()
+    if host.endswith("b23.tv"):
+        return f"https://b23.tv/{m.group('code')[:7]}"
+    if host == "bili2233.cn":
+        return f"https://bili2233.cn/{m.group('code')[:7]}"
+    return f"https://v.douyin.com/{m.group('code')}/"
+
+
+def _normalize_url_token(token: str) -> str:
+    token = token.strip().strip("<>\"'")
+    token = token.rstrip(_TRAILING_PUNCT)
+    # 中文路径段（/中文/）percent-encode 保留，尾部粘连中文剥离
+    token = re.sub(
+        r"/([^/\s]*[^!-~][^/\s]*)(?=/)",
+        lambda m: "/" + quote(m.group(1), safe="-._~!$&'()*+,;=:@%"),
+        token,
+    )
+    token = _NON_ASCII_URL_CHARS.sub("", token)
+    token = token.rstrip(_TRAILING_PUNCT)
+    if not token:
+        return ""
+    if "://" not in token and "." not in token.split("/")[0]:
+        return token  # 裸 BV 号等非域名 token 原样
+    candidate = token if "://" in token else f"https://{token}"
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        return token
+    if parts.scheme.lower() in ("http", "https") and parts.hostname:
+        netloc = parts.hostname.lower()
+        try:
+            if parts.port:
+                netloc = f"{netloc}:{parts.port}"
+        except ValueError:
+            return token
+        return canonicalize_short_link(
+            urlunsplit((parts.scheme.lower(), netloc, parts.path, parts.query, ""))
+        )
+    return canonicalize_short_link(token)
+
+
+def extract_url_candidates(text: str) -> list[str]:
+    """从分享文案提取全部候选链接（保序去重，短链已规范化）。"""
+    if not text:
+        return []
+    spaced = _HTTP_PROTO.sub(r" \g<1>", text)
+    candidates: list[str] = []
+    for token in spaced.split():
+        # token 内可能粘连多个链接/文案：先用 URLExtract 找，
+        # 找不到再把 token 本身当裸域名链接试
+        found = _url_extractor.find_urls(
+            _NON_ASCII_URL_CHARS.sub(" ", token), only_unique=False
+        )
+        raw_items = found or [token]
+        for raw in raw_items:
+            # URLExtract 对大写 scheme 可能漏检，token 原样兜底
+            normalized = _normalize_url_token(raw)
+            host_part = normalized.split("://", 1)[-1].split("/")[0]
+            if normalized and "." in host_part:
+                if normalized not in candidates:
+                    candidates.append(normalized)
+        if not found and re.match(r"https?://", token, re.I):
+            normalized = _normalize_url_token(token)
+            if normalized and normalized not in candidates:
+                candidates.append(normalized)
+    return candidates
 
 
 def extract_ascii_url(text: str) -> str:
     """从文本中提取纯 ASCII URL，自动剥离粘连的中文/全角标点。"""
-    if not text:
-        return ""
-    cleaned = _NON_ASCII_URL_CHARS.sub(" ", text)
-    cleaned = _HTTP_PROTO.sub(r" \g<1>", cleaned)
-    urls = _url_extractor.find_urls(cleaned, only_unique=True)
-    return urls[0] if urls else ""
+    candidates = extract_url_candidates(text)
+    return candidates[0] if candidates else ""
 
 
 def sanitize_share_text(text: str) -> str:
@@ -71,6 +153,7 @@ def sanitize_share_text(text: str) -> str:
 
     能提取出链接就只留链接（剥离粘连文案）；提取不到就原样返回，
     比如裸 BV 号（"BV1xx..."）要原样交给 BiliParse 处理，不能清空。
+    挑第一个可识别平台的链接在 ParseService._pick_url 做。
     """
     return extract_ascii_url(text) or text
 
@@ -124,8 +207,81 @@ def normalize_parse_result(pr: AnyParseResult) -> AnyParseResult:
     return pr
 
 
-def _used_cookie(e: BaseException) -> bool:
-    return isinstance(e, ParseHubError) and bool(e.cookie)
+# 真正会用平台配置 cookie 的平台（上游解析器读 self.cookie 的 +
+# fork 微博）。不在表里的平台（微信/Pixiv 走 .env 等）不传配置
+# cookie，避免 _attach_cookie 把没用过的 cookie 挂到错误上误报
+# 失效（批次 E #5）。上游新增 cookie 平台时同步补表。
+_COOKIE_PLATFORMS = frozenset(
+    {
+        "bilibili",
+        "douban",
+        "douyin",
+        "instagram",
+        "kuaishou",
+        "threads",
+        "tiktok",
+        "twitter",
+        "weibo",
+        "weixin_channels",
+        "xhs",
+        "youtube",
+        "zhihu",
+    }
+)
+
+
+def _cookie_dict(value: object) -> dict[str, str] | None:
+    """把 SecretCookie/str/dict 归一成 dict 供归因比对。"""
+    if value is None:
+        return None
+    getter = getattr(value, "get_value", None)
+    if callable(getter):
+        result = getter()
+        return result if isinstance(result, dict) and result else None
+    if isinstance(value, dict):
+        return {str(k): str(v) for k, v in value.items()} or None
+    if isinstance(value, str) and value.strip():
+        from parsehub.utils.helpers import SecretCookie
+
+        return SecretCookie(value).get_value()
+    return None
+
+
+def _attributed_cookie_dicts(e: BaseException) -> list[dict[str, str]]:
+    """递归收集错误里真正用过的 cookie（attempt.cookie + error.cookie）。
+
+    上游 _attach_cookie 对 ContentUnavailable/Fallback 不附 cookie，
+    但 FallbackAttempt.cookie 带着 stage 用的 cookie——全层失败时
+    靠它归因，此前永不计数（批次 E #5）。
+    """
+    found: list[dict[str, str]] = []
+    seen: set[tuple[tuple[str, str], ...]] = set()
+
+    def add(value: object) -> None:
+        d = _cookie_dict(value)
+        if d:
+            key = tuple(sorted(d.items()))
+            if key not in seen:
+                seen.add(key)
+                found.append(d)
+
+    def walk(err: BaseException) -> None:
+        if isinstance(err, ParseHubError):
+            add(err.cookie)
+        for attempt in getattr(err, "attempts", None) or []:
+            add(getattr(attempt, "cookie", None))
+            walk(attempt.error)
+
+    walk(e)
+    return found
+
+
+def _used_cookie(e: BaseException, cookie_value: str | None = None) -> bool:
+    dicts = _attributed_cookie_dicts(e)
+    if cookie_value is None:
+        return bool(dicts)
+    target = _cookie_dict(cookie_value)
+    return target is not None and target in dicts
 
 
 # 不再响应的链接黑名单：命中后静默丢弃，不解析、不回复。
@@ -136,13 +292,32 @@ URL_BLACKLIST: frozenset[str] = frozenset({"m.weibo.cn/client/version"})
 
 
 def is_blacklisted_url(url: str | None) -> bool:
-    """链接是否在黑名单里。"""
+    """链接是否在黑名单里（按规范化 host+path 匹配）。
+
+    尾随标点/引号、双斜杠、%63 这类 percent 编码都先规范化，
+    不能绕过（批次 E #6）；query/fragment 不参与。
+    """
     if not url:
         return False
-    text = url.strip().lower()
-    text = re.sub(r"^https?://", "", text)
-    text = text.split("?", 1)[0].split("#", 1)[0].rstrip("/")
-    return any(text == blocked or text.startswith(blocked + "/") for blocked in URL_BLACKLIST)
+    text = url.strip().strip("<>\"'").rstrip(_TRAILING_PUNCT)
+    candidate = text if "://" in text else f"https://{text}"
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower().rstrip(".")
+    path = parts.path or ""
+    for _ in range(3):  # 多重 percent 编码也解开
+        decoded = unquote(path)
+        if decoded == path:
+            break
+        path = decoded
+    path = re.sub(r"/+", "/", path).lower().rstrip("/")
+    normalized = f"{host}{path}"
+    return any(
+        normalized == blocked or normalized.startswith(blocked + "/")
+        for blocked in URL_BLACKLIST
+    )
 
 
 # 确定性失败标记：重试多少次结果都一样（风控/不存在/登录门禁），
@@ -157,22 +332,64 @@ _DETERMINISTIC_MARKERS = (
     "链接无效",
     "不支持",
     "未获取到有效的帖子链接",
+    "内容不可用",
+    "作品不可用",
 )
+
+# 错误文案前缀（上游 ParseHubError.MSG 与 fork 包装）：标记只认
+# 剥掉前缀后的开头，避免标题等任意位置含「不存在/不支持」误判。
+_ERROR_PREFIXES = (
+    "解析错误",
+    "作品不可用",
+    "不支持",
+    "链接无效",
+    "需要登录",
+    "下载错误",
+)
+
+
+def _has_deterministic_marker(message: str) -> bool:
+    text = message.strip()
+    # 逐层剥「前缀: 」（最多三层，如 解析错误: 链接无效: ...）
+    for _ in range(3):
+        head, sep, rest = text.partition(":")
+        head = head.strip()
+        if sep and (head in _ERROR_PREFIXES or head.endswith("解析失败")):
+            if head in _DETERMINISTIC_MARKERS:
+                return True
+            text = rest.strip()
+            continue
+        break
+    return any(
+        text == marker or text.startswith(marker + ":") or text.startswith(marker + "：")
+        or text.startswith(marker + " ")
+        for marker in _DETERMINISTIC_MARKERS
+    )
 
 
 def is_permanent_failure(e: BaseException) -> bool:
     """失败是否永久性：队列层自动重试（1/5/15min）也救不回。
 
-    只认确定性标记与内容不可用；未知错误/网络类仍按可重试处理，
-    不把没见过的失败误判成永久失败而放弃。
+    按类型/状态码优先，文案标记只认锚定开头；Fallback 看全部
+    attempts（ContentUnavailableFallback 不先判顶层短路）。
     """
-    if isinstance(e, ContentUnavailableError):
-        return True
     if isinstance(e, FallbackError):
         return bool(e.attempts) and all(is_permanent_failure(a.error) for a in e.attempts)
+    if isinstance(e, ContentUnavailableError):
+        return True
+    if isinstance(e, DownloadError) and e.status_code in (404, 410):
+        return True
     if isinstance(e, ParseError):
-        return any(marker in str(e) for marker in _DETERMINISTIC_MARKERS)
+        return _has_deterministic_marker(str(e))
     return False
+
+
+def _is_login_required(e: BaseException) -> bool:
+    if isinstance(e, LoginRequiredError):
+        return True
+    if isinstance(e, FallbackError):
+        return bool(e.attempts) and all(_is_login_required(a.error) for a in e.attempts)
+    return isinstance(e, ParseError) and _has_deterministic_marker(str(e)) and "需要登录" in str(e)[:40]
 
 
 # 本任务是否撞过永久性解析失败：解析层抛错后错误细节在 pipeline/
@@ -224,19 +441,21 @@ def _note_failure(e: BaseException) -> None:
 
 
 def _is_retryable(e: BaseException) -> bool:
-    """只重试瞬时错误：网络/超时/429/5xx。确定性失败直接上抛。"""
+    """只重试瞬时错误：网络/超时/429/5xx。确定性失败直接上抛。
+
+    LoginRequired 在 ParseService 层靠轮换 cookie 处理，这里判
+    不可重试（同一 cookie 重试无意义）。
+    """
+    if isinstance(e, FallbackError):
+        return any(_is_retryable(a.error) for a in e.attempts)
     if isinstance(e, ContentUnavailableError):
         return False
-    if isinstance(e, FallbackError):
-        # 所有回退层都是确定性失败才不重试；有一层是网络类就值得再试
-        return any(_is_retryable(a.error) for a in e.attempts)
     if isinstance(e, DownloadError) and e.status_code is not None:
         return e.status_code == 429 or e.status_code >= 500
     if isinstance(e, ParseError):
-        return not any(marker in str(e) for marker in _DETERMINISTIC_MARKERS)
+        return not _has_deterministic_marker(str(e))
     if isinstance(e, (TimeoutError, ConnectionError, OSError)):
         return True
-    # httpx 等第三方网络异常：按模块名识别，不硬依赖其异常层级
     module = type(e).__module__.split(".")[0]
     if module in {"httpx", "aiohttp", "requests"}:
         status = getattr(getattr(e, "response", None), "status_code", None)
@@ -244,8 +463,16 @@ def _is_retryable(e: BaseException) -> bool:
     return False
 
 
-def _cookie_failure(pr: AnyParseResult) -> FallbackAttempt | None:
-    return next((a for a in pr.fallback_errors if _used_cookie(a.error)), None)
+def _cookie_failure(
+    pr: AnyParseResult, cookie_value: str | None = None
+) -> FallbackAttempt | None:
+    for attempt in pr.fallback_errors:
+        if _used_cookie(attempt.error, cookie_value) or (
+            cookie_value is not None
+            and _cookie_dict(getattr(attempt, "cookie", None)) == _cookie_dict(cookie_value)
+        ):
+            return attempt
+    return None
 
 
 class ParseService:
@@ -257,10 +484,29 @@ class ParseService:
         return cls._instance
 
     def __init__(self) -> None:
+        # 单例 __init__ 每次构造都会跑：只初始化一次，否则每次
+        # ParseService() 都重建 hub、monkeypatch 失效（批次 E #15）。
+        if getattr(self, "_initialized", False):
+            return
         self.parser = ForkParseHub()
+        self._initialized = True
+
+    def _pick_url(self, text: str) -> str:
+        """挑第一个可识别平台且不在黑名单的候选链接。
+
+        无关链接/黑名单链接在前不再挡住真链接（批次 E #6）；
+        都不可识别时回退清洗结果（裸 BV 等）。
+        """
+        candidates = extract_url_candidates(text)
+        for candidate in candidates:
+            if is_blacklisted_url(candidate):
+                continue
+            if self.parser.get_platform(candidate):
+                return candidate
+        return candidates[0] if candidates else sanitize_share_text(text)
 
     def get_platform(self, url: str) -> Platform:
-        url = sanitize_share_text(url)
+        url = self._pick_url(url)
         p = self.parser.get_platform(url)
         if not p:
             raise ValueError("不支持的平台")
@@ -269,36 +515,57 @@ class ParseService:
     def get_platform_or_none(self, url: str | None) -> Platform | None:
         """不抛异常的平台识别：入口清洗后查平台，不支持返回 None。
 
-        供 filters / guest / handlers 等只需要“是不是支持的链接”的
-        调用方使用；不要直接调 self.parser.get_platform，那会绕过
-        入口清洗，让粘连中文的分享文案直接落到上游的 match_url，
-        fork 的清洗行为就被悄悄盖掉了。
+        黑名单链接返回 None（静默丢弃语义在所有入口一致）。
         """
         if not url:
             return None
+        candidates = extract_url_candidates(url)
+        for candidate in candidates:
+            if is_blacklisted_url(candidate):
+                continue
+            if platform := self.parser.get_platform(candidate):
+                return platform
+        if candidates:
+            return None
         return self.parser.get_platform(sanitize_share_text(url))
 
-    async def parse(self, url: str) -> AnyParseResult:
-        url = sanitize_share_text(url)
+    def _roll_cookie(self, platform_id: str, tried: set[str]) -> str | None:
+        """抽 cookie：不放回已试过的，已告警失效的降权最后才抽。"""
+        if platform_id not in _COOKIE_PLATFORMS:
+            return None
+        alerted = {
+            v for v in pl_cfg.cookie_values(platform_id) if cookie_health.is_alerted(v, platform_id)
+        }
+        cookie = pl_cfg.roll_cookie(platform_id, exclude=tried | alerted)
+        if cookie is None:
+            cookie = pl_cfg.roll_cookie(platform_id, exclude=tried)
+        return cookie.get_secret_value() if cookie else None
+
+    async def parse(self, url: str, *, timeout: float | None = None) -> AnyParseResult:
+        url = self._pick_url(url)
         p = self.get_platform(url)
-        # 日志只打平台/host/attempt：完整 url 带 xsec_token 等凭据参数。
         logger.debug(f"开始解析 platform={p.id} host={_log_host(url)}")
 
-        max_retries = 3
-        # cookie 失败按请求计数：同一 cookie 在一次请求内重试多次
-        # 只记一次，否则一次请求失败就撞 ALERT_FAIL_STREAK=3 误报失效。
+        cookie_values = pl_cfg.cookie_values(p.id) if p.id in _COOKIE_PLATFORMS else []
+        # 瞬时错误最多 3 次；LoginRequired 轮换完所有 cookie 再判永久
+        max_attempts = max(3, min(len(cookie_values), 6))
         cookie_failures: dict[str, Exception] = {}
+        tried_cookies: set[str] = set()
         last_error: Exception | None = None
-        for attempt in range(1, max_retries + 1):
-            cookie = pl_cfg.roll_cookie(p.id)
-            cookie_value = cookie.get_secret_value() if cookie else None
+        attempt = 0
+        while attempt < max_attempts:
+            attempt += 1
+            cookie_value = self._roll_cookie(p.id, tried_cookies)
+            if cookie_value is not None:
+                tried_cookies.add(cookie_value)
             try:
                 proxy = pl_cfg.roll_parser_proxy(p.id)
                 logger.debug(
                     f"使用配置: proxy={redact_url(proxy) if proxy else None}, "
-                    f"cookie={bool(cookie_value)}, attempt={attempt}/{max_retries}"
+                    f"cookie={bool(cookie_value)}, attempt={attempt}/{max_attempts}"
                 )
-                pr = await self.parser.parse(url, cookie=cookie_value, proxy=proxy)
+                coro = self.parser.parse(url, cookie=cookie_value, proxy=proxy)
+                pr = await (asyncio.wait_for(coro, timeout) if timeout else coro)
                 logger.debug(f"解析完成 platform={p.id} type={pr.type}")
                 if pr.fallback_errors:
                     logger.warning(
@@ -308,61 +575,95 @@ class ParseService:
                             for a in pr.fallback_errors
                         )
                     )
-                if cookie_value:
-                    if failed := _cookie_failure(pr):
-                        cookie_failures[cookie_value] = failed.error
-                    else:
-                        cookie_health.record_success(cookie_value)
-                        cookie_failures.pop(cookie_value, None)
+                    # 回退层失败归因到实际用过的 cookie（递归 attempts）
+                    for a in pr.fallback_errors:
+                        for d in _attributed_cookie_dicts(a.error) + (
+                            [cd] if (cd := _cookie_dict(getattr(a, "cookie", None))) else []
+                        ):
+                            for value in cookie_values:
+                                if _cookie_dict(value) == d:
+                                    cookie_failures[value] = a.error
+                if cookie_value and cookie_value not in cookie_failures:
+                    cookie_health.record_success(cookie_value, p.id)
+                    cookie_failures.pop(cookie_value, None)
                 for value, error in cookie_failures.items():
                     cookie_health.record_failure(p.id, value, error, url)
                 return normalize_parse_result(pr)
             except Exception as e:
                 last_error = e
                 logger.warning(
-                    f"解析失败 platform={p.id}, attempt={attempt}/{max_retries}, "
+                    f"解析失败 platform={p.id}, attempt={attempt}/{max_attempts}, "
                     f"err={type(e).__name__}: {redact_text(str(e))}"
                 )
-                if cookie_value and _used_cookie(e):
+                # 归因：只记实际用过的 cookie；无归因但本轮带了
+                # cookie 且平台真用 cookie 时记本轮（全层失败时
+                # attempts 已带 cookie，递归能拿到；这里兜底单层）。
+                attributed = _attributed_cookie_dicts(e)
+                matched = [v for v in cookie_values if _cookie_dict(v) in attributed]
+                if matched:
+                    for value in matched:
+                        cookie_failures[value] = e
+                elif cookie_value and p.id in _COOKIE_PLATFORMS and not isinstance(
+                    e, ContentUnavailableError
+                ):
                     cookie_failures[cookie_value] = e
+                elif cookie_value and _is_login_required(e):
+                    cookie_failures[cookie_value] = e
+                # LoginRequired：还有没试过的 cookie 就轮换，不直接判死
+                if _is_login_required(e) and len(tried_cookies) < len(cookie_values):
+                    continue
                 if isinstance(e, ContentUnavailableError) or not _is_retryable(e):
                     break
-                if attempt < max_retries:
-                    await asyncio.sleep(attempt)  # 退避 1s/2s，不零间隔打平台
+                if attempt < max_attempts:
+                    await asyncio.sleep(min(attempt, 2))
+                    # 瞬时错误重试可复用 cookie：把本轮的放回池子，
+                    # 但多 cookie 时优先没试过的（不放回抽取在前）
+                    if cookie_value and len(tried_cookies) >= len(cookie_values):
+                        tried_cookies.discard(cookie_value)
         for value, error in cookie_failures.items():
             cookie_health.record_failure(p.id, value, error, url)
-        assert last_error is not None
+        if last_error is None:  # pragma: no cover - 循环至少跑一次
+            raise ParseError("解析失败")
         _note_failure(last_error)
         raise last_error
 
-    async def test_cookie(self, url: str, cookie: str) -> None:
+    async def test_cookie(self, url: str, cookie: str, *, timeout: float | None = None) -> None:
         """用指定 cookie 解析一次, 结果计入该 cookie 的统计"""
-        url = sanitize_share_text(url)
+        url = self._pick_url(url)
         p = self.get_platform(url)
+        uses_cookie = p.id in _COOKIE_PLATFORMS
         try:
-            pr = await self.parser.parse(url, cookie=cookie, proxy=pl_cfg.roll_parser_proxy(p.id))
+            coro = self.parser.parse(url, cookie=cookie, proxy=pl_cfg.roll_parser_proxy(p.id))
+            pr = await (asyncio.wait_for(coro, timeout) if timeout else coro)
         except Exception as e:
-            if _used_cookie(e):
+            if uses_cookie and (_used_cookie(e, cookie) or _is_login_required(e)):
                 cookie_health.record_failure(p.id, cookie, e, url, alert=False)
             raise
-        if failed := _cookie_failure(pr):
-            cookie_health.record_failure(p.id, cookie, failed.error, url, alert=False)
+        if failed := _cookie_failure(pr, cookie):
+            if uses_cookie:
+                cookie_health.record_failure(p.id, cookie, failed.error, url, alert=False)
             raise failed.error
-        cookie_health.record_success(cookie)
+        if uses_cookie:
+            cookie_health.record_success(cookie, p.id)
 
-    async def get_raw_url(self, url: str, clean_all: bool = True) -> str:
-        url = sanitize_share_text(url)
+    async def get_raw_url(
+        self, url: str, clean_all: bool = True, *, timeout: float | None = None
+    ) -> str:
+        url = self._pick_url(url)
         p = self.get_platform(url)
 
         max_retries = 3
+        last_error: Exception | None = None
         for attempt in range(1, max_retries + 1):
             try:
                 proxy = pl_cfg.roll_parser_proxy(p.id)
                 logger.debug(f"使用配置: proxy={redact_url(proxy) if proxy else None}, attempt={attempt}/{max_retries}")
-                raw_url = await self.parser.get_raw_url(url, proxy=proxy, clean_all=clean_all)
+                coro = self.parser.get_raw_url(url, proxy=proxy, clean_all=clean_all)
+                raw_url = await (asyncio.wait_for(coro, timeout) if timeout else coro)
                 logger.debug(f"原始 URL host={_log_host(str(raw_url))}")
                 return str(raw_url)
             except Exception as e:
+                last_error = e
                 logger.warning(
                     f"获取原始 URL 失败 platform={p.id}, attempt={attempt}/{max_retries}, "
                     f"err={type(e).__name__}: {redact_text(str(e))}"
@@ -371,4 +672,6 @@ class ParseService:
                     _note_failure(e)
                     raise
                 await asyncio.sleep(attempt)
-        raise
+        if last_error is not None:
+            raise last_error
+        raise ParseError("获取原始链接失败")

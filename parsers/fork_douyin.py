@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any, Self
 from urllib.parse import urlparse
 
-from parsehub.errors import DownloadError
+from parsehub.errors import ContentUnavailableError, DownloadError, ParseError
 from parsehub.parsers.base.base import FallbackStage
 from parsehub.parsers.parser.douyin import (
     DouyinApiResult,
@@ -58,6 +58,7 @@ from parsehub.utils.helpers import UA
 
 from log import logger, redact_text
 from utils.helpers import to_list
+from utils.url_safety import host_matches_suffixes, is_public_http_url, safe_media_ext
 
 logger = logger.bind(name="ForkDouyin")
 
@@ -76,14 +77,32 @@ def reorder_download_urls(urls: list[str]) -> list[str]:
     return fast + slow if fast else urls
 
 
+def _url_list(value: Any) -> list[str]:
+    """url_list 类型校验：字符串不是列表（此前取末字符当 URL）。"""
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, list):
+        return [u for u in value if isinstance(u, str) and u]
+    return []
+
+
+def _safe_int(value: Any) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+def _image_urls(image: dict[str, Any]) -> list[str]:
+    """图片候选地址：jpeg 优先（按 path 后缀判，不子串），其余保序。"""
+    urls = reorder_download_urls(_url_list(image.get("url_list")))
+    jpeg = [u for u in urls if safe_media_ext(u, default="") in ("jpg", "jpeg")]
+    return jpeg + [u for u in urls if u not in jpeg]
+
+
 def _pick_image_url(image: dict[str, Any]) -> str:
-    """从 url_list 里挑最优图片地址, 优先 jpeg(部分作品首个是 heic)。"""
-    urls = reorder_download_urls([u for u in (image.get("url_list") or []) if u])
-    for u in urls:
-        low = u.lower()
-        if ".jpeg" in low or ".jpg" in low:
-            return u
-    return urls[-1] if urls else ""
+    urls = _image_urls(image)
+    return urls[0] if urls else ""
 
 
 def _extract_article(detail: dict) -> tuple[str, str] | None:
@@ -96,11 +115,18 @@ def _extract_article(detail: dict) -> tuple[str, str] | None:
     info = detail.get("article_info")
     if not isinstance(info, dict):
         return None
-    try:
-        content = json.loads(info.get("article_content") or "{}")
-    except (ValueError, TypeError):
+    raw_content = info.get("article_content")
+    if isinstance(raw_content, dict):
+        content = raw_content
+    else:
+        try:
+            content = json.loads(raw_content or "{}")
+        except (ValueError, TypeError):
+            return None
+    if not isinstance(content, dict):
         return None
-    markdown = str(content.get("markdown") or "").strip()
+    markdown = content.get("markdown")
+    markdown = markdown.strip() if isinstance(markdown, str) else ""
     if not markdown:
         return None
     title = str(info.get("article_title") or "").strip()
@@ -116,7 +142,12 @@ class ForkDouyinApiResult(DouyinApiResult):
 
     @classmethod
     def parse(cls, json_dict: dict) -> Self:
-        detail = json_dict.get("aweme_detail") or {}
+        if not isinstance(json_dict, dict):
+            raise ParseError("抖音接口返回数据异常")
+        detail = json_dict.get("aweme_detail")
+        if detail is not None and not isinstance(detail, dict):
+            raise ParseError("抖音接口返回数据异常")
+        detail = detail or {}
         if article := _extract_article(detail):
             title, markdown = article
             return cls(
@@ -129,6 +160,29 @@ class ForkDouyinApiResult(DouyinApiResult):
 
     @classmethod
     def _parse_video(cls, data: dict, desc: str) -> Self:
+        video_data = data.get("video") if isinstance(data, dict) else None
+        if isinstance(video_data, dict) and not video_data.get("bit_rate"):
+            # bit_rate 空时上游 _p_bit_rates 下标崩；play_addr 有
+            # url_list 就直接用（批次 E #7）
+            play_addr = video_data.get("play_addr")
+            urls = _url_list(play_addr.get("url_list")) if isinstance(play_addr, dict) else []
+            if urls:
+                cover = video_data.get("cover")
+                thumb_list = _url_list(cover.get("url_list")) if isinstance(cover, dict) else []
+                ordered = reorder_download_urls(urls)
+                return cls(
+                    type=DouyinMediaType.VIDEO,
+                    desc=desc,
+                    video=VideoRef(
+                        url=ordered[0],
+                        backup_urls=ordered[1:],
+                        thumb_url=thumb_list[-1] if thumb_list else None,
+                        width=_safe_int(play_addr.get("width")),
+                        height=_safe_int(play_addr.get("height")),
+                        duration=_safe_int(video_data.get("duration")),
+                    ),
+                )
+            raise ContentUnavailableError("未获取到视频数据")
         result = super()._parse_video(data, desc)
         if result.video is not None:
             urls = reorder_download_urls([result.video.url, *result.video.backup_urls])
@@ -137,44 +191,81 @@ class ForkDouyinApiResult(DouyinApiResult):
 
     @classmethod
     def _parse_images(cls, images: list[dict], desc: str) -> Self:
-        """项目自己的抖音图文解析：实况照片使用原图地址与图片自身宽高。"""
-        has_live_photos = any(img.get("video") for img in images)
+        """项目自己的抖音图文解析：实况原图、选图/ext/备用/尺寸归一。
+
+        单条实况 video 结构坏（bit_rate 空等）降级静态图，不整册失败；
+        全无可用 URL 抛错不空成功（批次 E #7/#8）。
+        """
         image_list: list[ImageRef | LivePhotoRef] = []
-
-        if has_live_photos:
-            for image in images:
-                hi_res = _pick_image_url(image)
-                if video := image.get("video"):
+        for image in images if isinstance(images, list) else []:
+            if not isinstance(image, dict):
+                continue
+            urls = _image_urls(image)
+            hi_res = urls[0] if urls else ""
+            backups = urls[1:]
+            width, height = _safe_int(image.get("width")), _safe_int(image.get("height"))
+            video = image.get("video")
+            if isinstance(video, dict) and video:
+                try:
                     video_info = parse_video_info(video)
-                    image_list.append(
-                        LivePhotoRef(
-                            url=hi_res or video_info["thumb_url"] or "",
-                            video_url=video_info["video_url"],
-                            width=int(image.get("width") or video_info["width"] or 0),
-                            height=int(image.get("height") or video_info["height"] or 0),
-                            duration=int(video_info["duration"]) or 3,
+                    video_url = video_info.get("video_url")
+                    if not isinstance(video_url, str) or not video_url:
+                        raise ValueError("实况视频地址为空")
+                except Exception:
+                    video_info = None
+                if video_info is not None:
+                    static = hi_res or video_info.get("thumb_url") or ""
+                    if static:
+                        image_list.append(
+                            LivePhotoRef(
+                                url=static,
+                                ext=safe_media_ext(static),
+                                backup_urls=backups or None,
+                                video_url=video_url,
+                                width=width or _safe_int(video_info.get("width")),
+                                height=height or _safe_int(video_info.get("height")),
+                                duration=_safe_int(video_info.get("duration")) or 3,
+                            )
                         )
+                        continue
+                # 降级静态图
+            if hi_res:
+                image_list.append(
+                    ImageRef(
+                        url=hi_res,
+                        ext=safe_media_ext(hi_res),
+                        backup_urls=backups or None,
+                        width=width,
+                        height=height,
                     )
-                elif hi_res:
-                    image_list.append(
-                        ImageRef(
-                            url=hi_res,
-                            height=image.get("height", 0),
-                            width=image.get("width", 0),
-                        )
-                    )
-        else:
-            image_list = [
-                ImageRef(
-                    url=url,
-                    height=img.get("height", 0),
-                    width=img.get("width", 0),
                 )
-                for img in images
-                if (url := _pick_image_url(img))
-            ]
-
+        if not image_list:
+            raise ContentUnavailableError("抖音图文没有可下载的图片")
         return cls(type=DouyinMediaType.IMAGE, image_list=image_list, desc=desc)
+
+    @classmethod
+    def _parse_image_post_info(cls, image_post_info: dict, desc: str) -> Self:
+        """新版 image_post_info 复用 _parse_images 的选图修正。
+
+        此前走上游实现：取 url_list 末个（常是 zjcdn heic）、
+        实况丢弃、ext 默认 jpg（批次 E #10）。
+        """
+        images = image_post_info.get("images") if isinstance(image_post_info, dict) else None
+        normalized: list[dict] = []
+        for image in images if isinstance(images, list) else []:
+            if not isinstance(image, dict):
+                continue
+            display = image.get("display_image")
+            display = display if isinstance(display, dict) else {}
+            normalized.append(
+                {
+                    "url_list": display.get("url_list") or image.get("url_list"),
+                    "width": display.get("width") or image.get("width"),
+                    "height": display.get("height") or image.get("height"),
+                    "video": image.get("video"),
+                }
+            )
+        return cls._parse_images(normalized, desc)
 
 
 # 抖音视频 Range 分片：上游下载器 ≥10MB 才多连接分片，抖音视频多半
@@ -272,7 +363,18 @@ async def _probe_douyin_attempt(
                 headers={**headers, "Range": "bytes=0-0"},
                 **({"extensions": extensions} if extensions else {}),
             ) as response:
-                return response.status_code in (200, 206)
+                if response.status_code not in (200, 206):
+                    return False
+                # 200 错误页不算活：Content-Type 明确非媒体拒绝；
+                # 总量可知且 ≤1KB 是错误响应（与 ≤1KB 守卫一致）
+                content_type = (response.headers.get("content-type") or "").lower()
+                if content_type.startswith(("text/html", "application/json", "text/plain")):
+                    return False
+                content_range = response.headers.get("content-range") or ""
+                total = content_range.rsplit("/", 1)[-1]
+                if total.isdigit() and int(total) <= 1024:
+                    return False
+                return True
     except Exception:
         return False
 
@@ -338,12 +440,29 @@ class ForkDouyinVideoParseResult(DouyinVideoParseResult):
         urls = _order_douyin_urls([ref.url, *ref.backup_urls])
         last_error: Exception | None = None
         tried = 0
+        # 跨 URL 去重 + 整轮探活预算：两备用展开的重复尝试不重复探
+        # （每探最长 10s，坏节点此前能占满下载名额，批次 E #12）
+        seen_attempts: set[tuple[str, str, str]] = set()
+        import time as _time
+
+        deadline = _time.monotonic() + 90
         for url in urls:
             # IPv6 直连优先：国内 DoH 查真实 AAAA 指定 IP 下载
             # （NAT64 到 zjcdn 22KB/s vs v6 直连 1.69MB/s，2026-12-19
             # 实测）；查不到/直连失败回退换节点/原域名路径。
             attempts = await _douyin_download_attempts(url, proxy)
             for attempt_url, attempt_headers, attempt_extensions in attempts:
+                key = (
+                    attempt_url,
+                    attempt_headers.get("Host") or "",
+                    str((attempt_extensions or {}).get("sni_hostname") or ""),
+                )
+                if key in seen_attempts:
+                    continue
+                seen_attempts.add(key)
+                if _time.monotonic() > deadline:
+                    last_error = DownloadError("抖音下载尝试超过整轮预算")
+                    break
                 tried += 1
                 # 只记 host 不记完整 URL（签名参数不进日志）；没有这行
                 # 日志时钉 IP 生没生效只能靠猜（2026-12-19 教训）。
@@ -392,6 +511,52 @@ class ForkDouyinVideoParseResult(DouyinVideoParseResult):
         return DownloadResult(mf, output_dir, [])
 
 
+# 文章配图只认抖音/ByteDance CDN host（作者可控 markdown 不能把
+# 任意/内网地址塞进 ImageRef，批次 E #19）
+_ARTICLE_IMAGE_HOST_SUFFIXES = (
+    ".douyinpic.com",
+    ".douyinvod.com",
+    ".zjcdn.com",
+    ".byteimg.com",
+    ".bytedance.com",
+    ".douyin.com",
+    ".iesdouyin.com",
+    ".snssdk.com",
+    ".pstatp.com",
+)
+
+
+def _article_image_refs(markdown: str) -> list[ImageRef]:
+    """提取文章配图：尺寸顺序/标题可有可无、URL 含括号、按 URL 去重。"""
+    refs: list[ImageRef] = []
+    seen: set[str] = set()
+    pattern = re.compile(
+        r"!\[[^\]]*\]\(\s*(https?://(?:[^\s()]+|\([^\s()]*\))+)"
+        r"(?:\s+[^)]*)?\)"
+    )
+    for match in pattern.finditer(markdown):
+        url = match.group(1)
+        tail = match.group(0)
+        if url in seen:
+            continue
+        if not is_public_http_url(url) or not host_matches_suffixes(
+            url, _ARTICLE_IMAGE_HOST_SUFFIXES
+        ):
+            continue
+        seen.add(url)
+        width = re.search(r"width=(\d+)", tail)
+        height = re.search(r"height=(\d+)", tail)
+        refs.append(
+            ImageRef(
+                url=url,
+                ext=safe_media_ext(url),
+                width=int(width.group(1)) if width else 0,
+                height=int(height.group(1)) if height else 0,
+            )
+        )
+    return refs
+
+
 class ForkDouyinParser(DouyinParser, register=False):
     """项目自有的抖音解析器，用项目自有的 DouyinApiResult 解析，其余行为与上游一致。
 
@@ -402,45 +567,32 @@ class ForkDouyinParser(DouyinParser, register=False):
     async def get_raw_url(
         self, url: str, *, clean_all: bool = False, headers: dict | None = None
     ) -> str:
-        # v.douyin.com 短链无 AAAA（ECS 查也无），生产机走 NAT64
-        # 重定向解析超时（2026-12-19 实测 20s 无响应），报「获取
-        # 原始链接错误」；本机 WARP 代理 1.06s 解析成功。短链先
-        # 经 WARP 拿重定向目标，再交上游清洗参数；失败回退原路径。
-        from urllib.parse import urlparse
-
-        if not self.proxy and urlparse(url).hostname == "v.douyin.com":
+        # v.douyin.com 短链经 WARP 解析（环境专属已验证路径）；
+        # 展开的 note/article 保留原形态拼 Source，不统一改 /video/
+        # （批次 E #10：Source/cache 形态错位）。
+        if not self.proxy and (urlparse(url).hostname or "") == "v.douyin.com":
             resolved = await self._resolve_short_url_via_warp(url)
             if resolved:
-                # iesdouyin 同样是上游重定向关键词，交回上游会再走
-                # NAT64 跟重定向；直接拼成 www 视频页 URL 绕开。
-                match = re.search(r"/(?:share/)?(?:video|note|article)/(\d+)", resolved)
+                parts = urlparse(resolved)
+                match = re.match(r"/(?:share/)?(video|note|article)/(\d+)", parts.path)
                 if match:
-                    return f"https://www.douyin.com/video/{match.group(1)}"
+                    return f"https://www.douyin.com/{match.group(1)}/{match.group(2)}"
                 url = resolved
-        # 长文章链接 www.douyin.com/article/<id>：上游只认
-        # video/note/modal_id 提取 aweme_id，article 路径直接报
-        # 「链接无效」；文章 id 本身就是 aweme_id，改写成视频页
-        # 路径让提取过关，文章形态在解析结果里再识别。
-        if match := re.search(r"douyin\.com/(?:share/)?article/(\d+)", url):
-            return f"https://www.douyin.com/video/{match.group(1)}"
+        # 长文章链接：上游只认 video/note/modal_id 提取 aweme_id。
+        # 按 hostname+path 校验后改写（query 嵌套/notdouyin 不劫持）；
+        # note 形态上游可提取，原样保留。
+        parts = urlparse(url if "://" in url else f"https://{url}")
+        host = (parts.hostname or "").lower()
+        if host == "douyin.com" or host.endswith(".douyin.com"):
+            match = re.match(r"/(?:share/)?article/(\d+)(?:/|$)", parts.path)
+            if match:
+                return f"https://www.douyin.com/video/{match.group(1)}"
         return await super().get_raw_url(url, clean_all=clean_all, headers=headers)
 
     async def _do_parse(self, raw_url: str):
         result = await self._fetch_api_result(raw_url)
         if result.article_markdown:
-            # 长文章按富文本处理，和微信公众号文章同一条路
-            # （rich_mode 发 TG 富文本，否则建 Telegraph 页面）。
-            # 配图同时挂 media：/cfg 关「文章富文本模式」时走
-            # 配图+文本发送，需要图片引用下载成相册。
-            # 配图语法带尺寸后缀：![图](url width=1279 height=1706)
-            images = re.findall(
-                r"!\[[^\]]*\]\((https?://[^\s)]+)(?:\s+width=(\d+)\s+height=(\d+))?\)",
-                result.article_markdown,
-            )
-            refs = [
-                ImageRef(url=url, width=int(w or 0), height=int(h or 0))
-                for url, w, h in dict.fromkeys(images)
-            ]
+            refs = _article_image_refs(result.article_markdown)
             return RichTextParseResult(
                 title=result.article_title or result.desc,
                 media=refs or None,
@@ -450,7 +602,11 @@ class ForkDouyinParser(DouyinParser, register=False):
             case DouyinMediaType.VIDEO:
                 return self._build_video_result(result)
             case DouyinMediaType.IMAGE:
+                if not result.image_list:
+                    raise ContentUnavailableError("抖音图文没有可下载的图片")
                 return self._build_image_result(result)
+            case _:
+                raise ParseError("不支持的抖音作品类型")
 
     @staticmethod
     async def _resolve_short_url_via_warp(url: str) -> str | None:

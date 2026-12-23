@@ -117,7 +117,7 @@ async def call_inline_parse(cli: Client, inline_query: InlineQuery) -> None:
     logger.info(f"收到内联解析请求: from_user={inline_query.from_user.id}")
     lang = bs.language
     try:
-        raw_url = await ParseService().get_raw_url(inline_query.query)
+        raw_url = await ParseService().get_raw_url(inline_query.query, timeout=30)
         async with get_session() as session:
             lang = await UserService(session).get_lang(inline_query.from_user.id)
             config = await SettingsService(session).get_config_by_user(inline_query.from_user.id)
@@ -136,7 +136,7 @@ async def call_inline_parse(cli: Client, inline_query: InlineQuery) -> None:
 
         parse_result = await parse_cache.get(raw_url)
         if parse_result is None:
-            parse_result = await ParseService().parse(inline_query.query)
+            parse_result = await ParseService().parse(inline_query.query, timeout=60)
             await parse_cache.set(raw_url, parse_result)
 
         results = await build_inline_results(parse_result, cli, lang, config)
@@ -232,7 +232,7 @@ async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult)
             await reporter.report(_t(f"解析过于频繁, 请在 {e.retry_after:.1f}s 后重试"))
         return
 
-    raw_url = await ParseService().get_raw_url(query)
+    raw_url = await ParseService().get_raw_url(query, timeout=30)
     cached_result = await parse_cache.get(raw_url)
     logger.debug(f"缓存命中: {cached_result is not None}")
     if cached_result:

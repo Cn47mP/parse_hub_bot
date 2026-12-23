@@ -33,6 +33,7 @@ from PIL import Image
 
 from utils.helpers import gather_cancel_others, sniff_media_format
 from utils.retry import http_status_code, is_retryable_error, retry_async
+from utils.url_safety import stream_public_get
 
 _HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
@@ -126,7 +127,7 @@ async def download_images_parallel(
             pass  # 进度上报失败不能拖死下载本身
 
     async with httpx.AsyncClient(
-        proxy=proxy, timeout=60, follow_redirects=True, headers=_HEADERS
+        proxy=proxy, timeout=60, follow_redirects=False, headers=_HEADERS
     ) as client:
 
         async def one(i: int, ref: ImageRef) -> None:
@@ -137,7 +138,7 @@ async def download_images_parallel(
                 # 流式落盘 + 上限：不整图进内存，超限立即断开
                 size = 0
                 head = b""
-                async with client.stream("GET", ref.url) as resp:
+                async with stream_public_get(client, ref.url) as resp:
                     resp.raise_for_status()
                     declared = (getattr(resp, "headers", None) or {}).get("content-length")
                     if declared and declared.isdigit() and int(declared) > MAX_IMAGE_BYTES:

@@ -15,6 +15,7 @@ from utils.media_probe import cached_probe, probe_file
 from utils.media_processing_unit import MediaProcessingUnit
 from utils.media_transcode_runner import TranscodeLimiter, set_default_limiter
 from utils.media_video import VideoProcessor
+from utils.url_safety import stream_public_get
 
 # 转码槽位与分道队列分开限流：固定 1 槽（§15.12，视频道并发 2、转码 1，
 # 图片道与转码完全独立）。进程内所有 MediaProcessingUnit 共用这一个 limiter，
@@ -96,15 +97,15 @@ async def fetch_thumb(
         # thumb 只需 ≤320px，响应超过上限必是异常/非图片，流式读并截断
         content = b""
         if client is not None:
-            async with client.stream("GET", url) as resp:
+            async with stream_public_get(client, url) as resp:
                 resp.raise_for_status()
                 async for chunk in resp.aiter_bytes(64 * 1024):
                     content += chunk
                     if len(content) > MAX_THUMB_BYTES:
                         raise ValueError("thumb 响应超过大小上限")
         else:
-            async with httpx.AsyncClient(timeout=15, follow_redirects=True, trust_env=False) as own_client:
-                async with own_client.stream("GET", url) as resp:
+            async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as own_client:
+                async with stream_public_get(own_client, url) as resp:
                     resp.raise_for_status()
                     async for chunk in resp.aiter_bytes(64 * 1024):
                         content += chunk

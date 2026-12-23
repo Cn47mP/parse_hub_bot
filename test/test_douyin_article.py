@@ -20,7 +20,7 @@ def _article_response():
             "article_info": {
                 "article_title": "文章标题",
                 "article_content": json.dumps(
-                    {"long_article_abstract": "摘要", "markdown": "正文第一段\n\n![图](https://example.com/a.heic width=1279 height=1706)"}
+                    {"long_article_abstract": "摘要", "markdown": "正文第一段\n\n![图](https://p3-sign.douyinpic.com/a.heic width=1279 height=1706)"}
                 ),
             },
         }
@@ -65,7 +65,7 @@ def test_article_result_carries_image_refs(monkeypatch):
 
     monkeypatch.setattr(parser, "_fetch_api_result", fake_fetch)
     result = asyncio.run(parser._do_parse("https://www.douyin.com/video/123"))
-    assert [m.url for m in result.media] == ["https://example.com/a.heic"]
+    assert [m.url for m in result.media] == ["https://p3-sign.douyinpic.com/a.heic"]
 
 
 def test_article_rich_text_setting_default_on():

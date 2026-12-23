@@ -31,32 +31,15 @@ from repo.settings import ParseMode
 from services import ParseService, SettingsService, UserService
 from services.cache import parse_cache
 from services.lanes import send_lock, url_parse_priority
-from services.parser import is_blacklisted_url
+from services.parser import canonicalize_short_link, extract_url_candidates, is_blacklisted_url
 from utils.helpers import with_request_id
 from utils.rate_limit import ParseRateLimitExceeded, parse_rate_limit
 
 logger = logger.bind(name="Parse")
 
-_SHORT_LINK_RE = re.compile(r"^https?://(?P<host>v\.douyin\.com|b23\.tv)/(?P<code>[A-Za-z0-9_-]+)", re.I)
-
-
-def _canonicalize_short_link(url: str) -> str:
-    """只保留短链首段 code, 裁掉后面粘连的 ASCII 数字等噪声。
-
-    分享文案常形如 https://v.douyin.com/AbCdEf/2.87万次播放, 剥离非 ASCII 后
-    会残留 /2.87; 抖音把该路径视为无效短链并 302 到首页, 解析层随即报
-    未在响应的地址中找到 aweme_id。
-    b23.tv 的 code 固定 7 位: 文案数字直接粘在码尾（如 …/HAHb4He5万播放
-    剥离中文后残留 8 位 …/HAHb4He5）会让短链失效回 -404, 按 7 位截断
-    （2026-12-22 用户指出）。
-    """
-    m = _SHORT_LINK_RE.match(url)
-    if not m:
-        return url
-    host = m.group("host").lower()
-    code = m.group("code")[:7] if host == "b23.tv" else m.group("code")
-    base = f"https://{host}/{code}"
-    return f"{base}/" if host == "v.douyin.com" else base
+# 短链规范化已下沉 services.parser（所有入口共用，批次 E #6）；
+# 保留旧名供现有测试/调用方。
+_canonicalize_short_link = canonicalize_short_link
 
 
 def _extract_parse_urls(text: str) -> tuple[list[str], bool]:
@@ -65,12 +48,14 @@ def _extract_parse_urls(text: str) -> tuple[list[str], bool]:
     仅黑名单为 True 表示文本里有平台链接、但全是黑名单，调用方应静默跳过，
     不回“不支持的平台”，不进队列。
     """
-    lines = re.sub(r"[^!-~]+|(https?://)", lambda m: f" {m.group(1)}" if m.group(1) else " ", text).split()
-    lines = [_canonicalize_short_link(i) for i in lines]
-    # dict.fromkeys 保序去重：set 会打乱多链接顺序（批次 B #9）
-    platform_urls = list(dict.fromkeys(i for i in lines if ParseService().get_platform_or_none(i)))
+    candidates = extract_url_candidates(text)
+    platform_urls = list(
+        dict.fromkeys(i for i in candidates if ParseService().get_platform_or_none(i))
+    )
+    # get_platform_or_none 对黑名单返回 None，单独判仅黑名单
+    blacklisted = [i for i in candidates if is_blacklisted_url(i)]
     urls = [u for u in platform_urls if not is_blacklisted_url(u)]
-    return urls, bool(platform_urls) and not urls
+    return urls, bool(blacklisted) and not urls
 
 
 @Client.on_message(

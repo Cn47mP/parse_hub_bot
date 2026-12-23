@@ -412,12 +412,12 @@ async def _handle_input(cli: Client, msg: Message) -> None:
         return
 
     if test_url and pending.test_cookies:
-        cookie_health.set_testing(pending.test_cookies, True)
+        cookie_health.set_testing(pending.test_cookies, True, pending.pid)
         try:
             await _refresh_panel(cli, _t, pending, None)
             notice = await _test_cookies(_t, pending.pid, test_url, pending.test_cookies)
         finally:
-            cookie_health.set_testing(pending.test_cookies, False)
+            cookie_health.set_testing(pending.test_cookies, False, pending.pid)
     await _refresh_panel(cli, _t, pending, notice)
 
 

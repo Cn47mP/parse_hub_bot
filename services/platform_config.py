@@ -36,7 +36,9 @@ class PlatformConfigService:
         if save:
             new.save(PLATFORM_CONFIG_FILE)
         pl_cfg.update_from(new)
-        cookie_health.prune({c.get_secret_value() for p in pl_cfg.platforms.values() for c in p.cookies or []})
+        cookie_health.prune(
+            {pid: {c.get_secret_value() for c in p.cookies or []} for pid, p in pl_cfg.platforms.items()}
+        )
         logger.info("平台配置已更新")
 
 

@@ -203,7 +203,7 @@ def test_weibo_fork_parser_builds_live_photo_with_hires(monkeypatch) -> None:
     assert ref.url == "https://x/large-2048.jpg"
     assert ref.video_url == "https://x/v.mp4"
     # 解析器层保留上游的 ext 默认值，修正发生在项目层（下一条测试）。
-    assert ref.ext == "mov"
+    assert ref.ext == "jpg"  # 批次 E：解析器层按后缀定 ext
 
     normalized = normalize_parse_result(result)
     assert normalized.media[0].ext == "jpg"
@@ -338,7 +338,9 @@ def test_bili_get_video_info_invalid_url(monkeypatch) -> None:
     api, _ = _fake_bili_api(monkeypatch)
     monkeypatch.setattr(api, "get_bvid", lambda url: None)
 
-    with pytest.raises(ValueError, match="Invalid url"):
+    from parsehub.errors import InvalidUrlError
+
+    with pytest.raises(InvalidUrlError):
         asyncio.run(api.get_video_info("https://example.com/x"))
 
 
@@ -409,8 +411,11 @@ class _StubHub:
 
 
 class _StubCfg:
-    def roll_cookie(self, platform_id: str) -> None:
+    def roll_cookie(self, platform_id: str, exclude: Any = None) -> None:
         return None
+
+    def cookie_values(self, platform_id: str) -> list:
+        return []
 
     def roll_parser_proxy(self, platform_id: str) -> None:
         return None
@@ -420,11 +425,14 @@ class _StubCookieHealth:
     def __init__(self) -> None:
         self.successes: list[str] = []
 
-    def record_success(self, cookie: str) -> None:
+    def record_success(self, cookie: str, platform_id: str = "") -> None:
         self.successes.append(cookie)
 
     def record_failure(self, *args: Any, **kwargs: Any) -> None:
         pass
+
+    def is_alerted(self, cookie: str, platform_id: str = "") -> bool:
+        return False
 
 
 def _stubbed_service(monkeypatch: Any, result: Any = None) -> tuple[ParseService, _StubHub]:

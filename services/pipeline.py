@@ -36,6 +36,7 @@ from services.media import ProcessedMedia, is_tiny_non_media, process_media_file
 from services.media import progress as fmt_progress
 from utils.helpers import to_list
 from utils.retry import extract_retry_after, is_retryable_error, retry_async
+from utils.url_safety import is_public_http_url
 
 logger = logger.bind(name="Pipeline")
 
@@ -872,6 +873,18 @@ class ParsePipeline:
         progress_cb = PipelineProgressCallback(self._reporter, _t=self._t)
 
         async def download_once() -> DownloadResult:
+            # SSRF 入口校验：媒体 URL 来自平台响应/文章 markdown，
+            # 私网/回环/非标端口一律不下载（批次 E #19）。
+            for ref in to_list(parse_result.media):
+                urls = [getattr(ref, "url", None), getattr(ref, "thumb_url", None),
+                        getattr(ref, "video_url", None), getattr(ref, "dash_audio_url", None)]
+                urls += list(getattr(ref, "backup_urls", None) or [])
+                urls += list(getattr(ref, "dash_audio_backup_urls", None) or [])
+                for media_url in urls:
+                    if media_url and not is_public_http_url(str(media_url)):
+                        from parsehub.types import ContentUnavailableError
+
+                        raise ContentUnavailableError("媒体下载地址不安全")
             proxy = pl_cfg.roll_downloader_proxy(platform.id)
             logger.debug(f"使用配置: proxy={proxy}")
             # 每尝试一个独立 staging 目录：看门狗只盯本任务落盘变化，

@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, quote, urljoin, urlsplit, urlunsplit
 
 import httpx
 from parsehub.parsers.parser.xhs import XHSParser
@@ -54,47 +54,147 @@ class ForkXhsVideoParseResult(VideoParseResult):
         self.slideshow_image_urls: list[str] = slideshow_image_urls or []
 
 
+def _clean_js_literal(text: str) -> str:
+    """字符串外清理 undefined/new Set([...])，不改字符串内容。
+
+    此前全局正则替换会把正文里的 "undefined"/"new Set([..])"
+    一起改掉（批次 E #9）。
+    """
+    out: list[str] = []
+    i, n = 0, len(text)
+    in_string = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if text.startswith("undefined", i) and not (
+            (i > 0 and (text[i - 1].isalnum() or text[i - 1] in "_$"))
+            or (i + 9 < n and (text[i + 9].isalnum() or text[i + 9] in "_$"))
+        ):
+            out.append("null")
+            i += 9
+            continue
+        if text.startswith("new Set(", i):
+            # 找到匹配的 )（计括号深度、跳过字符串）
+            depth, j, inner_string = 0, i + 7, False
+            while j < n:
+                c = text[j]
+                if inner_string:
+                    if c == "\\":
+                        j += 1
+                    elif c == '"':
+                        inner_string = False
+                elif c == '"':
+                    inner_string = True
+                elif c in "([{":
+                    depth += 1
+                elif c in ")]}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if j < n and depth == 0:
+                out.append(_clean_js_literal(text[i + 8 : j]))
+                i = j + 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def extract_initial_state(html: str) -> dict[str, Any]:
     """从页面 HTML 提取 window.__INITIAL_STATE__ 的 JSON 对象。"""
     match = _INITIAL_STATE_RE.search(html)
     if not match:
         raise ValueError("页面无 __INITIAL_STATE__")
-    text = match.group(1).strip()
-    # script 块之后可能跟 </script> 等尾巴；用 raw_decode 只取第一个 JSON 对象
-    text = re.sub(r"\bundefined\b", "null", text)
-    text = re.sub(r"new Set\((\[[^\]]*\])\)", r"\1", text)
+    text = _clean_js_literal(match.group(1).strip())
     data, _ = json.JSONDecoder().raw_decode(text)
     if not isinstance(data, dict):
         raise ValueError("__INITIAL_STATE__ 不是对象")
     return data
 
 
-def _note_from_data(data: dict[str, Any]) -> dict[str, Any] | None:
-    if h5_data := data.get("noteData"):
-        return (h5_data.get("data") or {}).get("noteData")
-    pc_data = data.get("note") or {}
-    detail_map = pc_data.get("noteDetailMap") or {}
-    return (detail_map.get(pc_data.get("firstNoteId")) or {}).get("note")
+def _note_id_from_url(url: str) -> str | None:
+    match = re.search(r"/(?:explore|discovery/item)/([A-Za-z0-9]+)", urlsplit(url).path)
+    return match.group(1) if match else None
+
+
+def _note_from_data(
+    data: dict[str, Any], note_id: str | None = None
+) -> dict[str, Any] | None:
+    """按 URL note id 取笔记并核对身份，不拿 firstNoteId 错位附图。"""
+    if not isinstance(data, dict):
+        return None
+    h5_data = data.get("noteData")
+    if isinstance(h5_data, dict):
+        inner = h5_data.get("data")
+        note = inner.get("noteData") if isinstance(inner, dict) else None
+        if isinstance(note, dict):
+            found_id = note.get("noteId") or note.get("id")
+            if note_id and found_id and str(found_id) != note_id:
+                return None
+            return note
+        return None
+    pc_data = data.get("note")
+    if not isinstance(pc_data, dict):
+        return None
+    detail_map = pc_data.get("noteDetailMap")
+    if not isinstance(detail_map, dict):
+        return None
+    key = note_id or pc_data.get("firstNoteId")
+    entry = detail_map.get(key) if isinstance(key, str) else None
+    note = entry.get("note") if isinstance(entry, dict) else None
+    return note if isinstance(note, dict) else None
 
 
 def raw_image_url(image_url: str) -> str:
-    """由带处理参数的图片 URL 拼无水印原图 URL（项目自有实现）。"""
-    path = urlsplit(image_url).path.split("!", 1)[0]
-    match = re.search(r"/[a-f0-9]{32}/(.+)", path)
+    """由带处理参数的图片 URL 拼无水印原图 URL。
+
+    trace hex 大小写不敏感；签名 query 保留（丢弃会 403），
+    imageView2 format 按原后缀而非强制 jpg（批次 E #9）。
+    """
+    parts = urlsplit(image_url)
+    path = parts.path.split("!", 1)[0]
+    match = re.search(r"/[0-9a-fA-F]{32}/(.+)", path)
     trace_id = match.group(1) if match else path.lstrip("/")
-    return f"https://sns-img-hw.xhscdn.com/{trace_id}?imageView2/format/jpg"
+    suffix = trace_id.rsplit(".", 1)[-1].lower() if "." in trace_id else ""
+    fmt = suffix if suffix in ("jpg", "jpeg", "png", "webp", "heic", "avif") else "jpg"
+    params = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if not k.startswith("imageView2")
+    ]
+    query = "&".join(f"{quote(k, safe='/')}={quote(v, safe='')}" for k, v in params)
+    query = f"{query}&imageView2/format/{fmt}" if query else f"imageView2/format/{fmt}"
+    return urlunsplit(("https", "sns-img-hw.xhscdn.com", f"/{trace_id}", query, ""))
 
 
 def slideshow_urls_from_note(note: dict[str, Any] | None) -> list[str]:
-    if not note:
+    if not isinstance(note, dict):
         return []
-    urls = []
-    for image in note.get("imageList") or []:
+    urls: list[str] = []
+    images = note.get("imageList")
+    for image in images if isinstance(images, list) else []:
         if not isinstance(image, dict):
             continue
         url = image.get("urlDefault") or image.get("url")
-        if url:
-            urls.append(raw_image_url(url))
+        if isinstance(url, str) and url:
+            raw = raw_image_url(url)
+            if raw not in urls:
+                urls.append(raw)
     return urls
 
 
@@ -123,9 +223,34 @@ class ForkXhsParser(XHSParser, register=False):
         return result
 
     async def _slideshow_image_urls(self, raw_url: str) -> list[str]:
-        cookie = self.cookie.get_value()
-        # 手工跟重定向并逐跳校验 host：带 cookie 的请求不能被
-        # 开放重定向带到任意主机（httpx 的无域 cookie 会跟过去）。
+        """三阶段抓 imageList：配置 cookie → 游客 session → 移动端。
+
+        与上游 _do_parse 的 fallback 阶段一致；此前只用配置 cookie
+        重抓，上游靠游客/移动端成功时轮播必降级拆帧（批次 E #9）。
+        """
+        from parsehub.provider_api.xhs import MOBILE_HEADERS, XHSAPI
+
+        stages: list[tuple[dict[str, str], dict[str, str] | None]] = []
+        if cookie := self.cookie.get_value():
+            stages.append((_PC_HEADERS, cookie))
+        stages.append((_PC_HEADERS, None))  # 游客 session 占位，抓前现取
+        stages.append((dict(MOBILE_HEADERS), None))
+        last_error: Exception | None = None
+        for index, (headers, cookie) in enumerate(stages):
+            try:
+                if index == (1 if self.cookie.get_value() else 0) and cookie is None:
+                    cookie = await XHSAPI(proxy=self.proxy).new_session()
+                return await self._fetch_slideshow_once(raw_url, headers, cookie)
+            except Exception as e:  # noqa: BLE001 - 逐阶段回退
+                last_error = e
+                logger.debug(f"轮播 imageList 阶段{index}失败: {type(e).__name__}")
+        if last_error is not None:
+            raise last_error
+        return []
+
+    async def _fetch_slideshow_once(
+        self, raw_url: str, headers: dict[str, str], cookie: dict[str, str] | None
+    ) -> list[str]:
         url = raw_url
         async with httpx.AsyncClient(
             proxy=self.proxy, cookies=cookie, follow_redirects=False, timeout=30
@@ -133,15 +258,19 @@ class ForkXhsParser(XHSParser, register=False):
             for _ in range(6):
                 if not host_allowed("xhs", url):
                     raise ValueError("页面被拦截: 重定向到不支持的主机")
-                response = await client.get(url, headers=_PC_HEADERS)
+                response = await client.get(url, headers=headers)
                 location = response.headers.get("location")
                 if response.status_code not in (301, 302, 303, 307, 308) or not location:
                     break
                 url = urljoin(url, location)
             else:
                 raise ValueError("页面被拦截: 重定向次数过多")
-        final_url = str(response.url)
-        if "/login" in final_url or "/404" in final_url:
-            raise ValueError(f"页面被拦截: {urlsplit(final_url).path}")
-        note = _note_from_data(extract_initial_state(response.text))
+        final_path = urlsplit(str(response.url)).path
+        segments = [s for s in final_path.split("/") if s]
+        if "login" in segments or "website-login" in segments or "404" in segments:
+            raise ValueError(f"页面被拦截: {final_path}")
+        note_id = _note_id_from_url(str(response.url)) or _note_id_from_url(raw_url)
+        note = _note_from_data(extract_initial_state(response.text), note_id)
+        if note is None:
+            raise ValueError("页面无目标笔记")
         return slideshow_urls_from_note(note)

@@ -44,7 +44,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import httpx
-from parsehub.errors import DownloadError, ParseError
+from parsehub.errors import ContentUnavailableError, DownloadError, LoginRequiredError, ParseError
 from parsehub.parsers.base import BaseParser
 from parsehub.types import (
     AniRef,
@@ -59,12 +59,13 @@ from parsehub.utils.helpers import UA
 
 from log import logger
 from utils.helpers import run_subprocess
+from utils.url_safety import is_public_http_url, safe_media_ext
 
 logger = logger.bind(name="ForkPixiv")
 
 
 _PIXIV_REFERER = "https://www.pixiv.net/"
-_ILLUST_ID_PATH_RE = re.compile(r"/(?:artworks|i)/(\d+)")
+_ILLUST_ID_PATH_RE = re.compile(r"/(?:artworks|i)/(\d+)(?![0-9A-Za-z])")
 _NOVEL_PATH_RE = re.compile(r"/novel/show\.php$")
 # illustType: 0=插画 1=漫画 2=动图(ugoira)
 _ILLUST_TYPE_UGOIRA = 2
@@ -131,9 +132,25 @@ def _pixiv_proxy() -> str | None:
 
 
 def _image_ext(url: str) -> str:
-    """按原图 URL 后缀定 ext；认不出时回退 jpg。"""
-    suffix = urlparse(url).path.rsplit(".", 1)[-1].lower()
-    return suffix if suffix in ("jpg", "jpeg", "png", "gif", "webp") else "jpg"
+    """按原图 URL path 后缀定 ext（白名单含 heic/avif，认不出回退 jpg）。"""
+    return safe_media_ext(
+        url, allowed=("jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "bmp", "tiff")
+    )
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _make_image_ref(url: str, width: Any = 0, height: Any = 0) -> ImageRef | AniRef:
+    """gif 原图用 AniRef 保动画，其余 ImageRef（批次 E #17）。"""
+    ext = _image_ext(url)
+    if ext == "gif":
+        return AniRef(url=url, ext="gif", width=_safe_int(width), height=_safe_int(height))
+    return ImageRef(url=url, ext=ext, width=_safe_int(width), height=_safe_int(height))
 
 
 def _download_headers(headers: dict | None) -> dict:
@@ -253,11 +270,34 @@ class PixivUgoiraParseResult(ImageParseResult):
         callback_kwargs: dict | None,
     ) -> None:
         try:
-            async with httpx.AsyncClient(proxy=proxy, timeout=120, headers=headers) as client:
-                async with client.stream("GET", url) as response:
+            async with httpx.AsyncClient(
+                proxy=proxy, timeout=120, headers=headers, follow_redirects=False
+            ) as client:
+                # 手工跟重定向并逐跳校验公网地址（批次 E #20：此前不跟
+                # 302 直接失败；无校验跟跳又可能被带去内网）。
+                from urllib.parse import urljoin
+
+                current = url
+                for _ in range(6):
+                    if not is_public_http_url(current):
+                        raise DownloadError("ugoira 帧包下载地址不安全")
+                    request = client.build_request("GET", current)
+                    response = await client.send(request, stream=True)
+                    location = response.headers.get("location")
+                    if response.status_code in (301, 302, 303, 307, 308) and location:
+                        await response.aclose()
+                        current = urljoin(current, location)
+                        continue
+                    break
+                else:
+                    raise DownloadError("ugoira 帧包下载失败: 重定向次数过多")
+                async with response:
                     if response.status_code != 200:
                         raise DownloadError(f"ugoira 帧包下载失败: HTTP {response.status_code}")
-                    total = int(response.headers.get("content-length") or 0)
+                    try:
+                        total = int(response.headers.get("content-length") or 0)
+                    except (TypeError, ValueError):
+                        total = 0
                     if total > MAX_UGOIRA_ZIP_BYTES:
                         raise DownloadError("ugoira 帧包超过大小上限")
                     downloaded = 0
@@ -290,12 +330,20 @@ class PixivUgoiraParseResult(ImageParseResult):
                 missing = [name for name, _ in frames if name not in names]
                 if missing:
                     raise DownloadError(f"ugoira 帧包缺帧: {missing[:3]}")
-                for name, _ in frames:
-                    # 只按帧名解压到 work_dir，不信任 zip 里的路径
-                    (work_dir / Path(name).name).write_bytes(zf.read(name))
+                paths = []
+                for index, (name, _delay) in enumerate(frames):
+                    # 只按帧名解压到 work_dir，不信任 zip 里的路径；
+                    # 落盘名自带序号：同 basename 帧不互相覆盖，帧名
+                    # 里的引号/换行也进不了 ffmpeg concat 列表。
+                    suffix = Path(name).suffix.lower()
+                    if suffix not in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+                        suffix = ".jpg"
+                    dest = work_dir / f"{index:05d}{suffix}"
+                    dest.write_bytes(zf.read(name))
+                    paths.append(dest)
         except zipfile.BadZipFile as e:
             raise DownloadError("ugoira 帧包不是有效 zip") from e
-        return [work_dir / Path(name).name for name, _ in frames]
+        return paths
 
     @staticmethod
     async def _encode_mp4(
@@ -350,13 +398,28 @@ class PixivUgoiraParseResult(ImageParseResult):
 
 # Pixiv 小说正文标记 → markdown。嵌图（uploadedimage/pixivimage）
 # 在 Telegraph 上热链 pximg 会 403，一律转链接不嵌图。
+def _md_escape_text(text: str) -> str:
+    return re.sub(r"([\\\[\]])", r"\\\1", text)
+
+
+def _jumpuri_repl(match: re.Match[str]) -> str:
+    title = _md_escape_text(match.group(1).strip())
+    url = match.group(2).strip()
+    # scheme 白名单：javascript:/data: 等不做成链接，只留标题文本
+    if not re.match(r"https?://", url, re.IGNORECASE):
+        return title
+    url = url.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+    return f"[{title}]({url})"
+
+
 _NOVEL_MARKUP_RULES: tuple[tuple[re.Pattern[str], Any], ...] = (
     (re.compile(r"\[newpage\]"), "\n\n---\n\n"),
-    (re.compile(r"\[chapter:([^\]]+)\]"), r"\n\n## \1\n\n"),
-    (re.compile(r"\[\[jumpuri:([^>\]]+?)\s*>\s*([^\]]+?)\]\]"), r"[\1](\2)"),
+    (re.compile(r"\[chapter:([^\]]+)\]"), lambda m: f"\n\n## {_md_escape_text(m.group(1).strip())}\n\n"),
+    # 标题可含单个 ]（嵌套），以 > 分隔、]] 收尾为准
+    (re.compile(r"\[\[jumpuri:(.+?)\s*>\s*([^\]]+?)\]\]"), _jumpuri_repl),
     (re.compile(r"\[\[jump:\d+\]\]"), ""),
     (re.compile(r"\[pixivimage:(\d+)(?:-\d+)?\]"), r"[插图](https://www.pixiv.net/artworks/\1)"),
-    (re.compile(r"\[uploadedimage:\d+\]"), "[图片]"),
+    (re.compile(r"\[uploadedimage:(\d+)\]"), r"[图片 \1]"),
     (re.compile(r"\[rb:([^>\]]+?)\s*>\s*([^\]]+?)\]"), r"\1（\2）"),
     (re.compile(r"\[\[emphasismark:([^>\]]+?)\s*>\s*[^\]]+?\]\]"), r"\1"),
     (re.compile(r"\[footnote:([^\]]+)\]"), r"（注：\1）"),
@@ -365,6 +428,8 @@ _NOVEL_MARKUP_RULES: tuple[tuple[re.Pattern[str], Any], ...] = (
 
 def novel_markup_to_markdown(content: str) -> str:
     """Pixiv 小说标记转 markdown；每行一段（小说正文一行即一段）。"""
+    if not isinstance(content, str):
+        raise ParseError("Pixiv 小说正文数据异常")
     text = content.replace("\r\n", "\n")
     for pattern, replacement in _NOVEL_MARKUP_RULES:
         text = pattern.sub(replacement, text)
@@ -381,9 +446,9 @@ class ForkPixivParser(BaseParser):
     # member_illust.php?illust_id=、小说 novel/show.php?id=。
     __match__ = (
         r"https?://(?:www\.)?pixiv\.net/"
-        r"(?:(?:[a-z]{2}/)?(?:artworks|i)/\d+"
-        r"|member_illust\.php\?[^#]*\billust_id=\d+"
-        r"|(?:[a-z]{2}/)?novel/show\.php\?[^#]*\bid=\d+)"
+        r"(?:(?:[a-z]{2}/)?(?:artworks|i)/\d+(?![0-9A-Za-z])"
+        r"|member_illust\.php\?[^#]*\billust_id=\d+(?![0-9A-Za-z])"
+        r"|(?:[a-z]{2}/)?novel/show\.php\?[^#]*\bid=\d+(?![0-9A-Za-z]))"
     )
     # 旧版插画与小说的 id 都在 query 里，清洗参数时必须保留。
     __reserved_parameters__ = ["illust_id", "id"]
@@ -415,13 +480,21 @@ class ForkPixivParser(BaseParser):
             async with httpx.AsyncClient(proxy=proxy, timeout=30, headers=headers, cookies=cookies) as client:
                 response = await client.get(f"https://www.pixiv.net{path}")
         except httpx.HTTPError as e:
-            raise ParseError(f"Pixiv 接口请求失败: {e}") from e
+            raise ParseError(f"Pixiv 接口请求失败: {type(e).__name__}") from e
         if response.status_code != 200:
+            # 按状态码分类（批次 E #4）：404/410 不存在永久、
+            # 403 登录门禁、429/5xx 可重试（普通 ParseError）。
+            if response.status_code in (404, 410):
+                raise ContentUnavailableError(f"Pixiv 作品不存在: HTTP {response.status_code}")
+            if response.status_code == 403:
+                raise LoginRequiredError("Pixiv 作品需要登录查看")
             raise ParseError(f"Pixiv 接口返回 HTTP {response.status_code}")
         try:
             data = response.json()
         except ValueError as e:
             raise ParseError("Pixiv 接口返回的不是 JSON") from e
+        if not isinstance(data, dict):
+            raise ParseError("Pixiv 接口返回数据异常")
         if data.get("error"):
             message = str(data.get("message") or "").strip()
             raise ParseError(self._ajax_error_message(message))
@@ -452,38 +525,32 @@ class ForkPixivParser(BaseParser):
             raise ParseError("Pixiv 接口返回数据异常")
 
         title = str(body.get("illustTitle") or "").strip()
-        if body.get("illustType") == _ILLUST_TYPE_UGOIRA:
+        if _safe_int(body.get("illustType"), -1) == _ILLUST_TYPE_UGOIRA:
             return await self._parse_ugoira(illust_id, body, title)
 
-        page_count = int(body.get("pageCount") or 1)
+        page_count = _safe_int(body.get("pageCount"), 0)
+        if page_count <= 0:
+            raise ParseError("Pixiv 接口返回数据异常: pageCount")
+        refs: list[ImageRef | AniRef] = []
         if page_count > 1:
             pages = await self._fetch_ajax(f"/ajax/illust/{illust_id}/pages")
-            refs = [
-                ImageRef(
-                    url=page["urls"]["original"],
-                    ext=_image_ext(page["urls"]["original"]),
-                    width=int(page.get("width") or 0),
-                    height=int(page.get("height") or 0),
-                )
-                for page in pages
-                if isinstance(page, dict) and (page.get("urls") or {}).get("original")
-            ]
+            if not isinstance(pages, list):
+                raise ParseError("Pixiv 接口返回数据异常: pages")
+            for page in pages:
+                urls = page.get("urls") if isinstance(page, dict) else None
+                original = urls.get("original") if isinstance(urls, dict) else None
+                if isinstance(original, str) and original:
+                    refs.append(_make_image_ref(original, page.get("width"), page.get("height")))
         else:
-            original = (body.get("urls") or {}).get("original")
-            refs = (
-                [
-                    ImageRef(
-                        url=original,
-                        ext=_image_ext(original),
-                        width=int(body.get("width") or 0),
-                        height=int(body.get("height") or 0),
-                    )
-                ]
-                if original
-                else []
-            )
+            urls = body.get("urls")
+            original = urls.get("original") if isinstance(urls, dict) else None
+            if isinstance(original, str) and original:
+                refs.append(_make_image_ref(original, body.get("width"), body.get("height")))
         if not refs:
-            raise ParseError("Pixiv 作品没有可下载的原图")
+            raise ContentUnavailableError("Pixiv 作品没有可下载的原图")
+        if len(refs) != page_count:
+            # 缺页静默少发、正文还写共NP 是假成功（批次 E #8）
+            raise ParseError(f"Pixiv 作品原图不完整: 共{page_count}P 只拿到{len(refs)}P")
 
         content = self._build_content(body, page_count)
         logger.debug(f"Pixiv 解析完成: id={illust_id} pages={len(refs)} xRestrict={body.get('xRestrict')}")
@@ -494,18 +561,19 @@ class ForkPixivParser(BaseParser):
         if not isinstance(meta, dict):
             raise ParseError("Pixiv 动图接口返回数据异常")
         zip_url = meta.get("originalSrc") or meta.get("src")
+        raw_frames = meta.get("frames")
         frames = [
-            (str(frame["file"]), int(frame.get("delay") or 0))
-            for frame in (meta.get("frames") or [])
-            if isinstance(frame, dict) and frame.get("file")
+            (str(frame["file"]), _safe_int(frame.get("delay")))
+            for frame in (raw_frames if isinstance(raw_frames, list) else [])
+            if isinstance(frame, dict) and isinstance(frame.get("file"), str) and frame["file"]
         ]
-        if not zip_url or not frames:
-            raise ParseError("Pixiv 动图没有可下载的帧包")
+        if not isinstance(zip_url, str) or not zip_url or not frames:
+            raise ContentUnavailableError("Pixiv 动图没有可下载的帧包")
         ref = UgoiraRef(
             url=zip_url,
             ext="mp4",
-            width=int(body.get("width") or 0),
-            height=int(body.get("height") or 0),
+            width=_safe_int(body.get("width")),
+            height=_safe_int(body.get("height")),
             frames=frames,
         )
         content = self._build_content(body, 1, extra_marks=["动图"])
@@ -517,7 +585,10 @@ class ForkPixivParser(BaseParser):
         if not isinstance(body, dict):
             raise ParseError("Pixiv 接口返回数据异常")
         title = str(body.get("title") or "").strip()
-        markdown_body = novel_markup_to_markdown(str(body.get("content") or ""))
+        raw_content = body.get("content")
+        if raw_content is not None and not isinstance(raw_content, str):
+            raise ParseError("Pixiv 小说正文数据异常")
+        markdown_body = novel_markup_to_markdown(raw_content or "")
         if not markdown_body:
             raise ParseError("Pixiv 小说正文为空")
         header = self._build_content(body, 1, extra_marks=["小说"])
@@ -538,16 +609,18 @@ class ForkPixivParser(BaseParser):
         if page_count > 1:
             marks.append(f"共{page_count}P")
         # xRestrict: 0=全年龄 1=R-18 2=R-18G
-        x_restrict = int(body.get("xRestrict") or 0)
+        x_restrict = _safe_int(body.get("xRestrict"))
         if x_restrict == 1:
             marks.append("R-18")
         elif x_restrict >= 2:
             marks.append("R-18G")
         if marks:
             lines.append(" ".join(marks))
+        raw_tags = body.get("tags")
+        tag_items = raw_tags.get("tags") if isinstance(raw_tags, dict) else raw_tags
         tags = [
             str(tag.get("tag")).strip()
-            for tag in ((body.get("tags") or {}).get("tags") or [])
+            for tag in (tag_items if isinstance(tag_items, list) else [])
             if isinstance(tag, dict) and str(tag.get("tag") or "").strip()
         ]
         if tags:

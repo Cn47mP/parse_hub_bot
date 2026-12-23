@@ -973,7 +973,7 @@ def test_guest_pipeline_gets_config_form_params(monkeypatch: Any) -> None:
     monkeypatch.setattr(guest_mod, "_to_guest_rich", fake_rich)
     monkeypatch.setattr(
         guest_mod.ParseService, "get_raw_url",
-        lambda self, q: asyncio.sleep(0, result="https://example.com/g"),
+        lambda self, q, **kw: asyncio.sleep(0, result="https://example.com/g"),
     )
     config = SettingsConfig(slideshow_keep_music=True, twitter_live_photo=False)
     responder = FakeResponder()

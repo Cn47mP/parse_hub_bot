@@ -66,7 +66,7 @@ async def prefetch_covers(
 
     semaphore = asyncio.Semaphore(COVER_CONCURRENCY)
 
-    async with httpx.AsyncClient(timeout=15, follow_redirects=True, trust_env=False) as client:
+    async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client:
 
         async def fetch_one(idx: int, url: str, aspect: float | None) -> str | None:
             async with semaphore:

@@ -449,7 +449,7 @@ def test_parse_novel_empty_rejected(monkeypatch):
         ("见[[jumpuri:官网 > https://example.com]]。", "见[官网](https://example.com)。"),
         ("看图[pixivimage:100000000]。", "看图[插图](https://www.pixiv.net/artworks/100000000)。"),
         ("看图[pixivimage:100000000-2]。", "看图[插图](https://www.pixiv.net/artworks/100000000)。"),
-        ("图[uploadedimage:12345]文", "图[图片]文"),
+        ("图[uploadedimage:12345]文", "图[图片 12345]文"),
         ("[rb:漢字 > かんじ]を読む", "漢字（かんじ）を読む"),
         ("[[emphasismark:強調 > ﹅]]する", "強調する"),
         ("本文[footnote:注釈]です", "本文（注：注釈）です"),

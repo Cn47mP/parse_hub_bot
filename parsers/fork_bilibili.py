@@ -52,7 +52,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import httpx
-from parsehub.errors import DownloadError
+from parsehub.errors import ContentUnavailableError, DownloadError, InvalidUrlError, LoginRequiredError
 from parsehub.parsers.parser.bilibili import BiliParse, BiliVideoParseResult
 from parsehub.provider_api.bilibili import BiliAPI
 from parsehub.types import (
@@ -366,52 +366,113 @@ def _bili_sessdata() -> str | None:
     return sessdata or None
 
 
+def _stream_id(stream: dict[str, Any]) -> int:
+    value = stream.get("id")
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+def _stream_num(stream: dict[str, Any], key: str) -> int:
+    value = stream.get(key)
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+def _backup_urls(stream: dict[str, Any]) -> list[str]:
+    raw = stream.get("backupUrl") or stream.get("backup_url") or []
+    if isinstance(raw, str):
+        return [raw] if raw else []
+    if isinstance(raw, list):
+        return [u for u in raw if isinstance(u, str) and u]
+    return []
+
+
+def _promote_reachable(stream: dict[str, Any], sizes: dict[str, int]) -> dict[str, Any] | None:
+    """主地址探活 0 时把可用备用提升为 baseUrl（批次 E #2）。"""
+    urls = [stream.get("baseUrl"), *_backup_urls(stream)]
+    urls = [u for u in urls if isinstance(u, str) and u]
+    for index, url in enumerate(urls):
+        if (sizes.get(url) or 0) > 0:
+            promoted = dict(stream)
+            promoted["baseUrl"] = url
+            promoted["backupUrl"] = urls[:index] + urls[index + 1 :]
+            return promoted
+    return None
+
+
 def select_dash_pair(
     video_streams: list[dict[str, Any]],
     audio_streams: list[dict[str, Any]],
     sizes: dict[str, int],
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """从 DASH 清单里挑一对音视频流：AVC、画质 ≤1080p，不设大小上限。
+    """从 DASH 清单里挑一对音视频流：AVC、64≤画质≤1080p。
 
-    video_streams/audio_streams 是 playurl 返回的 dash.video/audio 原样；
-    sizes 是 {baseUrl: 实际字节数}（调用方先探过，探不到记 0 当不可用）。
-    返回 (视频流, 音频流)，挑不到返回 None（调用方回退匿名 mp4）。
-    视频取探到的最高画质 AVC，音频取探到的最高音质；大小只用来判断
-    流是否可达（>0 才算可用），不设上限——2026-12-11 起用户决定不要上限。
+    最佳 id<64（360/480p）回退匿名 720p，不照单全收（批次 E #3）；
+    同 id 比 bandwidth/分辨率；音频优先 mp4a（Dolby ec-3/FLAC
+    不优先于 AAC），再比 id/bandwidth。主地址不可达但备用可达
+    的流提升备用后参与。结构异常的流元素直接过滤。
     """
-    videos = [
-        s
-        for s in video_streams
-        if (s.get("mimeType") or "").startswith("video/")
-        and (s.get("codecs") or "").startswith(_DASH_VIDEO_CODEC_PREFIX)
-        and isinstance(s.get("id"), int)
-        and s["id"] <= DASH_MAX_QN
-        and s.get("baseUrl")
-    ]
-    videos.sort(key=lambda s: s["id"], reverse=True)
-    audios = [
-        s
-        for s in audio_streams
-        if (s.get("mimeType") or "").startswith("audio/") and s.get("baseUrl")
-    ]
-    audios.sort(key=lambda s: s.get("id") or 0, reverse=True)
-    audio_stream = None
-    for a in audios:
-        if (sizes.get(a["baseUrl"]) or 0) > 0:
-            audio_stream = a
-            break
-    if audio_stream is None:
+    videos = []
+    for s in video_streams if isinstance(video_streams, list) else []:
+        if not isinstance(s, dict):
+            continue
+        if not str(s.get("mimeType") or "").startswith("video/"):
+            continue
+        if not str(s.get("codecs") or "").startswith(_DASH_VIDEO_CODEC_PREFIX):
+            continue
+        if not 64 <= _stream_id(s) <= DASH_MAX_QN or not s.get("baseUrl"):
+            continue
+        if promoted := _promote_reachable(s, sizes):
+            videos.append(promoted)
+    videos.sort(
+        key=lambda s: (
+            _stream_id(s),
+            _stream_num(s, "bandwidth"),
+            _stream_num(s, "width") * _stream_num(s, "height"),
+        ),
+        reverse=True,
+    )
+    audios = []
+    for s in audio_streams if isinstance(audio_streams, list) else []:
+        if not isinstance(s, dict):
+            continue
+        if not str(s.get("mimeType") or "").startswith("audio/") or not s.get("baseUrl"):
+            continue
+        if promoted := _promote_reachable(s, sizes):
+            audios.append(promoted)
+    audios.sort(
+        key=lambda s: (
+            str(s.get("codecs") or "").startswith("mp4a"),
+            _stream_id(s),
+            _stream_num(s, "bandwidth"),
+        ),
+        reverse=True,
+    )
+    if not videos or not audios:
         return None
-    for v in videos:
-        if (sizes.get(v["baseUrl"]) or 0) > 0:
-            return v, audio_stream
-    return None
+    return videos[0], audios[0]
 
 
 class ForkBiliAPI(BiliAPI):
     """请求视频详情时带上 buvid3/buvid4 指纹, 绕过 B 站 412 风控。"""
 
     _buvid_cache: tuple[str, str] | None = None
+
+    def get_bvid(self, url: str) -> str | None:
+        # BV 号固定 12 位（BV+10）：粘连分享文案数字按 12 位截断，
+        # 上游 {10,} 贪婪吞尾必然 -404（批次 E #16）
+        match = re.search(r"BV[0-9A-Za-z]{10}", url)
+        if match:
+            return match.group(0)
+        return super().get_bvid(url)
 
     async def get_buvid(self) -> tuple[str, str]:
         # 一次解析里 get_video_info 与 bili_api_parse 各取一次指纹，
@@ -423,7 +484,7 @@ class ForkBiliAPI(BiliAPI):
     async def get_video_info(self, url: str) -> dict[str, Any]:
         bvid = self.get_bvid(url)
         if not bvid:
-            raise ValueError("Invalid url")
+            raise InvalidUrlError()
 
         b3, b4 = await self.get_buvid()
         response = await self._get_client().get(
@@ -432,7 +493,7 @@ class ForkBiliAPI(BiliAPI):
             cookies={"buvid3": b3, "buvid4": b4},
         )
         if response.status_code == 412:
-            raise Exception("由于触发哔哩哔哩安全风控策略，该次访问请求被拒绝。")
+            raise ParseError("被风控拦截: 哔哩哔哩安全风控")
         response.raise_for_status()
         return response.json()
 
@@ -447,7 +508,7 @@ class ForkBiliAPI(BiliAPI):
         """
         bvid = self.get_bvid(url)
         if not bvid:
-            raise ValueError("Invalid url")
+            raise InvalidUrlError()
         response = await self._get_client().get(
             "https://api.bilibili.com/x/player/playurl",
             params={
@@ -469,7 +530,7 @@ class ForkBiliAPI(BiliAPI):
             },
         )
         if response.status_code == 412:
-            raise Exception("由于触发哔哩哔哩安全风控策略，该次访问请求被拒绝。")
+            raise ParseError("被风控拦截: 哔哩哔哩安全风控")
         response.raise_for_status()
         return response.json()
 
@@ -495,47 +556,73 @@ class ForkBiliAPI(BiliAPI):
 
 async def _try_dash_select(
     bili: ForkBiliAPI, url: str, cid: int, sessdata: str, b3: str, b4: str
-) -> tuple[str, str, list[str], int, int] | None:
-    """登录态 DASH 选流：请求清单 → 探大小 → 挑一对。
+) -> tuple[str, str, list[str], list[str], int, int] | None:
+    """登录态 DASH 选流：请求清单 → 探大小（含备用）→ 挑一对。
 
-    返回 (视频轨 url, 音频轨 url, 视频轨备用 url, 视频宽, 视频高)；
-    任何一步失败返回 None（调用方回退匿名 mp4，不抛错）。
+    返回 (视频轨, 音频轨, 视频备用, 音频备用, 宽, 高)；
+    任何一步失败/结构异常返回 None（回退匿名 mp4，不抛错）。
     """
     try:
         playurl = await bili.get_video_playurl_dash(url, cid, sessdata, b3, b4)
-    except Exception as e:
-        logger.warning(f"DASH 播放地址获取失败，回退匿名 mp4: {type(e).__name__}: {redact_text(str(e))}")
-        return None
-    dash = (playurl.get("data") or {}).get("dash") or {}
-    videos = dash.get("video") or []
-    audios = dash.get("audio") or []
-    if not videos or not audios:
-        logger.info("DASH 清单无音视频流，回退匿名 mp4")
-        return None
-    # 各流大小并行探测（限 8 路），不再逐个 await
-    probe_urls = list(
-        dict.fromkeys(
-            stream_url
-            for s in [*videos, *audios]
-            if (stream_url := s.get("baseUrl"))
+        data = playurl.get("data") if isinstance(playurl, dict) else None
+        dash = data.get("dash") if isinstance(data, dict) else None
+        if not isinstance(dash, dict):
+            return None
+        videos = dash.get("video")
+        audios = dash.get("audio")
+        if not isinstance(videos, list) or not isinstance(audios, list) or not videos or not audios:
+            logger.info("DASH 清单无音视频流，回退匿名 mp4")
+            return None
+        probe_urls = list(
+            dict.fromkeys(
+                u
+                for s in [*videos, *audios]
+                if isinstance(s, dict)
+                for u in [s.get("baseUrl"), *_backup_urls(s)]
+                if isinstance(u, str) and u
+            )
         )
-    )
-    probe_semaphore = asyncio.Semaphore(8)
+        probe_semaphore = asyncio.Semaphore(8)
 
-    async def probe_one(stream_url: str) -> int:
-        async with probe_semaphore:
-            return await bili.probe_stream_size(stream_url)
+        async def probe_one(stream_url: str) -> int:
+            async with probe_semaphore:
+                return await bili.probe_stream_size(stream_url)
 
-    sizes = dict(zip(probe_urls, await asyncio.gather(*(probe_one(u) for u in probe_urls)), strict=True))
-    pair = select_dash_pair(videos, audios, sizes)
-    if pair is None:
-        logger.info("DASH 无可用流组合（无可用 AVC/音频），回退匿名 mp4")
+        sizes = dict(
+            zip(probe_urls, await asyncio.gather(*(probe_one(u) for u in probe_urls)), strict=True)
+        )
+        pair = select_dash_pair(videos, audios, sizes)
+        if pair is None:
+            logger.info("DASH 无可用流组合，回退匿名 mp4")
+            return None
+        video_stream, audio_stream = pair
+        return (
+            video_stream["baseUrl"],
+            audio_stream["baseUrl"],
+            _backup_urls(video_stream),
+            _backup_urls(audio_stream),
+            _stream_num(video_stream, "width"),
+            _stream_num(video_stream, "height"),
+        )
+    except Exception as e:
+        logger.warning(f"DASH 选流失败，回退匿名 mp4: {type(e).__name__}: {redact_text(str(e))}")
         return None
-    video_stream, audio_stream = pair
-    width = int(video_stream.get("width") or 0)
-    height = int(video_stream.get("height") or 0)
-    backup_urls = [u for u in (video_stream.get("backupUrl") or []) if isinstance(u, str)]
-    return video_stream["baseUrl"], audio_stream["baseUrl"], backup_urls, width, height
+
+
+async def _download_range_fallback(
+    urls: list[str], dest: Path, *, proxy: str | None, progress: Any = None
+) -> int:
+    """按 [主地址, *备用] 逐个 Range 下载，首个成功即返回。"""
+    last_error: Exception | None = None
+    for url in dict.fromkeys(u for u in urls if u):
+        try:
+            return await _download_range_file(url, dest, proxy=proxy, progress=progress)
+        except Exception as e:  # noqa: BLE001 - 备用地址逐个试
+            last_error = e
+            logger.warning(f"DASH 轨下载失败试备用: {type(e).__name__}")
+    if last_error is not None:
+        raise last_error
+    raise DownloadError("DASH 轨无可用下载地址")
 
 
 @dataclass(kw_only=True)
@@ -547,6 +634,7 @@ class DashVideoRef(VideoRef):
     """
 
     dash_audio_url: str = ""
+    dash_audio_backup_urls: list[str] | None = None
 
 
 class ForkBiliVideoParseResult(BiliVideoParseResult):
@@ -609,13 +697,23 @@ class ForkBiliVideoParseResult(BiliVideoParseResult):
             audio_path = output_dir / f"{video_path.stem}_audio.m4a"
             merged: Path | None = None
             try:
-                await _download_file(
-                    audio_url,
-                    audio_path,
-                    headers={"referer": _BILI_REFERER, "User-Agent": UA},
-                    proxy=proxy,
-                    connections=connections,
-                )
+                audio_urls = [audio_url, *(getattr(ref, "dash_audio_backup_urls", None) or [])]
+                last_audio_error: Exception | None = None
+                for candidate in dict.fromkeys(audio_urls):
+                    try:
+                        await _download_file(
+                            candidate,
+                            audio_path,
+                            headers={"referer": _BILI_REFERER, "User-Agent": UA},
+                            proxy=proxy,
+                            connections=connections,
+                        )
+                        last_audio_error = None
+                        break
+                    except Exception as e:  # noqa: BLE001 - 备用逐个试
+                        last_audio_error = e
+                if last_audio_error is not None:
+                    raise last_audio_error
                 try:
                     merged = await merge_av_tracks(video_path, audio_path, output_dir, logger=logger.info)
                 except Exception as e:
@@ -664,8 +762,17 @@ class ForkBiliVideoParseResult(BiliVideoParseResult):
             try:
                 # 音视频双轨并行下载（各轨内部分片再并行，单段重试防 429）
                 await gather_cancel_others(
-                    _download_range_file(ref.url, video_path, proxy=proxy, progress=dl_progress),
-                    _download_range_file(ref.dash_audio_url, audio_path, proxy=proxy),
+                    _download_range_fallback(
+                        [ref.url, *(ref.backup_urls or [])],
+                        video_path,
+                        proxy=proxy,
+                        progress=dl_progress,
+                    ),
+                    _download_range_fallback(
+                        [ref.dash_audio_url, *(ref.dash_audio_backup_urls or [])],
+                        audio_path,
+                        proxy=proxy,
+                    ),
                 )
                 try:
                     merged = await merge_av_tracks(video_path, audio_path, output_dir, logger=logger.info)
@@ -705,64 +812,85 @@ class ForkBiliParse(BiliParse, register=False):
         return raw_url
 
     async def bili_api_parse(self, url: str) -> BiliVideoParseResult | ImageParseResult:
-        # 项目自己的 B 站视频解析实现：调 ForkBiliAPI 取视频详情与播放地址，
-        # 自己组装结果。写成项目代码而不是“上游方法改两行”，这样它不依赖
-        # 上游 bili_api_parse 的内部结构，上游改版也不会让它悄悄失效。
         async with ForkBiliAPI(proxy=self.proxy) as bili:
             video_info = await bili.get_video_info(url)
-
-            if not (data := video_info.get("data")):
+            if not isinstance(video_info, dict):
+                raise ParseError("获取视频信息失败")
+            data = video_info.get("data")
+            if not isinstance(data, dict) or not data:
+                code = video_info.get("code")
+                message = str(video_info.get("message") or "")
+                if code in (-404, 404) or "啥都木有" in message:
+                    raise ContentUnavailableError("B站视频不存在")
+                if code in (-403, 403):
+                    raise LoginRequiredError("B站视频需要登录查看")
+                if code in (-352, -412, 412):
+                    raise ParseError("被风控拦截: 哔哩哔哩安全风控")
+                raise ParseError("获取视频信息失败")
+            view = data.get("View")
+            if not isinstance(view, dict):
                 raise ParseError("获取视频信息失败")
 
             raw_p = parse_qs(urlparse(url).query).get("p", ["1"])[0]
-            p = int(raw_p) if raw_p.isdigit() else 1  # 非数字 p 当 P1，不抛错
-            view = data["View"]
-
-            pages = view.get("pages") or []
-            page_info = next((i for i in pages if i["page"] == p), None)
+            # isdigit 认上标数字而 int() 抛错：只认 ASCII 数字
+            p = int(raw_p) if raw_p.isascii() and raw_p.isdigit() else 1
+            pages = [i for i in (view.get("pages") or []) if isinstance(i, dict)] \
+                if isinstance(view.get("pages"), list) else []
+            page_info = next((i for i in pages if _stream_num(i, "page") == p), None)
             if page_info is None and pages:
-                page_info = pages[0]  # p 越界时回退默认P
-            effective_page = page_info["page"] if page_info else 1
-
-            cid = page_info["cid"] if page_info else view["cid"]
-            duration = page_info["duration"] if page_info else view["duration"]
-            dimension = page_info["dimension"] if page_info else view["dimension"]
-            desc = view["desc"]
+                page_info = pages[0]
+            effective_page = _stream_num(page_info, "page") if page_info else 1
+            if effective_page <= 0:
+                effective_page = 1
+            source = page_info or view
+            cid = _stream_num(source, "cid") or _stream_num(view, "cid")
+            if not cid:
+                raise ParseError("获取视频信息失败")
+            duration = _stream_num(source, "duration") or _stream_num(view, "duration")
+            dimension = source.get("dimension")
+            if not isinstance(dimension, dict):
+                dimension = view.get("dimension") if isinstance(view.get("dimension"), dict) else {}
+            desc = view.get("desc") if isinstance(view.get("desc"), str) else ""
+            title = view.get("title") if isinstance(view.get("title"), str) else ""
+            pic = view.get("pic") if isinstance(view.get("pic"), str) else None
 
             b3, b4 = await bili.get_buvid()
             dash = None
             if sessdata := _bili_sessdata():
                 dash = await _try_dash_select(bili, url, cid, sessdata, b3, b4)
             if dash is not None:
-                video_url, audio_url, backup_urls, width, height = dash
-                content = self._part_content(desc, effective_page, len(pages))
+                video_url, audio_url, backup_urls, audio_backups, width, height = dash
                 return ForkBiliVideoParseResult(
-                    title=data["View"]["title"],
-                    content=content,
+                    title=title,
+                    content=self._part_content(desc, effective_page, len(pages)),
                     video=DashVideoRef(
                         url=video_url,
-                        thumb_url=data["View"]["pic"],
-                        width=width or dimension.get("width", 0),
-                        height=height or dimension.get("height", 0),
+                        thumb_url=pic,
+                        width=width or _stream_num(dimension, "width"),
+                        height=height or _stream_num(dimension, "height"),
                         backup_urls=backup_urls,
                         duration=duration,
                         dash_audio_url=audio_url,
+                        dash_audio_backup_urls=audio_backups,
                     ),
                 )
-
             video_playurl = await bili.get_video_playurl(url, cid, b3, b4)
 
-        durl = video_playurl["data"]["durl"][0]
-        video_url, backup_urls = self._video_urls(durl)
-        content = self._part_content(desc, effective_page, len(pages))
+        play_data = video_playurl.get("data") if isinstance(video_playurl, dict) else None
+        durl_list = play_data.get("durl") if isinstance(play_data, dict) else None
+        if not isinstance(durl_list, list) or not durl_list or not isinstance(durl_list[0], dict):
+            raise ParseError("获取视频播放地址失败")
+        video_url, backup_urls = self._video_urls(durl_list[0])
+        if not video_url:
+            raise ParseError("获取视频播放地址失败")
         return BiliVideoParseResult(
-            title=data["View"]["title"],
-            content=content,
+            title=title,
+            content=self._part_content(desc, effective_page, len(pages)),
             video=VideoRef(
                 url=video_url,
-                thumb_url=data["View"]["pic"],
-                width=dimension.get("width", 0),
-                height=dimension.get("height", 0),
+                thumb_url=pic,
+                width=_stream_num(dimension, "width"),
+                height=_stream_num(dimension, "height"),
                 backup_urls=backup_urls,
                 duration=duration,
             ),
@@ -771,7 +899,7 @@ class ForkBiliParse(BiliParse, register=False):
     @staticmethod
     def _part_content(desc: str, page: int, total_pages: int) -> str:
         """多分P 时在内容开头标“第xP/共yP”，单分P 不标。"""
-        content = desc.strip()
+        content = desc.strip() if isinstance(desc, str) else ""
         if content == "-":
             content = ""
         if total_pages > 1:

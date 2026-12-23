@@ -234,14 +234,14 @@ async def _guest_parse(
     config: SettingsConfig,
     _t: PreLocaleSelector,
 ) -> None:
-    raw_url = await ParseService().get_raw_url(query)
+    raw_url = await ParseService().get_raw_url(query, timeout=30)
 
     if await _guest_cached_answer(responder, raw_url, lang, config):
         return
 
     parse_result = await parse_cache.get(raw_url)
     if parse_result is None:
-        parse_result = await ParseService().parse(query)
+        parse_result = await ParseService().parse(query, timeout=60)
         await parse_cache.set(raw_url, parse_result)
 
     if isinstance(parse_result, RichTextParseResult) or not to_list(parse_result.media):

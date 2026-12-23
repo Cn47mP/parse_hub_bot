@@ -6,7 +6,15 @@ from pathlib import Path
 from typing import Any
 
 from parsehub.types import Platform as PPlatform
-from pydantic import AnyUrl, BaseModel, ConfigDict, SecretStr, ValidationError, field_serializer, field_validator
+from pydantic import (
+    AnyUrl,
+    BaseModel,
+    ConfigDict,
+    SecretStr,
+    ValidationError,
+    field_serializer,
+    field_validator,
+)
 from yaml import MarkedYAMLError, YAMLError, safe_dump, safe_load
 
 from log import logger, redact_text
@@ -84,16 +92,45 @@ class Platform(BaseModel):
     def _proxy_schemes(cls, v: list[AnyUrl] | None) -> list[AnyUrl] | None:
         return _check_proxy_schemes(v)
 
+    @field_validator("cookies", mode="before")
+    @classmethod
+    def _clean_cookies(cls, v: Any) -> Any:
+        """cookie 去空/去重（批次 E #5）：空串被抽中等于没配，
+        重复条目让坏 cookie 被抽中的概率翻倍。"""
+        if not isinstance(v, list):
+            return v
+        seen: set[str] = set()
+        cleaned: list[Any] = []
+        for item in v:
+            value = item.get_secret_value() if isinstance(item, SecretStr) else item
+            if not isinstance(value, str):
+                cleaned.append(item)
+                continue
+            value = value.strip()
+            if not value or value in seen:
+                continue
+            seen.add(value)
+            cleaned.append(value)
+        return cleaned or None
+
     @field_serializer("cookies")
     def serialize_cookies(self, cookies: list[SecretStr] | None) -> list[str] | None:
         if cookies is None:
             return None
         return [str(cookie) for cookie in cookies]
 
-    def roll_cookie(self) -> MaskedSecretStr | None:
-        if not self.cookies:
+    def cookie_values(self) -> list[str]:
+        return [c.get_secret_value() for c in self.cookies or []]
+
+    def roll_cookie(self, exclude: set[str] | None = None) -> MaskedSecretStr | None:
+        """抽一枚 cookie；exclude 里的不抽（attempt 间不放回，
+        保证多 cookie 时轮换覆盖而不是反复抽同一枚）。"""
+        candidates = [
+            c for c in self.cookies or [] if not exclude or c.get_secret_value() not in exclude
+        ]
+        if not candidates:
             return None
-        return random.choice(self.cookies)
+        return random.choice(candidates)
 
     def roll_parser_proxy(self) -> str | None:
         if not self.parser_proxies:
@@ -297,10 +334,16 @@ class PlatformsConfig(BaseModel):
     def get(self, platform_id: str) -> Platform | None:
         return self.platforms.get(platform_id)
 
-    def roll_cookie(self, platform_id: str) -> MaskedSecretStr | None:
+    def roll_cookie(
+        self, platform_id: str, exclude: set[str] | None = None
+    ) -> MaskedSecretStr | None:
         if not (pc := self.get(platform_id)):
             return None
-        return pc.roll_cookie()
+        return pc.roll_cookie(exclude)
+
+    def cookie_values(self, platform_id: str) -> list[str]:
+        pc = self.get(platform_id)
+        return pc.cookie_values() if pc else []
 
     def roll_parser_proxy(self, platform_id: str) -> str | None:
         if not (pc := self.get(platform_id)):
@@ -310,6 +353,10 @@ class PlatformsConfig(BaseModel):
 
         if platform_proxy := pc.roll_parser_proxy():
             return platform_proxy
+        if platform_id == "pixiv":
+            # Pixiv 有专用 PIXIV_PROXY（默认 WARP）；没配平台级代理时
+            # 返回 None 让解析器走专用代理，不被通用 default 覆盖。
+            return None
         if self.default_parser_proxies:
             return str(random.choice(self.default_parser_proxies))
         return None
@@ -322,6 +369,8 @@ class PlatformsConfig(BaseModel):
 
         if platform_proxy := pc.roll_downloader_proxy():
             return platform_proxy
+        if platform_id == "pixiv":
+            return None
         if self.default_downloader_proxies:
             return str(random.choice(self.default_downloader_proxies))
         return None
