@@ -147,6 +147,12 @@ class SettingsConfig(BaseModel):
         ConfigMetadata(ALL_SCOPES, MergeStrategy.PREFERENCE),
     ] = False
 
+    twitter_live_photo: Annotated[
+        bool,
+        Field(description="推特短视频转实况照片，关闭则按普通视频发送"),
+        ConfigMetadata(ALL_SCOPES, MergeStrategy.PREFERENCE),
+    ] = True
+
     hide_error: Annotated[
         bool,
         Field(description="解析错误时不发送错误日志消息"),
@@ -185,6 +191,7 @@ class ConfigPatch(TypedDict, total=False):
     rich_slideshow: bool
     hide_error: bool
     slideshow_keep_music: bool
+    twitter_live_photo: bool
 
 
 def get_config_metadata(field_name: str) -> ConfigMetadata:

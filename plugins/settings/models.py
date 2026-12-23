@@ -252,6 +252,14 @@ BOOL_SWITCHES = (
         patch=lambda settings, target, value: settings.patch_config(target, slideshow_keep_music=value),
     ),
     BoolSwitchDTO(
+        field="twitter_live_photo",
+        code="tl",
+        label=t_("推特短视频转实况"),
+        desc=t_("推特帖子中与图片混排的 3 秒内视频按实况照片发送；关闭则按普通视频发送。"),
+        get_value=lambda config: config.twitter_live_photo,
+        patch=lambda settings, target, value: settings.patch_config(target, twitter_live_photo=value),
+    ),
+    BoolSwitchDTO(
         field="rich_slideshow",
         code="rs",
         label=t_("富文本使用幻灯片布局"),
@@ -264,7 +272,7 @@ BOOL_SWITCHES = (
 BOOL_SWITCH_MAP = {switch.code: switch for switch in BOOL_SWITCHES}
 
 SWITCH_GROUPS = (
-    SwitchGroupDTO(t_("内容显示"), ("ht", "hd", "hs", "vc", "cc", "ar", "ri", "rr", "rs", "sm")),
+    SwitchGroupDTO(t_("内容显示"), ("ht", "hd", "hs", "vc", "cc", "ar", "ri", "rr", "rs", "sm", "tl")),
     SwitchGroupDTO(t_("消息行为"), ("rm", "ad", "np", "ir")),
     SwitchGroupDTO(t_("错误日志"), ("el", "he")),
 )

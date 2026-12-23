@@ -11,7 +11,16 @@ from typing import Any, Protocol
 
 from easy_ai18n import PreLocaleSelector
 from parsehub import DownloadResult
-from parsehub.types import AniRef, AnyParseResult, PostType, ProgressUnit, VideoRef
+from parsehub.types import (
+    AniRef,
+    AnyParseResult,
+    ImageRef,
+    LivePhotoRef,
+    MultimediaParseResult,
+    PostType,
+    ProgressUnit,
+    VideoRef,
+)
 
 from core import bs, pl_cfg
 from log import logger
@@ -246,6 +255,7 @@ class ParsePipeline:
         save_metadata: bool = False,
         slideshow_keep_music: bool = False,
         slideshow_to_images: bool = True,
+        twitter_live_photo: bool = False,
         prefetch_covers_enabled: bool = False,
         t: PreLocaleSelector,
     ):
@@ -266,6 +276,7 @@ class ParsePipeline:
         self._save_metadata = save_metadata
         self._slideshow_keep_music = slideshow_keep_music
         self._slideshow_to_images = slideshow_to_images
+        self._twitter_live_photo = twitter_live_photo
         self._prefetch_covers_enabled = prefetch_covers_enabled
         self._cover_task: asyncio.Task[dict[str, str]] | None = None
         self._cover_dir: tempfile.TemporaryDirectory | None = None
@@ -398,6 +409,7 @@ class ParsePipeline:
             return None
         source_parse_result = parse_result
         parse_result = self._maybe_convert_slideshow(parse_result)
+        parse_result = self._maybe_convert_twitter_live_photos(parse_result)
 
         if self._should_skip_download(parse_result):
             logger.info(f"分段耗时: 解析={t_parse:.2f}s (跳过下载)")
@@ -471,7 +483,7 @@ class ParsePipeline:
             return parse_result
         if self._slideshow_keep_music or not self._slideshow_to_images:
             return parse_result
-        from parsehub.types import ImageParseResult, ImageRef
+        from parsehub.types import ImageParseResult
 
         urls = parse_result.slideshow_image_urls
         logger.debug(f"轮播视频改走原图: {len(urls)} 张")
@@ -482,6 +494,67 @@ class ParsePipeline:
         )
         converted.raw_url = parse_result.raw_url
         converted.platform = parse_result.platform
+        return converted
+
+    def _maybe_convert_twitter_live_photos(self, parse_result: AnyParseResult) -> AnyParseResult:
+        """推特短视频启发式转实况（/cfg「推特短视频转实况」，默认开）。
+
+        X 没有原生动态照片类型，作者只能把实况当短视频发。判定从严，
+        只认特征齐全的一类：推特普通帖子、图片与视频混排、帖内每个
+        视频都 ≤3 秒且带全尺寸封面。单条短视频、>3 秒、混有 GIF/音乐
+        或任一视频缺封面时整帖不转，避免把正常短视频误判成实况；
+        raw/zip（skip_media_processing）不转，保留原始视频文件。
+        静态图用视频封面（实测为视频完整尺寸），视频段用原 mp4，
+        下游走既有实况下载/发送通道。
+
+        这是 X 不支持实况期间的过渡层：将来 X 官方支持动态照片后，
+        删掉本转换，改在 fork 推特解析器里把官方类型映射为
+        LivePhotoRef，不要指望上游先做。
+        """
+        if not self._twitter_live_photo or self._skip_media_processing:
+            return parse_result
+        if getattr(parse_result.platform, "id", None) != "twitter":
+            return parse_result
+        if not isinstance(parse_result, MultimediaParseResult):
+            return parse_result
+        media = to_list(parse_result.media)
+        if not any(isinstance(m, ImageRef) for m in media):
+            return parse_result
+        if not any(isinstance(m, VideoRef) for m in media):
+            return parse_result
+        if not all(isinstance(m, ImageRef | VideoRef) for m in media):
+            return parse_result
+        videos = [m for m in media if isinstance(m, VideoRef)]
+        if any(
+            not (1 <= (m.duration or 0) <= 3) or not m.thumb_url or not m.width or not m.height
+            for m in videos
+        ):
+            return parse_result
+
+        converted_media = [
+            LivePhotoRef(
+                url=str(m.thumb_url),
+                ext="jpg",
+                thumb_url=m.thumb_url,
+                width=m.width,
+                height=m.height,
+                video_url=m.url,
+                video_ext=m.ext or "mp4",
+                duration=m.duration,
+            )
+            if isinstance(m, VideoRef)
+            else m
+            for m in media
+        ]
+        logger.info(f"推特短视频转实况: {len(videos)} 条视频 -> 实况照片")
+        converted = MultimediaParseResult(
+            title=parse_result.title,
+            media=converted_media,
+            content=parse_result.content,
+        )
+        converted.raw_url = parse_result.raw_url
+        converted.platform = parse_result.platform
+        converted.fallback_errors = list(parse_result.fallback_errors)
         return converted
 
     def _should_skip_download(self, parse_result: AnyParseResult) -> bool:
@@ -524,7 +597,7 @@ class ParsePipeline:
 
             async def _download() -> DownloadResult:
                 # 小红书纯图片：并行 + 单图重试（CDN 并行会连接重置，上游全有全无）
-                from parsehub.types import ImageParseResult, ImageRef
+                from parsehub.types import ImageParseResult
 
                 media_refs = to_list(parse_result.media)
                 if (

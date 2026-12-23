@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 
 from parsehub.types import AniRef, RichTextParseResult
 from pyrogram.types import InputRichMessage
@@ -74,6 +75,17 @@ def cache_key_url(raw_url: str, req: ParseRequest) -> str:
         suffix += "#slideshow_keep_music=1"
     if not getattr(config, "article_rich_text", True):
         suffix += "#article_plain=1"
+    # 推特短视频转实况开关决定产物形态（实况 vs 普通视频），开关两态
+    # 分开缓存；带后缀也顺带让功能上线前的推特旧缓存失效。
+    if (urlparse(raw_url).hostname or "") in {
+        "x.com",
+        "www.x.com",
+        "twitter.com",
+        "www.twitter.com",
+        "fixupx.com",
+        "www.fixupx.com",
+    }:
+        suffix += f"#twitter_live={1 if getattr(config, 'twitter_live_photo', True) else 0}"
     return f"{raw_url}{suffix}"
 
 
@@ -144,6 +156,7 @@ async def run_pipeline(
         gif_only_skip_download_count_threshold=options.gif_only_skip_download_count_threshold,
         save_metadata=options.save_metadata,
         slideshow_keep_music=getattr(getattr(req, "config", None), "slideshow_keep_music", False),
+        twitter_live_photo=getattr(getattr(req, "config", None), "twitter_live_photo", True),
         # 文章富文本模式跳过下载；关则下载配图走配图+文本发送
         richtext_skip_download=getattr(getattr(req, "config", None), "article_rich_text", True),
         # 封面与下载并行预下载（仅预览模式且开封面开关；raw/zip 不需要）
