@@ -7,9 +7,12 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from parsehub.types import ImageFile, LivePhotoFile
+from pyrogram import utils
+from pyrogram.types import ReplyParameters
 
 from log import logger
-from plugins.parse.sender_core import MessageSender
+from plugins.helpers import get_thread_id
+from plugins.parse.sender_core import MessageSender, flood_retry
 from services.media import ProcessedMedia
 from utils.tg_live_photo import send_live_photos
 
@@ -60,10 +63,50 @@ def build_live_photo_items(
 
 async def send_as_live_photos(
     sender: MessageSender,
-    items: list[tuple[Path, Path, int, int, int]],
+    items: list[tuple[Path, Path | None, int, int, int]],
     caption: str,
 ) -> None:
-    """以 Telegram 实况照片形式发送（照片+动图一体）。"""
-    chat_id = sender.msg.chat.id
-    ids = await send_live_photos(sender.cli, chat_id, items, caption=caption)
-    sender._delete_later([await sender.cli.get_messages(chat_id, i) for i in ids if i])
+    """以 Telegram 实况照片形式发送（照片+动图一体）。
+
+    reply/话题/business_connection 与其他发送路径一致透传，
+    invoke 走 flood_retry 全局冷却（批次 C #2，此前裸发落到
+    话题外且冷却期照样打 API）。
+    """
+    msg = sender.msg
+    chat_id = msg.chat.id
+    # 与 msg.reply_*/answer_* 填充口径一致：thread 取消息自带值
+    thread_id = getattr(msg, "message_thread_id", None) or (
+        get_thread_id(msg) if getattr(msg.chat, "is_forum", False) else None
+    )
+    reply_parameters = (
+        ReplyParameters(message_id=msg.id) if sender.config.reply_msg else None
+    )
+    reply_to = await utils.get_reply_to(
+        sender.cli,
+        reply_parameters,
+        message_thread_id=thread_id,
+        direct_messages_topic_id=getattr(msg, "direct_messages_topic_id", None),
+    )
+    ids = await send_live_photos(
+        sender.cli,
+        chat_id,
+        items,
+        caption=caption,
+        reply_to=reply_to,
+        business_connection_id=getattr(msg, "business_connection_id", None),
+        invoke=flood_retry,
+    )
+    # 发送已成功：仅定时删除需要 Message 对象才逐条取，取失败
+    # 只记日志——此前无条件取消息，失败冒泡被当发送失败整批
+    # 回退重发，用户收到重复媒体（批次 C #1）。
+    if sender.delete_after_seconds is None:
+        return
+    messages = []
+    for i in ids:
+        if not i:
+            continue
+        try:
+            messages.append(await sender.cli.get_messages(chat_id, i))
+        except Exception as e:
+            logger.warning(f"实况照片取消息失败（已发送，跳过定时删除）: msg_id={i}, error={e}")
+    sender._delete_later(messages)

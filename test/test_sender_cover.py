@@ -103,8 +103,8 @@ def test_prefetch_covers_keeps_matching_ratio(tmp_path: Path, monkeypatch: pytes
     )
     covers = asyncio.run(_prefetch_covers([_ref("https://x/cover.jpg")], [], tmp_path))
 
-    assert set(covers) == {"https://x/cover.jpg"}
-    with Image.open(covers["https://x/cover.jpg"]) as img:
+    assert set(covers) == {0}
+    with Image.open(covers[0]) as img:
         assert img.size == (180, 320)
 
 
@@ -116,8 +116,8 @@ def test_prefetch_covers_crops_close_ratio(tmp_path: Path, monkeypatch: pytest.M
     )
     covers = asyncio.run(_prefetch_covers([_ref("https://x/cover.jpg")], [], tmp_path))
 
-    assert set(covers) == {"https://x/cover.jpg"}
-    with Image.open(covers["https://x/cover.jpg"]) as img:
+    assert set(covers) == {0}
+    with Image.open(covers[0]) as img:
         assert img.size == (180, 320)  # 9:16，压到 thumb 规格
         assert img.size[0] / img.size[1] == pytest.approx(9 / 16, rel=1e-2)
 
@@ -133,8 +133,8 @@ def test_prefetch_covers_crops_wide_cover(tmp_path: Path, monkeypatch: pytest.Mo
     )
     covers = asyncio.run(_prefetch_covers([_ref("https://x/cover.jpg")], [], tmp_path))
 
-    assert set(covers) == {"https://x/cover.jpg"}
-    with Image.open(covers["https://x/cover.jpg"]) as img:
+    assert set(covers) == {0}
+    with Image.open(covers[0]) as img:
         assert img.size == (180, 320)  # 中心裁 9:16 后压到 thumb 规格
         assert img.size[0] / img.size[1] == pytest.approx(9 / 16, rel=1e-2)
 
@@ -153,7 +153,7 @@ def test_prefetch_covers_skips_missing_and_failed(tmp_path: Path, monkeypatch: p
         tmp_path,
     ))
 
-    assert set(covers) == {"https://x/ok.jpg"}
+    assert set(covers) == {2}
 
 
 def test_prefetch_covers_keeps_unreadable_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -175,7 +175,7 @@ def test_prefetch_covers_missing_video_dims_keeps(tmp_path: Path, monkeypatch: p
     )
     covers = asyncio.run(_prefetch_covers([_ref("https://x/cover.jpg", 0, 0)], [], tmp_path))
 
-    assert set(covers) == {"https://x/cover.jpg"}
+    assert set(covers) == {0}
 
 
 # --- safe_cover_file_id ---------------------------------------------------

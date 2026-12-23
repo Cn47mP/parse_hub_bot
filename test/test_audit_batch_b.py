@@ -268,6 +268,10 @@ class _FakeSender:
 
     async def upload_photo(self) -> None: ...
 
+    async def overflow_text(self, text: str | None) -> None:
+        if text:
+            self.texts.append(text)
+
     async def photo(self, file_id: str, caption: str = "") -> None:
         self.photos.append((file_id, caption))
 
@@ -346,14 +350,15 @@ def test_article_plain_text_failure_leaves_no_cache(monkeypatch: Any) -> None:
     pr = RichTextParseResult(title="T", media=[], markdown_content="全文")
     pr.content = "全文"
     req = _req(FakeMsg(), config=SettingsConfig(article_rich_text=False))
-    with pytest.raises(RuntimeError, match="send text failed"):
-        asyncio.run(
-            handle_article_plain(
-                req, cast(Any, sender), cast(Any, _FakeReporter()),
-                cast(Any, SimpleNamespace(processed_list=[object()])), pr, "https://example.com/a",
-            )
+    # 配图已发后文本失败：部分成功记失败通知缺失、不整任务重试（批次 C #4）
+    ok = asyncio.run(
+        handle_article_plain(
+            req, cast(Any, sender), cast(Any, _FakeReporter()),
+            cast(Any, SimpleNamespace(processed_list=[object()])), pr, "https://example.com/a",
         )
-    assert captured == []  # 不留假成功条目，重试整任务重跑
+    )
+    assert ok is False
+    assert captured == []  # 不留假成功条目
 
 
 def test_send_cached_article_plain_resends_text_chunks() -> None:

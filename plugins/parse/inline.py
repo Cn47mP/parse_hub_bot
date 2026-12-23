@@ -1,5 +1,6 @@
 import os
 import tempfile
+from functools import partial
 
 from easy_ai18n import PreLocaleSelector
 from parsehub import AnyParseResult
@@ -298,21 +299,27 @@ async def _send_chosen_from_cache(
     )
     try:
         if media.type == CacheMediaType.AUDIO:
-            await cli.edit_inline_media(
-                reporter.inline_message_id,
-                media=InputMediaAudio(media.file_id, caption=caption),
+            await flood_retry(
+                partial(
+                    cli.edit_inline_media,
+                    reporter.inline_message_id,
+                    media=InputMediaAudio(media.file_id, caption=caption),
+                )
             )
         else:
-            await cli.edit_inline_media(
-                reporter.inline_message_id,
-                media=InputMediaVideo(
-                    media.file_id,
-                    caption=caption,
-                    duration=int(media.duration or 0),
-                    width=media.width or 0,
-                    height=media.height or 0,
-                    supports_streaming=True,
-                ),
+            await flood_retry(
+                partial(
+                    cli.edit_inline_media,
+                    reporter.inline_message_id,
+                    media=InputMediaVideo(
+                        media.file_id,
+                        caption=caption,
+                        duration=int(media.duration or 0),
+                        width=media.width or 0,
+                        height=media.height or 0,
+                        supports_streaming=True,
+                    ),
+                )
             )
     except Exception as e:
         logger.warning(f"inline 缓存编辑失败, 改走下载: {type(e).__name__}: {redact_text(str(e))}")
@@ -367,7 +374,7 @@ async def _send_chosen_media(
                     height=height or 0,
                     supports_streaming=True,
                 )
-            await cli.edit_inline_media(reporter.inline_message_id, media=media)
+            await flood_retry(partial(cli.edit_inline_media, reporter.inline_message_id, media=media))
         finally:
             if thumb_path:
                 os.unlink(thumb_path)

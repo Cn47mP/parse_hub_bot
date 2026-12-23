@@ -9,16 +9,19 @@ from parsehub.types import (
     ImageParseResult,
     LivePhotoFile,
     MultimediaParseResult,
+    MusicFile,
     VideoFile,
     VideoRef,
 )
 from pyrogram.types import (
     InputMediaAnimation,
+    InputMediaAudio,
     InputMediaDocument,
     InputMediaPhoto,
     InputMediaVideo,
     InputRichBlock,
     InputRichBlockAnimation,
+    InputRichBlockAudio,
     InputRichBlockCollage,
     InputRichBlockDetails,
     InputRichBlockDocument,
@@ -35,6 +38,7 @@ from pyrogram.types import (
 
 from repo.settings import SettingsConfig
 from services import CacheMedia, CacheMediaType, PipelineResult
+from services.covers import recrop_cover
 from services.media import fetch_thumb, make_thumb, resolve_media_info_async
 from utils.helpers import to_list
 
@@ -104,12 +108,17 @@ async def build_rich_media_blocks(
     media_refs = to_list(pr.parse_result.media)
     blocks: list[InputRichBlock] = []
     thumb_index = 0
-    for media_ref, processed in zip(media_refs, pr.processed_list, strict=False):
+    for idx, (media_ref, processed) in enumerate(zip(media_refs, pr.processed_list, strict=False)):
         file_paths = processed.output_paths or [processed.source.path]
         for file_path in file_paths:
             file_path_str = str(file_path)
             width, height, duration = await resolve_media_info_async(processed, file_path_str)
 
+            if processed.as_photos:
+                # 轮播拆帧 output_paths 是帧图，必须出图片块，
+                # 此前按 source 类型塞进视频块被 TG 拒绝（批次 C #6）
+                blocks.append(InputRichBlockPhoto(InputMediaPhoto(file_path_str)))
+                continue
             match processed.source:
                 case ImageFile():
                     blocks.append(InputRichBlockPhoto(InputMediaPhoto(file_path_str)))
@@ -118,8 +127,10 @@ async def build_rich_media_blocks(
                         blocks.append(InputRichBlockAnimation(InputMediaAnimation(file_path_str)))
                 case VideoFile():
                     thumb = None
-                    if video_cover and media_ref.thumb_url and pr.prepared_covers is not None:
-                        thumb = pr.prepared_covers.get(str(media_ref.thumb_url))
+                    if video_cover and pr.prepared_covers is not None:
+                        thumb = pr.prepared_covers.get(idx)
+                        if thumb:
+                            thumb = await recrop_cover(thumb, width, height)
                     elif video_cover and pr.output_dir is not None:
                         thumb_path = pr.output_dir / f"_thumb_{thumb_index}.jpg"
                         thumb_index += 1
@@ -158,21 +169,63 @@ async def build_rich_media_blocks(
                             )
                         )
                     )
+                case MusicFile():
+                    blocks.append(InputRichBlockAudio(InputMediaAudio(file_path_str)))
+                case _:
+                    # 未识别类型降级 document 独立块，不静默丢弃
+                    blocks.append(
+                        InputRichBlockDocument(InputMediaDocument(file_path_str))
+                    )
     return blocks
+
+
+def _standalone_blocks(media_blocks: list[InputRichBlock]) -> list[InputRichBlock]:
+    """不能进幻灯片/拼图的独立块：文档与音频。"""
+    return [
+        b for b in media_blocks
+        if isinstance(b, InputRichBlockDocument | InputRichBlockAudio)
+    ]
+
+
+def _gallery_chunks(
+    gallery_blocks: list[InputRichBlock], standalone_count: int, limit: int
+) -> list[tuple[InputRichBlock, ...]]:
+    """gallery 分块，保证最后一条 gallery+standalone 不超 limit。
+
+    此前只按 gallery 切 50，standalone 再叠加到末条可超上限被拒
+    （批次 C #6）。standalone 本身 ≥limit 时单独成条（见下）。
+    """
+    chunks = list(batched(gallery_blocks, limit))
+    if not chunks or standalone_count >= limit:
+        return chunks
+    last = chunks[-1]
+    capacity = limit - standalone_count
+    if len(last) > capacity:
+        chunks[-1:] = [last[:capacity], last[capacity:]]
+    return chunks
 
 
 def rich_media_messages(
     media_blocks: list[InputRichBlock], caption_blocks: list[InputRichBlock], *, slideshow: bool, limit: int
 ) -> list[InputRichMessage]:
-    """媒体块+caption 块 → 富文本消息序列: 文档块独立, 其余按 limit 进幻灯片/拼图, 文档与 caption 附在最后一条"""
-    standalone = [b for b in media_blocks if isinstance(b, InputRichBlockDocument)]
-    gallery_blocks = [b for b in media_blocks if not isinstance(b, InputRichBlockDocument)]
+    """媒体块+caption 块 → 富文本消息序列: 独立块（文档/音频）不进
+    幻灯片/拼图，计入每条 limit 上限，caption 附在最后一条。"""
+    standalone = _standalone_blocks(media_blocks)
+    standalone_ids = {id(b) for b in standalone}
+    gallery_blocks = [b for b in media_blocks if id(b) not in standalone_ids]
     container: type = InputRichBlockSlideshow if slideshow else InputRichBlockCollage
 
+    chunks = _gallery_chunks(gallery_blocks, len(standalone), limit)
+    # standalone ≥limit：独立块自己分条，caption 附最后一条
+    standalone_chunks = (
+        list(batched(standalone, limit)) if len(standalone) >= limit else []
+    )
+    total_messages = max(len(chunks), 1) + len(standalone_chunks)
+
     messages: list[InputRichMessage] = []
-    chunks = list(batched(gallery_blocks, limit)) or [()]
-    for i, chunk in enumerate(chunks):
-        is_last = i == len(chunks) - 1
+    for i, chunk in enumerate(chunks or [()]):
+        is_last_gallery = i == len(chunks) - 1
+        is_last = is_last_gallery and not standalone_chunks
         fold = not slideshow and len(chunk) > COLLAGE_FOLD_THRESHOLD
         blocks: list[InputRichBlock] = []
         # 折叠时 caption 放在详情块之前, 避免被客户端自动折叠隐藏
@@ -196,7 +249,37 @@ def rich_media_messages(
             blocks.extend(standalone)
             blocks.extend(caption_blocks)
         messages.append(InputRichMessage(blocks=blocks))
+    for j, s_chunk in enumerate(standalone_chunks):
+        blocks = list(s_chunk)
+        if j == len(standalone_chunks) - 1:
+            blocks.extend(caption_blocks)
+        messages.append(InputRichMessage(blocks=blocks))
+    assert len(messages) == total_messages or not chunks
     return messages
+
+
+def rich_media_input_order(
+    media_blocks: list[InputRichBlock], *, slideshow: bool, limit: int
+) -> list[InputRichBlock]:
+    """与 rich_media_messages 实际发出顺序一致的媒体块序列。
+
+    发送后按顺序配对 file_id 写缓存：fold 布局 standalone 在
+    最后一组 gallery 之前，此前按 gallery+standalone 配对会错位。
+    """
+    standalone = _standalone_blocks(media_blocks)
+    standalone_ids = {id(b) for b in standalone}
+    gallery_blocks = [b for b in media_blocks if id(b) not in standalone_ids]
+    if len(standalone) >= limit:
+        return gallery_blocks + standalone
+    chunks = _gallery_chunks(gallery_blocks, len(standalone), limit)
+    if not chunks:
+        return standalone
+    last = list(chunks[-1])
+    fold = not slideshow and len(last) > COLLAGE_FOLD_THRESHOLD
+    head = [b for chunk in chunks[:-1] for b in chunk]
+    if fold:
+        return head + standalone + last
+    return head + last + standalone
 
 
 def cached_rich_media_blocks(media: list[CacheMedia]) -> list[InputRichBlock]:
@@ -206,9 +289,22 @@ def cached_rich_media_blocks(media: list[CacheMedia]) -> list[InputRichBlock]:
             case CacheMediaType.PHOTO:
                 blocks.append(InputRichBlockPhoto(InputMediaPhoto(m.file_id)))
             case CacheMediaType.VIDEO:
-                blocks.append(InputRichBlockVideo(InputMediaVideo(m.file_id, supports_streaming=True)))
+                blocks.append(
+                    InputRichBlockVideo(
+                        InputMediaVideo(
+                            m.file_id,
+                            supports_streaming=True,
+                            width=m.width or 0,
+                            height=m.height or 0,
+                            duration=m.duration or 0,
+                        )
+                    )
+                )
             case CacheMediaType.ANIMATION:
                 blocks.append(InputRichBlockAnimation(InputMediaAnimation(m.file_id)))
+            case CacheMediaType.AUDIO:
+                # 此前无 AUDIO 分支，音频被静默丢弃还报成功（批次 C #6）
+                blocks.append(InputRichBlockAudio(InputMediaAudio(m.file_id)))
             case CacheMediaType.DOCUMENT:
                 blocks.append(InputRichBlockDocument(InputMediaDocument(m.file_id)))
     return blocks

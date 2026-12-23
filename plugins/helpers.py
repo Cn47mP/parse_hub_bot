@@ -188,6 +188,100 @@ def build_caption(
     )
 
 
+_TITLE_ESCAPES = {
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    "*": "&#42;",
+    "_": "&#95;",
+    "`": "&#96;",
+    "[": "&#91;",
+    "]": "&#93;",
+    "~": "&#126;",
+    "|": "&#124;",
+}
+
+
+def escape_caption_title(title: str) -> str:
+    """标题是纯文本，不得被 caption 的 markdown+HTML 解析器当标记。
+
+    kurigram 解析器不支持反斜杠转义（实测原样显示），HTML 实体
+    才是有效转义：解析后还原为原字符且不产生链接/格式实体
+    （批次 C #12，构造样本已验证）。
+    """
+    return "".join(_TITLE_ESCAPES.get(ch, ch) for ch in title)
+
+
+def escape_href(url: str) -> str:
+    """Source 链接放进 <a href='...'> 前做属性转义（单引号/&/</>）。"""
+    return (
+        url.replace("&", "&amp;")
+        .replace("'", "&#39;")
+        .replace('"', "&quot;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+# Telegram caption 上限按解析后纯文本计（1024），文本消息 4096。
+CAPTION_LIMIT = 1024
+TEXT_LIMIT = 4096
+
+
+def parsed_text_len(text: str) -> int:
+    """估算 markdown+HTML 混排文本解析后的纯文本长度。
+
+    去 HTML 标签、markdown 链接只留标签、粗体/斜体等标记符号
+    不计、HTML 实体还原为 1 字符。略偏保守（宁可提前分离，
+    不让整批被 MEDIA_CAPTION_TOO_LONG 拒绝）。
+    """
+    import html as _html
+
+    s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    s = re.sub(r"</?[a-zA-Z][^>]*>", "", s)
+    s = _html.unescape(s)
+    s = s.replace("**", "").replace("__", "").replace("~~", "").replace("||", "")
+    return len(s)
+
+
+def plan_caption(caption: str, *, limit: int = CAPTION_LIMIT) -> tuple[str, str | None]:
+    """共享 caption 计划：超限时媒体不挂 caption，全文分离为文本。
+
+    返回 (media_caption, overflow_text|None)。所有发送模式
+    （预览/raw/zip/缓存/实况）共用，避免只有 /raw 多文件处理
+    超长、其余整批被拒且队列重试必死（批次 C #5）。
+    """
+    if parsed_text_len(caption) <= limit:
+        return caption, None
+    return "", caption
+
+
+def split_text_chunks(text: str, *, limit: int = 4000) -> list[str]:
+    """把超长文本按段落/行切成 ≤limit 的块（解析后长度口径）。"""
+    if parsed_text_len(text) <= TEXT_LIMIT:
+        return [text] if text else []
+    chunks: list[str] = []
+    current = ""
+    for para in re.split(r"(\n\n+)", text):
+        if not para:
+            continue
+        while parsed_text_len(para) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            # 硬切：按原始长度切，解析后只会更短
+            chunks.append(para[:limit])
+            para = para[limit:]
+        if current and parsed_text_len(current + para) > limit:
+            chunks.append(current)
+            current = para.lstrip("\n")
+        else:
+            current += para
+    if current.strip():
+        chunks.append(current)
+    return chunks
+
+
 def build_caption_by_str(
     title: str | None,
     content: str | None,
@@ -200,17 +294,23 @@ def build_caption_by_str(
     hide_desc: bool = False,
     rich: bool = False,
 ) -> str:
-    """构建消息正文：标题 + 内容 + 来源链接"""
+    """构建消息正文：标题 + 内容 + 来源链接。
+
+    转义策略（批次 C #12）：标题是纯文本，必须转义防注入/解析失败；
+    content 是平台自带 markdown/HTML，按设计保留标记；custom_content
+    是用户自己的文案，保留；Source URL 做 href 属性转义。
+    """
     title, content = title or "", content or ""
     if rich:
         body = f"### {title}\n\n <details><summary>📃</summary>\n\n{content}\n\n</details>"
     elif telegraph_url:
-        label = (title or content[:15]).replace("\n", " ") or "-"
-        body = f"**[{label}]({telegraph_url})**"
+        label = escape_caption_title((title or content[:15]).replace("\n", " ")) or "-"
+        safe_url = telegraph_url.replace(")", "%29").replace(" ", "%20")
+        body = f"**[{label}]({safe_url})**"
     else:
         parts = []
         if not hide_title and title:
-            parts.append(f"**{title}**")
+            parts.append(f"**{escape_caption_title(title)}**")
         if not hide_desc and content:
             parts.append(content)
         body = format_text(("\n\n".join(parts)).strip())
@@ -220,7 +320,7 @@ def build_caption_by_str(
 
     if hide_source:
         return body
-    return f"{body}\n\n{format_label(f"<a href='{raw_url}'>Source</a>")}"
+    return f"{body}\n\n{format_label(f"<a href='{escape_href(raw_url)}'>Source</a>")}"
 
 
 _RICH_IMAGE_RE = re.compile(
@@ -229,10 +329,18 @@ _RICH_IMAGE_RE = re.compile(
 
 
 def _is_decorative_image(width: int, height: int) -> bool:
-    """小图标 / 分隔横幅：富文本里只占媒体名额，不带信息。"""
+    """小图标 / 分隔横幅：富文本里只占媒体名额，不带信息。
+
+    既定规则：任一边 <200px 的小图标、≥600×≤220 的分隔图。
+    此前分隔图额外要求比例 ≥2.9，600×220 这类符合规则的图
+    反而不过滤（批次 C #11），去掉额外门槛与规则对齐。
+    """
     if max(width, height) < 200:
         return True
-    return width >= 600 and height <= 220 and width / max(height, 1) >= 2.9
+    return width >= 600 and height <= 220
+
+
+_PROBE_MAX_BYTES = 128 * 1024
 
 
 async def _probe_image_size(client, url: str) -> tuple[int, int] | None:
@@ -241,8 +349,18 @@ async def _probe_image_size(client, url: str) -> tuple[int, int] | None:
     from PIL import Image
 
     try:
-        response = await client.get(url, headers={"Range": "bytes=0-131071"})
-        return Image.open(io.BytesIO(response.content)).size
+        # 流式读并设字节上限：服务器忽略 Range 时整图进内存，
+        # 16 并发探大图有 OOM 风险（批次 C #11）。图头在前
+        # 128KB 内足够 PIL 读尺寸；截断导致读不出就保留该图。
+        content = b""
+        async with client.stream("GET", url, headers={"Range": f"bytes=0-{_PROBE_MAX_BYTES - 1}"}) as resp:
+            resp.raise_for_status()
+            async for chunk in resp.aiter_bytes(16 * 1024):
+                content += chunk
+                if len(content) >= _PROBE_MAX_BYTES:
+                    content = content[:_PROBE_MAX_BYTES]
+                    break
+        return Image.open(io.BytesIO(content)).size
     except Exception:
         return None
 
@@ -252,10 +370,11 @@ async def filter_rich_markdown_images(markdown_content: str) -> str:
 
     尺寸优先取 markdown 的 width=/height= 后缀（抖音文章），
     没有的并行 Range 探图头（微信文章）；探不到的保留。
-    图少时不探，省延迟——图标只在接近 TG 媒体上限时才碍事。
+    不设数量门槛：≤20 张时图标照样占媒体名额、污染富文本
+    （批次 C #11，此前图少完全不过滤与既定语义矛盾）。
     """
     matches = list(_RICH_IMAGE_RE.finditer(markdown_content))
-    if len(matches) <= 20:
+    if not matches:
         return markdown_content
     sizes: dict[str, tuple[int, int] | None] = {}
     need_probe = []

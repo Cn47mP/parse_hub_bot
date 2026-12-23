@@ -110,7 +110,7 @@ def _video_ns(*, file_id: str, cover_file_id: str | None = None) -> SimpleNamesp
 
 
 def test_cache_media_from_rich_message_reuses_message_extraction() -> None:
-    """rich 提取复用 cache_media_from_message：封面取 video_cover、音频块被忽略、嵌套块递归。"""
+    """rich 提取复用 cache_media_from_message：封面取 video_cover、音频块入缓存（批次 C #6）、嵌套块递归。"""
     photo_block = SimpleNamespace(photo=SimpleNamespace(file_id="p1"))
     video_block = SimpleNamespace(video=_video_ns(file_id="v1", cover_file_id="c1"))
     audio_block = SimpleNamespace(audio=SimpleNamespace(file_id="a1"))
@@ -127,6 +127,7 @@ def test_cache_media_from_rich_message_reuses_message_extraction() -> None:
     assert [(m.type, m.file_id) for m in media] == [
         (CacheMediaType.PHOTO, "p1"),
         (CacheMediaType.VIDEO, "v1"),
+        (CacheMediaType.AUDIO, "a1"),
         (CacheMediaType.ANIMATION, "an1"),
         (CacheMediaType.DOCUMENT, "d1"),
     ]

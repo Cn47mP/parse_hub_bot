@@ -53,8 +53,9 @@ class FakeClient:
     def rnd_id(self) -> int:
         return 12345
 
-    async def invoke(self, fn: Any) -> SimpleNamespace:
+    async def invoke(self, fn: Any, business_connection_id: Any = None) -> SimpleNamespace:
         self.invoke_calls.append(fn)
+        self.business_connection_id = business_connection_id
         if isinstance(fn, raw.functions.messages.UploadMedia):
             return SimpleNamespace(
                 photo=SimpleNamespace(id=11, access_hash=22, file_reference=b"pref"),

@@ -1,6 +1,9 @@
 """缓存发送：从 file_id 缓存直接发送（单条 / 多条）。
 
 从 plugins/parse/sender.py 拆出（步骤 2），只搬移不改行为。
+批次 C：多条部分成功抛 PartialSendError（调用方不删缓存不
+整批重发）、caption 超限分离文本、音频单独发送不静默丢弃、
+caption 下标判断不重复挂。
 """
 
 from itertools import batched
@@ -8,7 +11,12 @@ from itertools import batched
 from pyrogram.types import InputRichMessage
 
 from log import logger
-from plugins.helpers import build_caption_by_str
+from plugins.helpers import (
+    build_caption_by_str,
+    escape_caption_title,
+    plan_caption,
+    split_text_chunks,
+)
 from plugins.parse.cache import build_cached_media_group, safe_cover_file_id, split_article_text
 from plugins.parse.rich import cached_rich_media_blocks, rich_caption_blocks
 from plugins.parse.sender_core import MessageSender
@@ -23,23 +31,30 @@ async def send_cached(sender: MessageSender, entry: CacheEntry, url: str, *, cus
     """从 file_id 缓存直接发送，跳过解析/下载/转码。"""
     logger.debug(f"缓存发送: media={entry.media}")
     if entry.article_plain:
-        # 文章配图+文本形态：与首次发送一致——配图 caption 只有标题，
-        # 全文按同一分块补发文本块（批次 B #3）。
         title = (entry.parse_result.title or "").strip()
-        caption = f"**{title}**" if title and not sender.config.hide_title else ""
-        if entry.media:
-            if len(entry.media) == 1:
-                await send_cached_single(
-                    sender, entry.media[0], caption, video_cover=sender.config.video_cover
-                )
-            else:
-                await send_cached_multi(
-                    sender, entry.media, caption, video_cover=sender.config.video_cover
-                )
-        for chunk in split_article_text(entry.article_text):
-            await sender.text_no_preview(chunk)
-        if not entry.media and not entry.article_text:
-            await sender.text_no_preview(caption or url)
+        caption = f"**{escape_caption_title(title)}**" if title and not sender.config.hide_title else ""
+        caption, overflow = plan_caption(caption)
+        sent = 0
+        try:
+            if entry.media:
+                if len(entry.media) == 1:
+                    await send_cached_single(sender, entry.media[0], caption, video_cover=sender.config.video_cover)
+                    sent += 1
+                else:
+                    await send_cached_multi(sender, entry.media, caption, video_cover=sender.config.video_cover)
+                    sent += len(entry.media)
+            await sender.overflow_text(overflow)
+            for chunk in split_article_text(entry.article_text):
+                await sender.text_no_preview(chunk)
+                sent += 1
+            if not entry.media and not entry.article_text:
+                await sender.text_no_preview(caption or url)
+        except PartialSendError:
+            raise
+        except Exception as e:
+            if sent:
+                raise PartialSendError(f"文章缓存部分发送后失败: {e}", sent_count=sent) from e
+            raise
         return
     caption = build_caption_by_str(
         entry.parse_result.title,
@@ -52,19 +67,22 @@ async def send_cached(sender: MessageSender, entry: CacheEntry, url: str, *, cus
         hide_desc=sender.config.hide_desc,
         rich=entry.rich,
     )
-
     if entry.rich:
         await sender.rich_message(rich_message=InputRichMessage(markdown=caption))
         return
-
     if entry.telegraph_url:
-        await sender.text_with_preview_above(caption)
+        for i, chunk in enumerate(split_text_chunks(caption)):
+            if i == 0:
+                await sender.text_with_preview_above(chunk)
+            else:
+                await sender.text_no_preview(chunk)
         return
-
     if not entry.media:
-        await sender.text_no_preview(caption)
+        for chunk in split_text_chunks(caption):
+            await sender.text_no_preview(chunk)
         return
 
+    caption, overflow = plan_caption(caption)
     if sender.config.rich_media_mode and entry.rich_media:
         try:
             caption_blocks = rich_caption_blocks(
@@ -77,10 +95,10 @@ async def send_cached(sender: MessageSender, entry: CacheEntry, url: str, *, cus
             await send_rich_media(
                 sender, cached_rich_media_blocks(entry.media), caption_blocks, slideshow=sender.config.rich_slideshow
             )
+            await sender.overflow_text(overflow)
             return
-        except PartialSendError as e:
-            logger.warning(f"富文本缓存部分发送后失败（已发 {e.sent_count} 条）, 不退回重发: {e}")
-            return
+        except PartialSendError:
+            raise
         except Exception as e:
             logger.warning(f"富文本缓存发送失败, 退回常规发送: {e}")
 
@@ -88,6 +106,7 @@ async def send_cached(sender: MessageSender, entry: CacheEntry, url: str, *, cus
         await send_cached_single(sender, entry.media[0], caption, video_cover=sender.config.video_cover)
     else:
         await send_cached_multi(sender, entry.media, caption, video_cover=sender.config.video_cover)
+    await sender.overflow_text(overflow)
 
 
 async def send_cached_single(sender: MessageSender, m: CacheMedia, caption: str, *, video_cover: bool) -> None:
@@ -98,14 +117,13 @@ async def send_cached_single(sender: MessageSender, m: CacheMedia, caption: str,
             await sender.photo(m.file_id, caption=caption)
         case CacheMediaType.VIDEO:
             await sender.upload_video()
-            # video_cover= 接受 file_id, 但内部按 FileType.PHOTO 解析; 历史缓存里的 Thumbnail
-            # 会让 Tg 报 "Expected PHOTO, got THUMBNAIL", 因此统一经 safe_cover_file_id 校验,
-            # 不可用时退回 TG 自动抽帧。
+            # video_cover= 只接受 Photo file_id，历史 Thumbnail 经
+            # safe_cover_file_id 校验，不可用退回 TG 自动抽帧。
             await sender.streaming_video(
                 m.file_id,
                 caption=caption,
                 video_cover=safe_cover_file_id(m.cover_file_id) if video_cover else None,
-                duration=m.duration,
+                duration=int(m.duration or 0),
                 width=m.width,
                 height=m.height,
             )
@@ -121,18 +139,40 @@ async def send_cached_single(sender: MessageSender, m: CacheMedia, caption: str,
 
 
 async def send_cached_multi(sender: MessageSender, media: list[CacheMedia], caption: str, *, video_cover: bool) -> None:
-    """从缓存发送多个媒体。"""
+    """从缓存发送多个媒体：动画/音频逐条、其余 media group 分批。
+
+    已发一部分后失败抛 PartialSendError；caption 挂批用下标
+    判断（值相等在重复 file_id 时多批重复挂，批次 C #9）；
+    音频此前进 media group 构建被静默丢弃，现单独发送。
+    """
     animations = [m for m in media if m.type == CacheMediaType.ANIMATION]
-    others = [m for m in media if m.type != CacheMediaType.ANIMATION]
-
-    for ani in animations:
-        await sender.upload_photo()
-        await sender.animation(ani.file_id, caption=caption if ani == animations[-1] and not others else "")
-
-    media_group = build_cached_media_group(others, video_cover=video_cover)
-    for batch in batched(media_group, 10):
-        if batch[-1] == media_group[-1]:
-            batch[0].caption = caption
-
-        await sender.upload_photo()
-        await sender.media_group(list(batch))
+    audios = [m for m in media if m.type == CacheMediaType.AUDIO]
+    others = [m for m in media if m.type not in (CacheMediaType.ANIMATION, CacheMediaType.AUDIO)]
+    sent = 0
+    try:
+        for ani_idx, ani in enumerate(animations):
+            await sender.upload_photo()
+            await sender.animation(
+                ani.file_id,
+                caption=caption if ani_idx == len(animations) - 1 and not others and not audios else "",
+            )
+            sent += 1
+        for audio_idx, audio in enumerate(audios):
+            await sender.upload_audio()
+            await sender.audio(
+                audio.file_id,
+                caption=caption if audio_idx == len(audios) - 1 and not others else "",
+            )
+            sent += 1
+        media_group = build_cached_media_group(others, video_cover=video_cover)
+        batches = list(batched(media_group, 10))
+        for batch_idx, batch in enumerate(batches):
+            if batch_idx == len(batches) - 1:
+                batch[0].caption = caption
+            await sender.upload_photo()
+            await sender.media_group(list(batch))
+            sent += len(batch)
+    except Exception as e:
+        if sent:
+            raise PartialSendError(f"缓存多媒体部分发送后失败: {e}", sent_count=sent) from e
+        raise

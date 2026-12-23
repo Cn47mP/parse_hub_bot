@@ -1,4 +1,5 @@
 import asyncio
+import html
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -49,18 +50,38 @@ class _CoalescedReporter:
         while self._pending is not None:
             text, kwargs = self._pending
             self._pending = None
-            await self._edit_text(text, **kwargs)
+            try:
+                await self._edit_text(text, **kwargs)
+            except Exception as e:
+                logger.warning(f"状态消息编辑失败（忽略）: {e}")
 
     async def _flush_stop(self) -> None:
-        """停合并：丢弃未发进度，等在途编辑完成。终局动作前调用。"""
+        """停合并：丢弃未发进度，等在途编辑完成。终局动作前调用。
+
+        worker 异常不得冒泡：此前 dismiss/report_error 会被在途
+        编辑的错误翻转/掩盖（批次 C #8）。
+        """
         self._closed = True
         self._pending = None
         if self._worker is not None and not self._worker.done():
-            await self._worker
+            try:
+                await self._worker
+            except Exception as e:
+                logger.warning(f"状态消息在途编辑失败（忽略）: {e}")
         self._worker = None
 
     async def _edit_text(self, text: str, **kwargs: Any) -> None:  # pragma: no cover
         raise NotImplementedError
+
+
+def _error_text(stage_label: str, error: Exception) -> str:
+    """错误文本：转义后进代码块并截断，避免反引号/超 4096 使
+    编辑本身失败、掩盖原错误（批次 C #8）。"""
+    detail = html.escape(str(error)).replace("`", "&#96;")
+    text = f"{stage_label} \n```\n{detail}```"
+    if len(text) > 4000:
+        text = text[:3990] + "…```"
+    return text
 
 
 class MessageStatusReporter(_CoalescedReporter, StatusReporter):
@@ -93,16 +114,20 @@ class MessageStatusReporter(_CoalescedReporter, StatusReporter):
     async def report_error(self, stage: str, error: Exception) -> None:
         await self._flush_stop()
         if self._config.hide_error:
+            # hide_error 也要删进度消息，此前直接 return 留尾巴
+            await self.dismiss()
             return
-
-        t = format_label(self._t(f"{stage}错误:"))
-        text = self._t(f"{t} \n```\n{error}```")
-        if bs.demo_mode:
-            text += self._t("\n\n<b>问题反馈: @MisakaSisters</b>")
-        await self._edit_text(
-            text,
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-        )
+        try:
+            t = format_label(self._t(f"{stage}错误:"))
+            text = self._t(_error_text(t, error))
+            if bs.demo_mode:
+                text += self._t("\n\n<b>问题反馈: @MisakaSisters</b>")
+            await self._edit_text(
+                text,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except Exception as e:
+            logger.warning(f"错误状态消息发送失败（忽略）: {e}")
         # 错误消息一律保留, 不再定时删除 (keep_error_log 默认 True)
         return
 
@@ -111,8 +136,9 @@ class MessageStatusReporter(_CoalescedReporter, StatusReporter):
         if self._msg:
             try:
                 await self._msg.delete()
-            except (FloodWait, SlowmodeWait, TimeoutError):
-                pass
+            except Exception as e:
+                logger.debug(f"状态消息删除失败（忽略）: {e}")
+            self._msg = None
 
     async def _edit_text(self, text: str, **kwargs: Any) -> None:
         try:
@@ -126,7 +152,14 @@ class MessageStatusReporter(_CoalescedReporter, StatusReporter):
         except Forbidden as e:
             logger.warning(f"状态消息发送失败, Bot 无权限: {e}")
             if self._on_forbidden:
-                await self._on_forbidden(self._user_msg, self._config)
+                try:
+                    await self._on_forbidden(self._user_msg, self._config)
+                except Exception as cb_error:
+                    logger.warning(f"状态消息无权限回调失败（忽略）: {cb_error}")
+        except Exception as e:
+            # MessageNotModified/删除权限/网络等：状态消息是附属品，
+            # 失败不得翻转正文发送结果
+            logger.debug(f"状态消息编辑失败（忽略）: {e}")
 
 
 class InlineStatusReporter(_CoalescedReporter, StatusReporter):
@@ -169,14 +202,19 @@ class InlineStatusReporter(_CoalescedReporter, StatusReporter):
     async def report_error(self, stage: str, error: Exception) -> None:
         await self._flush_stop()
         if self._user_config.hide_error:
+            # 不留进度文本：还原为原 caption（best-effort）
+            if self._caption:
+                await self._edit_inline_text(inline_message_id=self._mid, text=self._caption)
             return
-
-        text = self._t(f"{format_label(f'{stage}错误:')} \n```\n{error}```")
-        if bs.demo_mode:
-            text += self._t("\n\n<b>问题反馈: @MisakaSisters</b>")
-        await self._edit_inline_text(
-            inline_message_id=self._mid, text=text, link_preview_options=LinkPreviewOptions(is_disabled=True)
-        )
+        try:
+            text = self._t(_error_text(format_label(f"{stage}错误:"), error))
+            if bs.demo_mode:
+                text += self._t("\n\n<b>问题反馈: @MisakaSisters</b>")
+            await self._edit_inline_text(
+                inline_message_id=self._mid, text=text, link_preview_options=LinkPreviewOptions(is_disabled=True)
+            )
+        except Exception as e:
+            logger.warning(f"inline 错误状态发送失败（忽略）: {e}")
 
         # 错误消息一律保留, 不再定时还原 (keep_error_log 默认 True)
         return
@@ -188,6 +226,8 @@ class InlineStatusReporter(_CoalescedReporter, StatusReporter):
             pass
         except Forbidden as e:
             logger.warning(f"消息发送失败, Bot 无权限: {e}")
+        except Exception as e:
+            logger.debug(f"inline 状态编辑失败（忽略）: {e}")
 
     async def dismiss(self) -> None:
         await self._flush_stop()

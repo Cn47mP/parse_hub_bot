@@ -63,8 +63,9 @@ def test_filter_decorative_images():
     assert out.count("example.com/") == 25
 
 
-def test_filter_skips_small_articles():
+def test_filter_small_articles_too():
+    # 批次 C #11：≤20 张也过滤，旧数量门槛让小文章图标全漏
     from plugins.helpers import filter_rich_markdown_images
 
     md = "![图标](https://example.com/icon.png width=116 height=111)"
-    assert asyncio.run(filter_rich_markdown_images(md)) == md
+    assert asyncio.run(filter_rich_markdown_images(md)) == ""

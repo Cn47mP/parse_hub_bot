@@ -22,8 +22,10 @@ import os
 import shutil
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 from pyrogram import Client, raw, utils
 
@@ -31,6 +33,14 @@ from log import logger
 from utils.helpers import PartialSendError, gather_cancel_others, run_subprocess
 
 logger = logger.bind(name="LivePhoto")
+
+# invoke 包装：调用方注入 flood_retry（全局冷却+等待上限），
+# utils 层不反向 import plugins 层避免循环依赖（批次 C #2）。
+InvokeFn = Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]]
+
+
+async def _plain_invoke(fn: Callable[[], Awaitable[Any]]) -> Any:
+    return await fn()
 
 # ffmpeg/ffprobe 可执行文件路径（与 utils/media_processing_unit.py 同款逻辑：
 # Windows 必须给完整路径，Linux 用 shutil.which 解析成绝对路径）。
@@ -127,11 +137,23 @@ def _batched(seq: Sequence, n: int):
 
 
 
-async def _upload_photo(client: Client, peer: raw.base.InputPeer, path: str | Path) -> raw.types.InputPhoto:
-    uploaded = await client.invoke(
-        raw.functions.messages.UploadMedia(
-            peer=peer,
-            media=raw.types.InputMediaUploadedPhoto(file=await client.save_file(str(path))),
+async def _upload_photo(
+    client: Client,
+    peer: raw.base.InputPeer,
+    path: str | Path,
+    *,
+    invoke: InvokeFn = _plain_invoke,
+    business_connection_id: str | None = None,
+) -> raw.types.InputPhoto:
+    uploaded = await invoke(
+        partial(
+            client.invoke,
+            raw.functions.messages.UploadMedia(
+                peer=peer,
+                media=raw.types.InputMediaUploadedPhoto(file=await client.save_file(str(path))),
+                business_connection_id=business_connection_id,
+            ),
+            business_connection_id=business_connection_id,
         )
     )
     photo = uploaded.photo
@@ -150,15 +172,20 @@ async def _upload_video(
     width: int = 0,
     height: int = 0,
     duration: int = 3,
+    invoke: InvokeFn = _plain_invoke,
+    business_connection_id: str | None = None,
 ) -> raw.types.InputDocument:
     # 实况视频段必须带音轨（B 站 dyn_video 等无音轨源会报 400 VIDEO_INVALID）：
     # 上传前统一在这里补静音音轨，所有平台的实况都走这一个入口，不再按平台单打。
     upload_path = await _ensure_audio_track(path)
     try:
-        uploaded = await client.invoke(
-            raw.functions.messages.UploadMedia(
-                peer=peer,
-                media=raw.types.InputMediaUploadedDocument(
+        uploaded = await invoke(
+            partial(
+                client.invoke,
+                raw.functions.messages.UploadMedia(
+                    peer=peer,
+                    business_connection_id=business_connection_id,
+                    media=raw.types.InputMediaUploadedDocument(
                     mime_type="video/mp4",
                     file=await client.save_file(str(upload_path)),
                     attributes=[
@@ -169,7 +196,9 @@ async def _upload_video(
                             supports_streaming=True,
                         )
                     ],
+                    ),
                 ),
+                business_connection_id=business_connection_id,
             )
         )
     finally:
@@ -188,9 +217,14 @@ async def _build_media(
     width: int = 0,
     height: int = 0,
     duration: int = 3,
+    invoke: InvokeFn = _plain_invoke,
+    business_connection_id: str | None = None,
 ) -> raw.types.InputMediaUploadedPhoto:
     doc, photo_file = await gather_cancel_others(
-        _upload_video(client, peer, video, width=width, height=height, duration=duration),
+        _upload_video(
+            client, peer, video, width=width, height=height, duration=duration,
+            invoke=invoke, business_connection_id=business_connection_id,
+        ),
         client.save_file(str(photo)),
     )
     return raw.types.InputMediaUploadedPhoto(
@@ -209,14 +243,21 @@ async def _build_album_media(
     width: int = 0,
     height: int = 0,
     duration: int = 3,
+    invoke: InvokeFn = _plain_invoke,
+    business_connection_id: str | None = None,
 ) -> raw.types.InputMediaPhoto:
     if not video:
-        photo_ref = await _upload_photo(client, peer, photo)
+        photo_ref = await _upload_photo(
+            client, peer, photo, invoke=invoke, business_connection_id=business_connection_id
+        )
         return raw.types.InputMediaPhoto(id=photo_ref)
     # 照片与视频段并行上传
     photo_ref, doc = await gather_cancel_others(
-        _upload_photo(client, peer, photo),
-        _upload_video(client, peer, video, width=width, height=height, duration=duration),
+        _upload_photo(client, peer, photo, invoke=invoke, business_connection_id=business_connection_id),
+        _upload_video(
+            client, peer, video, width=width, height=height, duration=duration,
+            invoke=invoke, business_connection_id=business_connection_id,
+        ),
     )
     return raw.types.InputMediaPhoto(id=photo_ref, video=doc, live_photo=True)
 
@@ -233,8 +274,17 @@ async def send_live_photos(
     items: Sequence[tuple[Path, Path | None, int, int, int]],
     *,
     caption: str = "",
+    reply_to: raw.base.InputReplyTo | None = None,
+    business_connection_id: str | None = None,
+    invoke: InvokeFn = _plain_invoke,
 ) -> list[int]:
-    """items: (静态图路径, 动图视频路径或 None, width, height, duration_ms)；返回消息 id 列表。"""
+    """items: (静态图路径, 动图视频路径或 None, width, height, duration_ms)；返回消息 id 列表。
+
+    reply_to/business_connection_id 与其他发送路径一致透传（话题/
+    回复/业务连接，批次 C #2）：raw SendMedia/SendMultiMedia 的
+    reply_to 字段、Client.invoke 的 business_connection_id 参数
+    均已核 kurigram 源码。invoke 由调用方注入 flood_retry。
+    """
     peer = await client.resolve_peer(chat_id)
     # caption 是 build_caption 产出的 markdown/HTML 混排文本, 必须过一遍解析器
     # 换成纯文本 + entities, 否则频道里会直接显示 ** 和 <a href> 这些标记
@@ -245,15 +295,21 @@ async def send_live_photos(
     if len(items) == 1 and items[0][1]:
         photo, video, width, height, duration = items[0]
         media = await _build_media(
-            client, peer, photo, video, width=width, height=height, duration=_duration_seconds(duration)
+            client, peer, photo, video, width=width, height=height, duration=_duration_seconds(duration),
+            invoke=invoke, business_connection_id=business_connection_id,
         )
-        result = await client.invoke(
-            raw.functions.messages.SendMedia(
-                peer=peer,
-                media=media,
-                message=text,
-                entities=entities,
-                random_id=client.rnd_id(),
+        result = await invoke(
+            partial(
+                client.invoke,
+                raw.functions.messages.SendMedia(
+                    peer=peer,
+                    media=media,
+                    message=text,
+                    entities=entities,
+                    random_id=client.rnd_id(),
+                    reply_to=reply_to,
+                ),
+                business_connection_id=business_connection_id,
             )
         )
         ids: list[int] = []
@@ -272,7 +328,8 @@ async def send_live_photos(
             photo, video, width, height, duration = item
             async with upload_semaphore:
                 return await _build_album_media(
-                    client, peer, photo, video, width=width, height=height, duration=_duration_seconds(duration)
+                    client, peer, photo, video, width=width, height=height, duration=_duration_seconds(duration),
+                    invoke=invoke, business_connection_id=business_connection_id,
                 )
 
         sent_items = 0
@@ -295,8 +352,14 @@ async def send_live_photos(
                 )
                 first = False
             try:
-                result = await client.invoke(
-                    raw.functions.messages.SendMultiMedia(peer=peer, multi_media=multi)
+                result = await invoke(
+                    partial(
+                        client.invoke,
+                        raw.functions.messages.SendMultiMedia(
+                            peer=peer, multi_media=multi, reply_to=reply_to
+                        ),
+                        business_connection_id=business_connection_id,
+                    )
                 )
             except Exception as e:
                 if sent_items:

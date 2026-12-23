@@ -188,9 +188,9 @@ class PipelineResult:
     # 转换前（如轮播改原图前）的解析结果；解析缓存存它，切换配置后重发
     # 才能按新配置重新转换，而不是拿到旧形态。
     source_parse_result: AnyParseResult | None = None
-    # pipeline 期间与下载并行预下载好的封面（url -> 本地路径）；
+    # pipeline 期间与下载并行预下载好的封面（媒体下标 -> 本地路径）；
     # None 表示未预下载，发送层按旧路径现下。cover_dir 随 cleanup 清理。
-    prepared_covers: dict[str, str] | None = None
+    prepared_covers: dict[int, str] | None = None
     cover_dir: tempfile.TemporaryDirectory | None = None
 
     def cleanup(self) -> None:
@@ -279,7 +279,7 @@ class ParsePipeline:
         self._slideshow_to_images = slideshow_to_images
         self._twitter_live_photo = twitter_live_photo
         self._prefetch_covers_enabled = prefetch_covers_enabled
-        self._cover_task: asyncio.Task[dict[str, str]] | None = None
+        self._cover_task: asyncio.Task[dict[int, str]] | None = None
         self._cover_dir: tempfile.TemporaryDirectory | None = None
         self._t = t
         self._result: PipelineResult | None = None
@@ -450,7 +450,7 @@ class ParsePipeline:
             prefetch_covers(refs, [], Path(self._cover_dir.name))
         )
 
-    async def _await_covers(self) -> dict[str, str] | None:
+    async def _await_covers(self) -> dict[int, str] | None:
         """收封面预下载结果；未启动返回 None（发送层走旧路径）。"""
         if self._cover_task is None:
             return None

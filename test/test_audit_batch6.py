@@ -171,7 +171,7 @@ def test_rich_reuses_prepared_covers(tmp_path, monkeypatch):
         parse_result=parse_result,
         processed_list=[processed],
         output_dir=tmp_path,
-        prepared_covers={"https://x/c.jpg": "/tmp/cover.jpg"},
+        prepared_covers={0: "/tmp/cover.jpg"},
     )
     blocks = asyncio.run(build_rich_media_blocks(pr, video_cover=True))
     video_block = blocks[0]
@@ -185,7 +185,7 @@ def test_pipeline_cover_prefetch_starts_and_awaits(monkeypatch):
 
     async def fake_prefetch(refs, processed, tmpdir):
         started.set()
-        return {"https://x/c.jpg": str(Path(tmpdir) / "_cover_0.jpg")}
+        return {0: str(Path(tmpdir) / "_cover_0.jpg")}
 
     monkeypatch.setattr("services.pipeline.prefetch_covers", fake_prefetch)
     pipeline = ParsePipeline.__new__(ParsePipeline)
@@ -199,7 +199,7 @@ def test_pipeline_cover_prefetch_starts_and_awaits(monkeypatch):
         pipeline._start_cover_prefetch(parse_result)
         assert pipeline._cover_task is not None
         covers = await pipeline._await_covers()
-        assert covers and "https://x/c.jpg" in covers
+        assert covers and 0 in covers
         assert started.is_set()
 
     asyncio.run(run())

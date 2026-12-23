@@ -10,6 +10,7 @@ from typing import Any, cast
 
 import pytest
 from parsehub.types import AniRef, ImageFile, ImageParseResult, ImageRef, RichTextParseResult
+from pyrogram.errors import FileReferenceExpired
 
 from plugins.parse import handlers, parse_flow
 from plugins.parse.context import ParseRequest
@@ -250,7 +251,7 @@ def test_persistent_cache_hit_send_failure_falls_back_to_parse(env: dict, monkey
     _PIPELINE_BEHAVIORS.append({"result": _text_result(), "waited": False})
 
     async def failing_send_cached(*args: Any, **kwargs: Any) -> None:
-        raise RuntimeError("send boom")
+        raise FileReferenceExpired()
 
     monkeypatch.setattr(parse_flow, "send_cached", failing_send_cached)
 

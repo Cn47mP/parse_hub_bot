@@ -185,8 +185,8 @@ def test_send_media_live_photo_uses_live_channel(tmp_path: Path, monkeypatch: py
     video = tmp_path / "v.mp4"
     calls: list[dict[str, Any]] = []
 
-    async def fake_send_live_photos(cli: Any, chat_id: Any, items: Any, *, caption: str) -> list[int]:
-        calls.append({"chat_id": chat_id, "items": items, "caption": caption})
+    async def fake_send_live_photos(cli: Any, chat_id: Any, items: Any, *, caption: str, **kwargs: Any) -> list[int]:
+        calls.append({"chat_id": chat_id, "items": items, "caption": caption, **kwargs})
         return [101]
 
     monkeypatch.setattr("plugins.parse.sender_live.send_live_photos", fake_send_live_photos)
@@ -203,7 +203,8 @@ def test_send_media_live_photo_uses_live_channel(tmp_path: Path, monkeypatch: py
     assert calls[0]["chat_id"] == 1001
     assert calls[0]["items"] == [(photo, video, 1080, 1920, 3000)]
     assert calls[0]["caption"] == "cap"
-    assert cli.get_messages_calls == [101]
+    # delete_after_seconds 为 None 时不取消息（批次 C #1：取失败曾整批回退重发）
+    assert cli.get_messages_calls == []
     assert msg.calls == []
 
 
@@ -254,7 +255,7 @@ def test_send_media_single_video_prefetches_cover(tmp_path: Path, monkeypatch: p
 
     async def fake_prefetch(media_refs: Any, processed_list: Any, tmpdir: Any) -> dict:
         prefetch_calls.append(True)
-        return {"https://x/c.jpg": str(cover)}
+        return {0: str(cover)}
 
     monkeypatch.setattr("plugins.parse.sender_media._prefetch_covers", fake_prefetch)
     msg = FakeMessage()
@@ -265,7 +266,11 @@ def test_send_media_single_video_prefetches_cover(tmp_path: Path, monkeypatch: p
     assert entry is not None
     assert prefetch_calls == [True]
     assert msg.calls[0]["kind"] == "video"
-    assert msg.calls[0]["thumb"] == str(cover)
+    # 按处理后实际尺寸（320x240）重裁封面比例
+    from PIL import Image
+
+    with Image.open(msg.calls[0]["thumb"]) as img:
+        assert img.size[0] / img.size[1] == 320 / 240
 
 
 def test_send_media_single_video_no_cover_when_disabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

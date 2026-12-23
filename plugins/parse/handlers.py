@@ -256,7 +256,7 @@ async def handle_parse(req: ParseRequest) -> bool:
     if options.use_caching:
         # 发送保序：同一聊天串行发送，作品之间不穿插（§15.12）。
         async with send_lock(req.chat_id, priority=url_parse_priority(req.url)):
-            cached = await try_cached_send(sender, raw_url, req)
+            cached = await try_cached_send(sender, raw_url, req, reporter)
         if cached is not None:
             return cached
 
@@ -269,7 +269,7 @@ async def handle_parse(req: ParseRequest) -> bool:
             if waited:
                 logger.debug("Singleflight 等待完成, 重新检查缓存")
                 async with send_lock(req.chat_id, priority=url_parse_priority(req.url)):
-                    sent = await try_cached_send(sender, raw_url, req)
+                    sent = await try_cached_send(sender, raw_url, req, reporter)
                 if sent is not None:
                     return sent
                 return await handle_parse(replace(req, delete_share_url_msg=False))

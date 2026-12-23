@@ -13,6 +13,20 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from parsehub.types import AniRef, RichTextParseResult
+from pyrogram.errors import (
+    DocumentInvalid,
+    ExtendedMediaInvalid,
+    FileIdInvalid,
+    FileReferenceEmpty,
+    FileReferenceExpired,
+    FileReferenceInvalid,
+    GroupedMediaInvalid,
+    MediaEmpty,
+    MediaInvalid,
+    PhotoInvalid,
+    SendMediaInvalid,
+    TtlMediaInvalid,
+)
 from pyrogram.types import InputRichMessage
 
 from core import bs
@@ -20,8 +34,10 @@ from log import logger
 from plugins.helpers import (
     build_caption,
     create_richtext_telegraph,
+    escape_caption_title,
     filter_rich_markdown_images,
     format_label,
+    split_text_chunks,
 )
 from plugins.parse.cache import split_article_text
 from plugins.parse.context import GIF_ONLY_SKIP_DOWNLOAD_COUNT_THRESHOLD, ParseOptions, ParseRequest
@@ -40,6 +56,7 @@ from repo.settings import ParseMode
 from services import CacheEntry, CacheParseResult, ParsePipeline, ParseService
 from services.cache import parse_cache, persistent_cache
 from services.lanes import Lane, classify_lane, send_lock
+from services.parser import mark_no_auto_retry
 from utils.helpers import PartialSendError, to_list
 from utils.rate_limit import ParseRateLimitExceeded
 
@@ -65,6 +82,36 @@ async def _best_effort_dismiss(reporter: MessageStatusReporter) -> None:
 
 async def _best_effort_cache_set(key: str, entry: CacheEntry) -> None:
     await _best_effort(persistent_cache.set(key, entry), "persistent_cache.set")
+
+
+# file_id 失效类错误（已核 kurigram 异常类）：只有这类才删缓存
+# 回退解析；FloodWait/Forbidden/部分成功删缓存会把完好条目
+# 永久删掉并整批重发重复（批次 C #3）。
+_CACHE_INVALID_ERRORS = (
+    FileIdInvalid,
+    FileReferenceEmpty,
+    FileReferenceExpired,
+    FileReferenceInvalid,
+    MediaInvalid,
+    MediaEmpty,
+    PhotoInvalid,
+    DocumentInvalid,
+    GroupedMediaInvalid,
+    ExtendedMediaInvalid,
+    TtlMediaInvalid,
+    SendMediaInvalid,
+)
+
+
+async def _report_partial(
+    reporter: MessageStatusReporter, req: ParseRequest, e: PartialSendError
+) -> bool:
+    """部分成功终局语义：不自动重试（防重复）、记失败保留原
+    消息（用户可手动决定是否重发）、通知缺失部分。返回 False。"""
+    mark_no_auto_retry()
+    logger.warning(f"部分发送后失败（已发 {e.sent_count} 条）, 不整任务重试: {e}")
+    await reporter.report_error(req.t_("上传"), e)
+    return False
 
 
 def cache_key_url(raw_url: str, req_or_config: object) -> str:
@@ -112,13 +159,19 @@ async def resolve_raw_url(req: ParseRequest, reporter: MessageStatusReporter) ->
 
 
 async def try_cached_send(
-    sender: MessageSender, raw_url: str, req: ParseRequest
+    sender: MessageSender,
+    raw_url: str,
+    req: ParseRequest,
+    reporter: MessageStatusReporter | None = None,
 ) -> bool | None:
     """命中 file_id 缓存则直接发送。
 
-    返回 True=已发送（终结）、None=未命中或缓存失效（继续走解析）。
-    缓存发送失败（file_id 失效等）删条目并回退解析，不让同一链接永远失败；
-    缓存读取异常（DB locked 等）降级为未命中。
+    返回 True=已发送（终结）、False=终结失败（不回退解析）、
+    None=未命中或缓存失效（继续走解析）。
+    失败分类（批次 C #3）：部分成功不删缓存不回退、记失败通知
+    缺失；file_id 失效才删条目回退解析；FloodWait/Forbidden
+    保留缓存直接失败（回退解析只会再撞限流/权限）；其他错误
+    保留缓存记失败，队列可自动重试再命中缓存。
     """
     if req.bypass_cache:
         return None
@@ -139,14 +192,33 @@ async def try_cached_send(
         return None
     try:
         await send_cached(sender, cached, raw_url, custom_content=req.custom_content)
-    except Exception as e:
-        logger.exception(e)
-        logger.error("从缓存发送失败, 删除缓存条目并回退解析")
+    except PartialSendError as e:
+        if reporter is not None:
+            return await _report_partial(reporter, req, e)
+        mark_no_auto_retry()
+        logger.warning(f"缓存部分发送后失败（已发 {e.sent_count} 条）, 不回退: {e}")
+        return False
+    except _CACHE_INVALID_ERRORS as e:
+        logger.warning(f"缓存 file_id 失效, 删除条目并回退解析: {e}")
         try:
             await persistent_cache.remove(key)
         except Exception as remove_error:
             logger.warning(f"删除失效缓存条目失败: {remove_error}")
         return None
+    except Exception as e:
+        from plugins.parse.sender_core import is_flood_or_forbidden
+
+        if is_flood_or_forbidden(e):
+            mark_no_auto_retry()
+            logger.warning(f"缓存发送遇限流/权限, 保留缓存直接失败: {e}")
+            if reporter is not None:
+                await reporter.report_error(req.t_("上传"), e)
+            return False
+        logger.exception(e)
+        logger.error("从缓存发送失败, 保留缓存条目")
+        if reporter is not None:
+            await reporter.report_error(req.t_("上传"), e)
+        return False
     return True
 
 
@@ -311,7 +383,11 @@ async def handle_rich_text(
         config=req.config,
         custom_content=req.custom_content,
     )
-    await sender.text_with_preview_above(caption)
+    for i, chunk in enumerate(split_text_chunks(caption)):
+        if i == 0:
+            await sender.text_with_preview_above(chunk)
+        else:
+            await sender.text_no_preview(chunk)
     await _best_effort_cache_set(
         cache_key_url(raw_url, req),
         CacheEntry(
@@ -344,7 +420,7 @@ async def handle_article_plain(
     假成功丢全文（批次 B #3）。
     """
     title = (parse_result.title or "").strip()
-    caption = f"**{title}**" if title and not req.config.hide_title else ""
+    caption = f"**{escape_caption_title(title)}**" if title and not req.config.hide_title else ""
     media_cache_entry = None
     if result.processed_list:
         await reporter.report(req.t_("上 传 中..."))
@@ -352,6 +428,8 @@ async def handle_article_plain(
             media_cache_entry = await send_media(
                 sender, parse_result, result.processed_list, caption, _t=req.t_
             )
+        except PartialSendError as e:
+            return await _report_partial(reporter, req, e)
         except Exception as e:
             logger.exception(e)
             await reporter.report_error(req.t_("上传"), e)
@@ -359,10 +437,25 @@ async def handle_article_plain(
     text = (parse_result.content or "").strip()
     if title and text.startswith(title):
         text = text[len(title) :].strip()
-    for chunk in _split_article_text(text):
-        await sender.text_no_preview(chunk)
-    if not result.processed_list and not text:
-        await sender.text_no_preview(caption or raw_url)
+    sent_chunks = 0
+    try:
+        for chunk in _split_article_text(text):
+            await sender.text_no_preview(chunk)
+            sent_chunks += 1
+        if not result.processed_list and not text:
+            await sender.text_no_preview(caption or raw_url)
+    except Exception as e:
+        if result.processed_list or sent_chunks:
+            # 配图/部分文本已发：不整任务重试重复，通知缺失
+            return await _report_partial(
+                reporter, req,
+                PartialSendError(
+                    f"文章部分发送后失败: {e}",
+                    sent_count=sent_chunks + (1 if result.processed_list else 0),
+                ),
+            )
+        await reporter.report_error(req.t_("上传"), e)
+        return False
     # 全部发完才写缓存：文本块失败时不留假成功条目，重试整任务重跑。
     if media_cache_entry is None:
         media_cache_entry = CacheEntry(
@@ -384,7 +477,7 @@ async def handle_plain_result(
     parse_result: object,
     caption: str,
     raw_url: str,
-    prepared_covers: dict[str, str] | None = None,
+    prepared_covers: dict[int, str] | None = None,
 ) -> bool:
     """普通（非富文本）结果：GIF 提示 / 纯文本 / RAW / ZIP / 富媒体 / 常规媒体发送。"""
     gif_only = all(isinstance(i, AniRef) for i in to_list(parse_result.media))
@@ -394,14 +487,20 @@ async def handle_plain_result(
         and len(to_list(parse_result.media)) > GIF_ONLY_SKIP_DOWNLOAD_COUNT_THRESHOLD
     ):
         await sender.typing()
-        await sender.text_no_preview(caption, reply_markup=build_gif_button(to_list(parse_result.media)))
+        chunks = split_text_chunks(caption)
+        for i, chunk in enumerate(chunks):
+            await sender.text_no_preview(
+                chunk,
+                reply_markup=build_gif_button(to_list(parse_result.media)) if i == len(chunks) - 1 else None,
+            )
         await _best_effort_dismiss(reporter)
         return True
 
     if not result.processed_list:
         logger.debug("无媒体文件, 仅发送文本")
         await sender.typing()
-        await sender.text_no_preview(caption)
+        for chunk in split_text_chunks(caption):
+            await sender.text_no_preview(chunk)
         cache_entry = CacheEntry(
             parse_result=CacheParseResult(title=parse_result.title, content=parse_result.content)
         )
@@ -415,8 +514,12 @@ async def handle_plain_result(
         return await send_zip(sender, result, reporter, _t=req.t_, custom_content=req.custom_content)
 
     if req.config.rich_media_mode and is_rich_media_result(parse_result):
-        if await try_rich_media(req, sender, reporter, result, parse_result, raw_url):
+        rich_outcome = await try_rich_media(req, sender, reporter, result, parse_result, raw_url)
+        if rich_outcome is True:
             return True
+        if rich_outcome is None:
+            # 部分成功终局失败：已通知缺失，不退回常规重发
+            return False
 
     logger.debug(f"开始上传媒体: media_count={len(result.processed_list)}")
     await reporter.report(req.t_("上 传 中..."))
@@ -428,6 +531,8 @@ async def handle_plain_result(
             await _best_effort_cache_set(cache_key_url(raw_url, req), media_cache_entry)
         await _best_effort_dismiss(reporter)
         return True
+    except PartialSendError as e:
+        return await _report_partial(reporter, req, e)
     except Exception as e:
         logger.exception(e)
         logger.error("上传失败, 以上为错误信息")
@@ -442,8 +547,9 @@ async def try_rich_media(
     result: PipelineResult,
     parse_result: object,
     raw_url: str,
-) -> bool:
-    """富媒体模式发送。返回 True=已处理（终结），False=构建/发送失败，退回常规媒体发送。"""
+) -> bool | None:
+    """富媒体模式发送。True=成功终结，False=失败退回常规发送，
+    None=部分成功终局失败（已通知缺失，不退回重发）。"""
     skip_gifs = (
         sum(isinstance(m, AniRef) for m in to_list(parse_result.media))
         > GIF_ONLY_SKIP_DOWNLOAD_COUNT_THRESHOLD
@@ -461,17 +567,20 @@ async def try_rich_media(
         )
         media_list = await send_rich_media(sender, blocks, caption_blocks, slideshow=req.config.rich_slideshow)
     except PartialSendError as e:
-        logger.warning(f"富媒体部分发送后失败（已发 {e.sent_count} 条）, 不退回重发: {e}")
-        await _best_effort_dismiss(reporter)
-        return True
+        await _report_partial(reporter, req, e)
+        return None
     except Exception as e:
         logger.warning(f"富文本媒体发送失败, 退回常规媒体发送: {e}")
         return False
     if skip_gifs:
-        await sender.text(
-            format_label(req.t_("GIF 过多跳过上传, 请自行下载")),
-            reply_markup=build_gif_button(to_list(parse_result.media)),
-        )
+        # 富媒体已送达，GIF 提示失败不翻转成功
+        try:
+            await sender.text(
+                format_label(req.t_("GIF 过多跳过上传, 请自行下载")),
+                reply_markup=build_gif_button(to_list(parse_result.media)),
+            )
+        except Exception as e:
+            logger.warning(f"GIF 提示文本发送失败（富媒体已送达，忽略）: {e}")
     elif media_list is not None:
         await _best_effort_cache_set(
             cache_key_url(raw_url, req),

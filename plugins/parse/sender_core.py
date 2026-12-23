@@ -4,7 +4,9 @@
 """
 
 import asyncio
+import math
 import os
+import random
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
@@ -43,8 +45,9 @@ MAX_FLOOD_WAIT = 120.0
 
 # 全局冷却：FloodWait 是 bot 全局限制，一个聊天撞上后其他聊天/
 # inline/guest 继续撞只会延长限制。记录冷却截止时刻（monotonic），
-# 所有发送在尝试前先等冷却结束（同样受 MAX_FLOOD_WAIT 上限约束，
-# 超过上限的冷却不阻塞、直接尝试并按失败处理）。
+# 所有发送在尝试前先等冷却结束。剩余冷却超过 MAX_FLOOD_WAIT 时
+# 快速失败且**不发新请求**——此前直接尝试等于冷却期继续撞限流，
+# 全局冷却形同虚设（批次 C #7）。
 _flood_cooldown_until = 0.0
 
 
@@ -54,9 +57,19 @@ def _note_flood_wait(seconds: float) -> None:
 
 
 async def _wait_flood_cooldown() -> None:
-    remaining = _flood_cooldown_until - time.monotonic()
-    if 0 < remaining <= MAX_FLOOD_WAIT:
-        await asyncio.sleep(remaining)
+    while True:
+        remaining = _flood_cooldown_until - time.monotonic()
+        if remaining <= 0:
+            return
+        if remaining > MAX_FLOOD_WAIT:
+            raise FloodWait(math.ceil(remaining))
+        # 睡醒复查（冷却可能被其他任务延长）+ 抖动防同刻齐发
+        await asyncio.sleep(remaining + random.uniform(0, min(1.0, remaining * 0.1)))
+
+
+def is_flood_or_forbidden(e: BaseException) -> bool:
+    """限流/权限类错误：降级 document 再打一轮只会再撞一次。"""
+    return isinstance(e, FloodWait | FloodPremiumWait | SlowmodeWait | Forbidden)
 
 
 async def flood_retry[T](send_coro_fn: Callable[[], Awaitable[T]]) -> T:
@@ -100,6 +113,9 @@ class MessageSender:
             return self
         return replace(self, delete_after_seconds=float(seconds))
 
+    # 定时删除任务持引用防 GC（批次 C #13，此前 create_task 不保存）
+    _delete_tasks: ClassVar[set[asyncio.Task[None]]] = set()
+
     def _delete_later(self, sent: Message | Sequence[Message]) -> None:
         if self.delete_after_seconds is None:
             return
@@ -116,7 +132,9 @@ class MessageSender:
                         f"定时删除消息失败: chat_id={message.chat and message.chat.id}, msg_id={message.id}, error={e}"
                     )
 
-        asyncio.get_running_loop().create_task(fn())
+        task = asyncio.get_running_loop().create_task(fn())
+        self._delete_tasks.add(task)
+        task.add_done_callback(self._delete_tasks.discard)
 
     async def _send_and_schedule_delete[T](self, send_coro_fn: Callable[[], Awaitable[T]]) -> T:
         sent = await self._send(send_coro_fn)
@@ -136,14 +154,18 @@ class MessageSender:
             raise
 
     # 在途 chat_action 任务集合：fire-and-forget 需持引用防 GC，
-    # 完成自动摘除。类级共享（提示丢了无妨，不按聊天区分）。
+    # 完成自动摘除。去重按 (chat_id, action)：此前只比 action，
+    # A 聊天的提示会抑制 B 聊天的同类提示（批次 C #13）。
     _chat_action_tasks: ClassVar[set[asyncio.Task[None]]] = set()
 
     async def chat_action(self, action: enums.ChatAction) -> None:
         # chat_action 只是"正在上传"提示：fire-and-forget 不堵正文
         # 发送关键路径（第六批），失败（FloodWait 等）绝不能吞掉
-        # 正文发送（审计第三批 #15）。同类提示在途时合并，不重复发。
-        if any(getattr(t, "_chat_action", None) == action for t in self._chat_action_tasks):
+        # 正文发送（审计第三批 #15）。同聊天同类提示在途时合并。
+        chat = getattr(self.msg, "chat", None)
+        chat_id = chat.id if chat else None
+        key = (chat_id, action)
+        if any(getattr(t, "_chat_action_key", None) == key for t in self._chat_action_tasks):
             return
 
         async def _send() -> None:
@@ -153,7 +175,7 @@ class MessageSender:
                 logger.debug(f"chat_action 失败, 忽略: {e}")
 
         task = asyncio.create_task(_send())
-        task._chat_action = action  # type: ignore[attr-defined]
+        task._chat_action_key = key  # type: ignore[attr-defined]
         self._chat_action_tasks.add(task)
         task.add_done_callback(self._chat_action_tasks.discard)
 
@@ -204,6 +226,23 @@ class MessageSender:
             link_preview_options=LinkPreviewOptions(show_above_text=True),
             reply_markup=reply_markup,
         )
+
+    async def overflow_text(self, text: str | None) -> None:
+        """媒体已送达后的分离 caption/收尾文本：分段发送，失败只记日志。
+
+        收尾文本失败不得翻转已成功的媒体发送（否则队列整任务重试
+        重复媒体，批次 C #4/#5）。
+        """
+        if not text:
+            return
+        from plugins.helpers import split_text_chunks
+
+        for chunk in split_text_chunks(text):
+            try:
+                await self.text_no_preview(chunk)
+            except Exception as e:
+                logger.warning(f"分离 caption 文本发送失败（媒体已送达，忽略）: {e}")
+                return
 
     async def document(
         self,

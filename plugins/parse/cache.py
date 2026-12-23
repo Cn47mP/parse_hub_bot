@@ -103,7 +103,9 @@ def cache_media_from_rich_message(m: Message) -> list[CacheMedia]:
 
     def walk(blocks: list) -> None:
         for b in blocks or []:
-            if (cm := cache_media_from_message(b, include_audio=False)) is not None:
+            # 音频块也要提取：此前 include_audio=False 把富媒体音频
+            # 丢出缓存，缓存重发少一条还报成功（批次 C #6）
+            if (cm := cache_media_from_message(b, include_audio=True)) is not None:
                 media.append(cm)
             if getattr(b, "blocks", None):
                 walk(b.blocks)

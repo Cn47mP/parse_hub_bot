@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from pyrogram.errors import FileReferenceExpired
 
 import plugins.parse.parse_flow as parse_flow
 from log import _redact_record, redact_url
@@ -85,7 +86,7 @@ def test_try_cached_send_failure_removes_entry_and_falls_back(monkeypatch: pytes
             removed.append(key)
 
     async def failing_send(*args: Any, **kwargs: Any) -> None:
-        raise RuntimeError("file_id invalid")
+        raise FileReferenceExpired()
 
     monkeypatch.setattr(parse_flow, "persistent_cache", FakePersistent())
     monkeypatch.setattr(parse_flow, "send_cached", failing_send)
