@@ -116,6 +116,10 @@ class ParseQueue:
         self._message_done: dict[str, set[str]] = {}
         # 已就删除做出最终判定的 (msg_key, url)
         self._message_decided: set[tuple[str, str]] = set()
+        # msg_key -> 「已加入解析队列」提示消息，批次结算时一并删除
+        self._notice_msgs: dict[str, object] = {}
+        # 已结算的消息（提示消息可能在结算后才登记，如全跳过/缓存秒完成）
+        self._message_settled: set[str] = set()
 
     @property
     def worker_count(self) -> int:
@@ -177,6 +181,8 @@ class ParseQueue:
         self._message_seen.clear()
         self._message_done.clear()
         self._message_decided.clear()
+        self._notice_msgs.clear()
+        self._message_settled.clear()
         logger.info("解析队列已停止")
 
     async def submit(self, requests: list[ParseRequest]) -> int:
@@ -282,6 +288,33 @@ class ParseQueue:
         stages = self._message_stages.setdefault(msg_key, {})
         stages[url] = stages.get(url, 0) + 1
 
+    async def register_notice(self, msg: object, notice: object) -> None:
+        """登记「已加入解析队列」提示消息，批次结算后删除。
+
+        提示在 submit 返回后才发出，任务可能已先结算（全跳过/缓存
+        秒完成），那种情况登记即删。
+        """
+        key = message_batch_key(msg)
+        if not key or notice is None:
+            return
+        if key in self._message_settled:
+            await self._delete_notice_msg(notice)
+            return
+        self._notice_msgs[key] = notice
+
+    @staticmethod
+    async def _delete_notice_msg(notice: object) -> None:
+        try:
+            await notice.delete()  # type: ignore[attr-defined]
+        except Exception as e:
+            logger.warning(f"删除队列提示消息失败(忽略): error={e}")
+
+    async def _settle_notice(self, key: str) -> None:
+        self._message_settled.add(key)
+        notice = self._notice_msgs.pop(key, None)
+        if notice is not None:
+            await self._delete_notice_msg(notice)
+
     async def _settle_message(self, req: ParseRequest, *, succeeded: bool) -> None:
         """按「原始消息」统计完成情况，全部阶段任务结束后统一判定一次。
 
@@ -314,6 +347,7 @@ class ParseQueue:
             # 本队列未登记的消息：保持旧行为，单链接成功即删除。
             if succeeded:
                 await self._delete_share_message(req, log_extra=", 链接数=1")
+            await self._settle_notice(key)
             return
         if path in self._message_decided:
             self._message_done.pop(key, None)
@@ -331,10 +365,12 @@ class ParseQueue:
                 f"chat_id={req.chat_id}, msg_id={req.msg.id}, 失败数={len(urls - done)}"
             )
             self._message_done.pop(key, None)
+            await self._settle_notice(key)
             return
         if req.delete_share_url_msg and await self._delete_share_message(req, log_extra=f", 链接数={len(urls)}"):
             self._message_decided.add(path)
         self._message_done.pop(key, None)
+        await self._settle_notice(key)
         await self._persist_message_batch(key, urls)
 
     async def _delete_share_message(self, req: ParseRequest, *, log_extra: str = "") -> bool:

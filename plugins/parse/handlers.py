@@ -207,7 +207,9 @@ async def parse(cli: Client, msg: Message) -> None:
         text = f"{_t('已加入解析队列')}: {enqueued} {_t('条')}"
         if skipped:
             text += f", {_t('跳过已完成')}: {skipped} {_t('条')}; {_t('如需重解析请使用 /jxjx')}"
-        await msg.reply(format_label(text))
+        notice = await msg.reply(format_label(text))
+        # 批次全部结算后删掉这条队列提示，不留尾巴（2026-12-23 用户指出）
+        await parse_queue.register_notice(msg, notice)
 
 
 @with_request_id

@@ -274,3 +274,33 @@ def test_done_skip_ignores_xsec_token() -> None:
 
     assert enqueued == 0
     assert msg.delete_calls == 1
+
+
+def test_queue_notice_deleted_after_settle() -> None:
+    """「已加入解析队列」提示在批次结算后删除（2026-12-23）。"""
+    q = _queue()
+    _no_persist(q)
+    msg = FakeMsg(msg_id=8230)
+    notice = FakeMsg(msg_id=8231)
+    urls = _urls(2)
+    reqs = [_req(msg, u) for u in urls]
+
+    assert asyncio.run(q.submit(reqs)) == 2
+    asyncio.run(q.register_notice(msg, notice))
+    asyncio.run(_complete_all(q, _enqueued_reqs(q, reqs)))
+    assert notice.delete_calls == 1
+    assert msg.delete_calls == 1
+
+
+def test_queue_notice_registered_after_settle_deleted_immediately() -> None:
+    """全跳过/缓存秒完成时结算先于提示登记，登记即删。"""
+    q = _queue()
+    _no_persist(q)
+    msg = FakeMsg(msg_id=8232)
+    notice = FakeMsg(msg_id=8233)
+    url = "https://example.com/0"
+    q._done_urls = {dedupe_key(_req(msg, url))}
+
+    assert asyncio.run(q.submit([_req(msg, url)])) == 0
+    asyncio.run(q.register_notice(msg, notice))
+    assert notice.delete_calls == 1
