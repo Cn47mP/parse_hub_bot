@@ -46,6 +46,8 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
@@ -85,8 +87,10 @@ _DASH_VIDEO_CODEC_PREFIX = "avc1"
 # 大会员档则取决于 SESSDATA 账号权益，拿不到自动回退 AVC 逻辑）。
 _HDR_STREAM_IDS = {125, 126}
 
-# 本任务是否开启 HDR 直通：ParseService.parse 注入，解析器选流时读。
-# ContextVar 按任务隔离，并发任务互不串扰。
+# 本任务是否开启 HDR 支持：解析段与下载段都要注入，选流时读。
+# B 站在解析段选流，YouTube 的 yt-dlp 选流参数在下载段才求值；
+# 只注入解析段会让 YouTube 下载时读到默认 False，退回 H.264 SDR
+# （2026-12-23 实测）。ContextVar 按任务隔离，并发任务互不串扰。
 _hdr_passthrough_ctx: ContextVar[bool] = ContextVar("hdr_passthrough", default=False)
 
 
@@ -100,6 +104,15 @@ def reset_hdr_passthrough(token: Token) -> None:
 
 def hdr_passthrough_enabled() -> bool:
     return _hdr_passthrough_ctx.get()
+
+
+@contextmanager
+def hdr_passthrough_context(value: bool) -> Iterator[None]:
+    token = set_hdr_passthrough(value)
+    try:
+        yield
+    finally:
+        reset_hdr_passthrough(token)
 _BILI_REFERER = "https://www.bilibili.com"
 # Range 分片下载：一片 4MB，一片最多重试 3 次，4 路并行（限并发防 CDN 429）。
 _DASH_RANGE_CHUNK = 4 * 1024 * 1024

@@ -120,7 +120,9 @@ class CacheMedia(BaseModel):
 # 缓存策略版本：转码/发送产物形态变化时 bump，旧版本条目读时失效删除，
 # 不再每次重启清全表（部署后重复链接仍可秒发）。
 # v1（2026-12-19）：引入版本字段，此前无版本条目全部失效一次。
-CACHE_POLICY_VERSION = 1
+# v2（2026-12-23）：YouTube HDR 下载段未注入开关，HDR 缓存键下
+# 存的是 H.264 SDR 产物；bump 让旧条目失效，重发拿真 HDR。
+CACHE_POLICY_VERSION = 2
 
 
 class CacheEntry(BaseModel):

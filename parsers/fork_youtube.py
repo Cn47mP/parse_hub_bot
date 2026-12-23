@@ -30,9 +30,13 @@ def _warp_proxy() -> str | None:
 
 
 class ForkYtbVideoParseResult(YtbVideoParseResult):
+    # 解析阶段由 ForkYtbParse 写入：下载发生在解析上下文之外，
+    # ContextVar 那时已撤，不能在 cli_args 里现读。
+    hdr_passthrough: bool = False
+
     @property
     def cli_args(self) -> list[str]:
-        if hdr_passthrough_enabled():
+        if self.hdr_passthrough or hdr_passthrough_enabled():
             return [
                 "--quiet",
                 "--no-progress",
@@ -65,3 +69,8 @@ class ForkYtbParse(YtbParse, register=False):
     @property
     def _video_parse_result_type(self) -> type[ForkYtbVideoParseResult]:
         return ForkYtbVideoParseResult
+
+    async def _do_parse(self, raw_url: str) -> ForkYtbVideoParseResult:
+        result = await super()._do_parse(raw_url)
+        result.hdr_passthrough = hdr_passthrough_enabled()
+        return result

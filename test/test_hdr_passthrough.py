@@ -222,6 +222,7 @@ def test_youtube_hdr_format_selection(monkeypatch) -> None:
     from parsers.fork_youtube import ForkYtbVideoParseResult
 
     result = ForkYtbVideoParseResult.__new__(ForkYtbVideoParseResult)
+    result.hdr_passthrough = False
     token = set_hdr_passthrough(True)
     try:
         args = result.cli_args
@@ -240,3 +241,82 @@ def test_youtube_parser_defaults_to_warp(monkeypatch) -> None:
     monkeypatch.setattr(fy, "_warp_proxy", lambda: "socks5://127.0.0.1:40000")
     assert fy.ForkYtbParse().proxy == "socks5://127.0.0.1:40000"
     assert fy.ForkYtbParse(proxy="socks5://x:1").proxy == "socks5://x:1"
+
+
+def test_pipeline_download_step_injects_hdr_context(tmp_path, monkeypatch) -> None:
+    # 回归（2026-12-23 实测）：HDR 开关只注入解析段时，YouTube 的
+    # yt-dlp 选流参数在下载段求值读到默认 False，下载了 H.264 SDR。
+    # pipeline 下载段必须按本任务配置再注入一次。
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from parsehub import DownloadResult
+    from parsehub.types import VideoRef
+    from parsehub.types.media_file import VideoFile
+
+    import services.pipeline as pipeline_mod
+    from parsers.fork_bilibili import hdr_passthrough_enabled
+    from parsers.fork_youtube import ForkYtbVideoParseResult
+    from services.pipeline import ParsePipeline
+
+    seen: dict[str, Any] = {}
+
+    class _Reporter:
+        async def report(self, text: str) -> None:
+            pass
+
+        async def report_error(self, stage: str, error: Exception) -> None:
+            raise AssertionError(error)
+
+        async def dismiss(self) -> None:
+            pass
+
+    class _Result:
+        media = [VideoRef(url="https://example.com/v.mp4")]
+
+        async def download(self, staging, **kwargs):
+            seen["enabled"] = hdr_passthrough_enabled()
+            yt_result = ForkYtbVideoParseResult.__new__(ForkYtbVideoParseResult)
+            seen["cli_args"] = yt_result.cli_args
+            out = Path(staging) / "v.mp4"
+            out.write_bytes(b"v" * 2048)
+            return DownloadResult(VideoFile(path=out), Path(staging))
+
+    async def _noop(*a: Any, **k: Any) -> None:
+        return None
+
+    monkeypatch.setattr(pipeline_mod.lanes, "acquire_backlog", _noop)
+    monkeypatch.setattr(pipeline_mod.lanes, "acquire_download", _noop)
+    monkeypatch.setattr(pipeline_mod.lanes, "release_download", lambda: None)
+    monkeypatch.setattr(pipeline_mod.lanes, "release_backlog", lambda: None)
+    monkeypatch.setattr(pipeline_mod.bs, "download_dir", tmp_path)
+    monkeypatch.setattr(
+        type(pipeline_mod.pl_cfg), "roll_downloader_proxy", lambda self, platform: None
+    )
+
+    pipe = ParsePipeline(
+        "https://www.youtube.com/watch?v=x",
+        "https://www.youtube.com/watch?v=x",
+        cast(Any, _Reporter()),
+        singleflight=False,
+        hdr_passthrough=True,
+        t=lambda s: s,
+    )
+    ps = SimpleNamespace(get_platform_or_none=lambda url: SimpleNamespace(id="youtube"))
+    result = asyncio.run(pipe._download_step(cast(Any, ps), cast(Any, _Result())))
+
+    assert result is not None
+    assert seen["enabled"] is True
+    args = seen["cli_args"]
+    assert "dynamic_range=HDR10" in args[args.index("-f") + 1]
+    # 下载段结束不泄漏上下文
+    assert hdr_passthrough_enabled() is False
+
+
+def test_youtube_hdr_flag_survives_parse_context() -> None:
+    """下载在解析上下文外执行，开关状态须存进结果对象。"""
+    from parsers.fork_youtube import ForkYtbVideoParseResult
+
+    result = ForkYtbVideoParseResult.__new__(ForkYtbVideoParseResult)
+    result.hdr_passthrough = True
+    assert "dynamic_range=HDR10" in result.cli_args[result.cli_args.index("-f") + 1]

@@ -27,6 +27,7 @@ from parsehub.types import (
 
 from core import bs, pl_cfg
 from log import logger
+from parsers.fork_bilibili import hdr_passthrough_context
 from parsers.fork_xhs import ForkXhsVideoParseResult
 from services import ParseService
 from services.cache import parse_cache
@@ -918,13 +919,17 @@ class ParsePipeline:
                         proxy=proxy,
                         progress_cb=progress_cb,
                     )
-                return await parse_result.download(
-                    staging,
-                    callback=progress_cb,
-                    callback_args=(),
-                    proxy=proxy,
-                    save_metadata=self._save_metadata,
-                )
+                # YouTube 的 yt-dlp 选流参数在下载段才求值，HDR 开关
+                # 必须在这里再注入一次；只注入解析段会在下载时读到
+                # 默认 False，退回 H.264 SDR（2026-12-23 实测）。
+                with hdr_passthrough_context(self._hdr_passthrough):
+                    return await parse_result.download(
+                        staging,
+                        callback=progress_cb,
+                        callback_args=(),
+                        proxy=proxy,
+                        save_metadata=self._save_metadata,
+                    )
 
             try:
                 result = await run_with_stall_watchdog(_download, staging, progress_cb)
