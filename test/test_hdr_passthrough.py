@@ -186,3 +186,19 @@ def test_bilibili_select_prefers_hdr_when_enabled() -> None:
     sizes["https://x/hdr.m4s"] = 0
     pair = select_dash_pair(videos, audios, sizes, prefer_hdr=True)
     assert pair is not None and pair[0]["id"] == 80
+
+
+def test_bilibili_short_url_resolves_via_warp(monkeypatch) -> None:
+    from parsers.fork_bilibili import ForkBiliParse
+
+    async def fake_resolve(url: str) -> str:
+        return ("https://www.bilibili.com/video/BV1rp4y1e745"
+                "?buvid=xxx&p=2&share_source=COPY")
+
+    monkeypatch.setattr(
+        ForkBiliParse, "_resolve_short_url_via_warp", staticmethod(fake_resolve)
+    )
+    parser = ForkBiliParse.__new__(ForkBiliParse)
+    parser.proxy = None
+    raw = asyncio.run(parser.get_raw_url("https://b23.tv/3f5Tn77"))
+    assert raw == "https://www.bilibili.com/video/BV1rp4y1e745?p=2"

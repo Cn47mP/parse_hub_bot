@@ -264,8 +264,8 @@ BOOL_SWITCHES = (
     BoolSwitchDTO(
         field="hdr_passthrough",
         code="hp",
-        label=t_("HDR 视频直通"),
-        desc=t_("HDR 视频（HDR10/HLG/杜比视界）原样发送不转码；关闭则转成 H.264 发送，HDR 效果丢失。"),
+        label=t_("HDR 视频支持"),
+        desc=t_("开启后优先获取 HDR 档（HDR10/HLG/杜比视界）并原样发送不转码；关闭则按 SDR 处理，HDR 效果丢失。"),
         get_value=lambda config: config.hdr_passthrough,
         patch=lambda settings, target, value: settings.patch_config(target, hdr_passthrough=value),
     ),

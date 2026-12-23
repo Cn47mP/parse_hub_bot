@@ -861,6 +861,22 @@ class ForkBiliParse(BiliParse, register=False):
     """
 
     async def get_raw_url(self, url: str, **kwargs: Any) -> str:
+        # b23.tv/bili2233.cn 短链经 WARP 展开（与抖音短链同一已验证
+        # 路径）：生产机直连短链域名极慢/超时（2026-12-23 实测直连
+        # 10s+ 甚至挂死，WARP 约 1s），三条链接全卡在展开超时。
+        if not self.proxy and (urlparse(url).hostname or "").lower() in {
+            "b23.tv",
+            "bili2233.cn",
+        }:
+            resolved = await self._resolve_short_url_via_warp(url)
+            if resolved:
+                bvid_match = re.search(r"BV[0-9A-Za-z]{10}", resolved)
+                if bvid_match:
+                    raw_p = parse_qs(urlparse(resolved).query).get("p", ["1"])[0]
+                    p = int(raw_p) if raw_p.isascii() and raw_p.isdigit() else 1
+                    canonical = f"https://www.bilibili.com/video/{bvid_match.group(0)}"
+                    return f"{canonical}?p={p}" if p > 1 else canonical
+                return resolved
         raw_url = await super().get_raw_url(url, **kwargs)
         # 死短链不重定向：b23.tv 回 200 + {"code":-404,"message":"啥都木有"}，
         # 上游把短链原样当 raw_url，API 层 Invalid url 后 yt-dlp 回退假成功，
@@ -869,6 +885,26 @@ class ForkBiliParse(BiliParse, register=False):
         if (urlparse(raw_url).hostname or "").lower() in {"b23.tv", "bili2233.cn"}:
             raise ParseError("链接无效: B站短链已失效")
         return raw_url
+
+    @staticmethod
+    async def _resolve_short_url_via_warp(url: str) -> str | None:
+        from parsers.fork_pixiv import _pixiv_proxy
+
+        proxy = _pixiv_proxy()
+        if not proxy:
+            return None
+        try:
+            async with httpx.AsyncClient(proxy=proxy, timeout=15) as client:
+                response = await client.get(
+                    url, follow_redirects=False, headers={"User-Agent": UA}
+                )
+            location = response.headers.get("location")
+            host = (urlparse(location).hostname or "").lower() if location else ""
+            if location and (host == "bilibili.com" or host.endswith(".bilibili.com")):
+                return location
+        except Exception as e:  # WARP 不可用回退直连展开
+            logger.debug(f"B站短链 WARP 解析失败，回退直连: {type(e).__name__}: {redact_text(str(e))}")
+        return None
 
     async def bili_api_parse(self, url: str) -> BiliVideoParseResult | ImageParseResult:
         async with ForkBiliAPI(proxy=self.proxy) as bili:
