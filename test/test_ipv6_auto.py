@@ -1,4 +1,4 @@
-"""BOT_IPV6 自动探测：IPv4 优先，真的不通才切 IPv6。"""
+"""BOT_IPV6 自动回退：IPv4 优先真连，失败才切 IPv6。"""
 
 from __future__ import annotations
 
@@ -8,8 +8,7 @@ from typing import Any
 import pytest
 
 from core.config import BotSettings
-from utils import telegram_network
-from utils.telegram_network import dc_address, detect_ipv6
+from utils.telegram_network import dc_address, with_ipv6_fallback
 
 
 def _settings(**kwargs: Any) -> BotSettings:
@@ -32,30 +31,45 @@ def test_dc_address_table() -> None:
     assert dc_address(99, ipv6=True) is None
 
 
-def test_detect_ipv4_first(monkeypatch: pytest.MonkeyPatch) -> None:
-    probed: list[str] = []
+def test_ipv4_success_no_retry() -> None:
+    attempts: list[bool] = []
 
-    async def reachable(host: str, port: int, timeout: float) -> bool:
-        probed.append(host)
-        return True
+    async def attempt(ipv6: bool) -> str:
+        attempts.append(ipv6)
+        return "ok"
 
-    monkeypatch.setattr(telegram_network, "_tcp_reachable", reachable)
-    assert asyncio.run(detect_ipv6()) is False
-    # IPv4 通就不再探测 IPv6
-    assert probed == ["149.154.167.51"]
+    assert asyncio.run(with_ipv6_fallback(attempt)) == "ok"
+    assert attempts == [False]
 
 
-def test_detect_falls_back_to_ipv6(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def reachable(host: str, port: int, timeout: float) -> bool:
-        return ":" in host
+def test_ipv4_failure_falls_back_to_ipv6() -> None:
+    attempts: list[bool] = []
 
-    monkeypatch.setattr(telegram_network, "_tcp_reachable", reachable)
-    assert asyncio.run(detect_ipv6()) is True
+    async def attempt(ipv6: bool) -> str:
+        attempts.append(ipv6)
+        if not ipv6:
+            raise OSError("network unreachable")
+        return "ok"
+
+    assert asyncio.run(with_ipv6_fallback(attempt)) == "ok"
+    assert attempts == [False, True]
 
 
-def test_detect_both_down_keeps_ipv4(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def reachable(host: str, port: int, timeout: float) -> bool:
-        return False
+def test_non_connection_error_no_retry() -> None:
+    attempts: list[bool] = []
 
-    monkeypatch.setattr(telegram_network, "_tcp_reachable", reachable)
-    assert asyncio.run(detect_ipv6()) is False
+    async def attempt(ipv6: bool) -> str:
+        attempts.append(ipv6)
+        raise ValueError("auth failed")
+
+    with pytest.raises(ValueError):
+        asyncio.run(with_ipv6_fallback(attempt))
+    assert attempts == [False]
+
+
+def test_both_fail_raises_ipv6_error() -> None:
+    async def attempt(ipv6: bool) -> str:
+        raise TimeoutError("ipv6" if ipv6 else "ipv4")
+
+    with pytest.raises(TimeoutError, match="ipv6"):
+        asyncio.run(with_ipv6_fallback(attempt))

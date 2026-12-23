@@ -21,7 +21,7 @@ from plugins.helpers import ADMIN_COMMANDS, COMMANDS
 from plugins.parse.queue import parse_queue
 from services import cookie_health, parse_cache
 from utils.event_loop import setup_optimized_event_loop
-from utils.telegram_network import dc_address, detect_ipv6
+from utils.telegram_network import dc_address, with_ipv6_fallback
 
 pillow_heif.register_heif_opener()
 
@@ -69,32 +69,50 @@ class Bot(Client):
             # 4 路并发传输（单文件内部分片本就并行，收益在多文件/多作品）。
             max_concurrent_transmissions=4,
             proxy=self.cfg.bot_proxy,
-            # 未配置时先按 IPv4 构造，start() 里探测后再定（见 _resolve_ipv6）
+            # 未配置时先按 IPv4 构造，连不上再切 IPv6（见 _start_client）
             ipv6=bool(self.cfg.bot_ipv6),
             workdir=self.cfg.sessions_path,
         )
 
-    async def _resolve_ipv6(self) -> None:
-        """定连接 Telegram 的地址族：配置填了按配置，没填自动探测。
+    async def _start_client(self, *args: Any, **kwargs: Any) -> None:
+        """连接 Telegram：配置填了地址族按配置，没填 IPv4 优先真连。
 
-        探测 IPv4 优先，真的不通才切 IPv6。配了代理时不探测，
-        地址族由代理出口决定，保持 IPv4 形态。
+        IPv4 连接失败才切 IPv6 重连一次，不做额外探测请求。配了代理
+        时不回退，地址族由代理出口决定，保持 IPv4 形态。
         """
-        if self.cfg.bot_ipv6 is not None:
-            self.ipv6 = self.cfg.bot_ipv6
+        if self.cfg.bot_ipv6 is not None or self.cfg.bot_proxy:
+            self.ipv6 = bool(self.cfg.bot_ipv6)
+            await super().start(*args, **kwargs)
             return
-        if self.cfg.bot_proxy:
-            self.ipv6 = False
-            return
-        self.ipv6 = await detect_ipv6()
-        logger.info(
-            "Telegram 连接地址族自动探测: "
-            + ("IPv4 不通，使用 IPv6" if self.ipv6 else "使用 IPv4")
-        )
-        await self._align_session_address()
+
+        async def attempt(ipv6: bool) -> None:
+            self.ipv6 = ipv6
+            await self._align_session_address()
+            try:
+                await super(Bot, self).start(*args, **kwargs)
+            except (OSError, TimeoutError):
+                if ipv6:
+                    raise
+                logger.warning("Telegram IPv4 连接失败，切换 IPv6 重连")
+                await self._reset_failed_connection()
+                raise
+
+        await with_ipv6_fallback(attempt)
+
+    async def _reset_failed_connection(self) -> None:
+        """清掉失败连接的残留状态，让切地址族后的重连从干净状态开始。"""
+        if getattr(self, "is_connected", False) and not getattr(
+            self, "is_initialized", False
+        ):
+            try:
+                await self.disconnect()
+            except Exception:
+                logger.exception("失败连接清理时断开也失败")
+        self.session = None
+        self.is_connected = False
 
     async def _align_session_address(self) -> None:
-        """session 里存的 DC 地址与探测结果地址族不一致时先换好。
+        """session 里存的 DC 地址与目标地址族不一致时先换好。
 
         kurigram 启动先按 session 存的地址连接，地址族对齐（set_dc）
         在连上之后才做；存的是不通的那个地址族时第一步就失败，
@@ -156,8 +174,7 @@ class Bot(Client):
 
             parse_cache.start_cleanup()
             cookie_health.set_notifier(partial(send_cookie_alert, self))
-            await self._resolve_ipv6()
-            await super().start(*args, **kwargs)
+            await self._start_client(*args, **kwargs)
             connected = True
         except BaseException:
             # 部分启动失败回收已启动的部件，不留队列/DB 悬挂（批次 F）

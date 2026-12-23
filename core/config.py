@@ -38,11 +38,11 @@ class BotSettings(BaseSettings):
     api_id: str = Field(...)
     api_hash: SecretStr = Field(...)
     bot_proxy: str | None = Field(default=None)
-    # 不填 = 自动探测（IPv4 优先，真的不通才切 IPv6）；true 强制 IPv6，
-    # false 强制 IPv4。配了 BOT_PROXY 时不探测，地址族由代理决定。
+    # 不填 = 自动回退（IPv4 优先真连，连不上切 IPv6）；true 强制 IPv6，
+    # false 强制 IPv4。配了 BOT_PROXY 时不回退，地址族由代理决定。
     bot_ipv6: bool | None = Field(
         default=None,
-        description="连接 Telegram 的地址族：不填自动探测（IPv4 优先），true 强制 IPv6，false 强制 IPv4",
+        description="连接 Telegram 的地址族：不填自动回退（IPv4 优先），true 强制 IPv6，false 强制 IPv4",
     )
 
     # ---- B 站登录（DASH 1080p）----
