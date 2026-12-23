@@ -1,6 +1,6 @@
 # 对应计划「封面」一节：sender 的封面预下载与按视频比例裁切
 # （2026-12-12 起偏差再大也裁切保留，不再丢弃封面）、
-# cache 的 safe_cover_file_id（防 Thumbnail 当 Photo 传）。
+# cache 的 safe_thumb_file_id（封面走 thumb 复用，video_cover 破坏自动播放禁用）。
 # 用假消息隔离 Telegram；封面下载用假 fetch_thumb + 真实 PIL 图片。
 
 import asyncio
@@ -12,7 +12,12 @@ import pytest
 from PIL import Image
 from pyrogram.file_id import FileId, FileType, ThumbnailSource
 
-from plugins.parse.cache import build_cached_media_group, is_photo_file_id, safe_cover_file_id
+from plugins.parse.cache import (
+    build_cached_media_group,
+    cache_media_from_message,
+    is_thumbnail_file_id,
+    safe_thumb_file_id,
+)
 from plugins.parse.sender import (
     MessageSender,
     _aspect_mismatch,
@@ -178,25 +183,45 @@ def test_prefetch_covers_missing_video_dims_keeps(tmp_path: Path, monkeypatch: p
     assert set(covers) == {0}
 
 
-# --- safe_cover_file_id ---------------------------------------------------
+# --- safe_thumb_file_id / 缓存提取 ------------------------------------------
 
 
-def test_is_photo_file_id(photo_fid: str, thumb_fid: str) -> None:
-    assert is_photo_file_id(photo_fid) is True
-    assert is_photo_file_id(thumb_fid) is False
-    assert is_photo_file_id(None) is False
-    assert is_photo_file_id("") is False
-    assert is_photo_file_id("not-a-file-id") is False
+def test_is_thumbnail_file_id(photo_fid: str, thumb_fid: str) -> None:
+    assert is_thumbnail_file_id(thumb_fid) is True
+    assert is_thumbnail_file_id(photo_fid) is False
+    assert is_thumbnail_file_id(None) is False
+    assert is_thumbnail_file_id("") is False
+    assert is_thumbnail_file_id("not-a-file-id") is False
 
 
-def test_safe_cover_file_id(photo_fid: str, thumb_fid: str) -> None:
-    assert safe_cover_file_id(photo_fid) == photo_fid
-    assert safe_cover_file_id(thumb_fid) is None
-    assert safe_cover_file_id(None) is None
+def test_safe_thumb_file_id(photo_fid: str, thumb_fid: str) -> None:
+    assert safe_thumb_file_id(thumb_fid) == thumb_fid
+    # 历史 Photo 型封面不传：只能经 video_cover 重发，而它破坏自动播放
+    assert safe_thumb_file_id(photo_fid) is None
+    assert safe_thumb_file_id(None) is None
+
+
+def test_cache_extract_stores_thumb_not_video_cover(thumb_fid: str, photo_fid: str) -> None:
+    """缓存提取存首发 thumbs[0]，不存 video_cover Photo。"""
+    msg = SimpleNamespace(
+        photo=None,
+        video=SimpleNamespace(
+            file_id="v1", width=720, height=1280, duration=6,
+            thumbs=[SimpleNamespace(file_id=thumb_fid)],
+            video_cover=SimpleNamespace(file_id=photo_fid),
+        ),
+        animation=None, audio=None, document=None,
+    )
+    cm = cache_media_from_message(cast(Any, msg))
+    assert cm is not None and cm.cover_file_id == thumb_fid
+
+    msg.video.thumbs = []
+    cm = cache_media_from_message(cast(Any, msg))
+    assert cm is not None and cm.cover_file_id is None
 
 
 def test_build_cached_media_group_cover_safety(photo_fid: str, thumb_fid: str) -> None:
-    """缓存重发组装：Thumbnail 封面不进 video_cover=，Photo 封面才进。"""
+    """缓存重发组装：Thumbnail 封面进 thumb=，Photo 不进，永不传 video_cover。"""
     video_thumb = CacheMedia(type=CacheMediaType.VIDEO, file_id="v1", cover_file_id=thumb_fid)
     video_photo = CacheMedia(type=CacheMediaType.VIDEO, file_id="v2", cover_file_id=photo_fid)
     photo = CacheMedia(type=CacheMediaType.PHOTO, file_id="p1")
@@ -205,15 +230,18 @@ def test_build_cached_media_group_cover_safety(photo_fid: str, thumb_fid: str) -
     group = build_cached_media_group([video_thumb, video_photo, photo, anim], video_cover=True)
 
     assert len(group) == 3  # ANIMATION 不进 media group
+    assert group[0].thumb == thumb_fid
     assert group[0].video_cover is None
     assert group[0].media == "v1"
-    assert group[1].video_cover == photo_fid
+    assert group[1].thumb is None
+    assert group[1].video_cover is None
     assert group[2].media == "p1"
 
 
-def test_build_cached_media_group_cover_disabled(photo_fid: str) -> None:
-    video = CacheMedia(type=CacheMediaType.VIDEO, file_id="v1", cover_file_id=photo_fid)
+def test_build_cached_media_group_cover_disabled(thumb_fid: str) -> None:
+    video = CacheMedia(type=CacheMediaType.VIDEO, file_id="v1", cover_file_id=thumb_fid)
     group = build_cached_media_group([video], video_cover=False)
+    assert group[0].thumb is None
     assert group[0].video_cover is None
 
 
@@ -248,21 +276,34 @@ def _sender(msg: FakeMessage, *, video_cover: bool) -> MessageSender:
     )
 
 
-def test_send_cached_single_video_thumbnail_cover_dropped(thumb_fid: str) -> None:
-    """历史缓存里的 Thumbnail 封面：video_cover= 传 None，退回 TG 抽帧。"""
+def test_send_cached_single_video_thumbnail_cover_kept(thumb_fid: str) -> None:
+    """缓存单发：Thumbnail 封面经 thumb= 带上，video_cover 永不传。"""
     msg = FakeMessage()
     m = CacheMedia(type=CacheMediaType.VIDEO, file_id="v1", cover_file_id=thumb_fid)
 
     asyncio.run(send_cached_single(_sender(msg, video_cover=True), m, "cap", video_cover=True))
 
     assert len(msg.calls) == 1
+    assert msg.calls[0]["thumb"] == thumb_fid
     assert msg.calls[0]["video_cover"] is None
 
 
-def test_send_cached_single_video_photo_cover_kept(photo_fid: str) -> None:
+def test_send_cached_single_video_photo_cover_dropped(photo_fid: str) -> None:
+    """历史 Photo 型封面不传（video_cover 破坏自动播放），退回 TG 抽帧。"""
     msg = FakeMessage()
     m = CacheMedia(type=CacheMediaType.VIDEO, file_id="v1", cover_file_id=photo_fid)
 
     asyncio.run(send_cached_single(_sender(msg, video_cover=True), m, "cap", video_cover=True))
 
-    assert msg.calls[0]["video_cover"] == photo_fid
+    assert msg.calls[0]["thumb"] is None
+    assert msg.calls[0]["video_cover"] is None
+
+
+def test_send_cached_single_cover_disabled(thumb_fid: str) -> None:
+    msg = FakeMessage()
+    m = CacheMedia(type=CacheMediaType.VIDEO, file_id="v1", cover_file_id=thumb_fid)
+
+    asyncio.run(send_cached_single(_sender(msg, video_cover=False), m, "cap", video_cover=False))
+
+    assert msg.calls[0]["thumb"] is None
+    assert msg.calls[0]["video_cover"] is None

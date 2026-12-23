@@ -103,14 +103,14 @@ def test_render_helpers_single_source() -> None:
 
 
 def _video_ns(*, file_id: str, cover_file_id: str | None = None) -> SimpleNamespace:
-    cover = SimpleNamespace(file_id=cover_file_id) if cover_file_id else None
+    thumbs = [SimpleNamespace(file_id=cover_file_id)] if cover_file_id else []
     return SimpleNamespace(
-        file_id=file_id, video_cover=cover, width=1920, height=1080, duration=12.5
+        file_id=file_id, thumbs=thumbs, video_cover=None, width=1920, height=1080, duration=12.5
     )
 
 
 def test_cache_media_from_rich_message_reuses_message_extraction() -> None:
-    """rich 提取复用 cache_media_from_message：封面取 video_cover、音频块入缓存（批次 C #6）、嵌套块递归。"""
+    """rich 提取复用 cache_media_from_message：封面取 thumbs[0]、音频块入缓存（批次 C #6）、嵌套块递归。"""
     photo_block = SimpleNamespace(photo=SimpleNamespace(file_id="p1"))
     video_block = SimpleNamespace(video=_video_ns(file_id="v1", cover_file_id="c1"))
     audio_block = SimpleNamespace(audio=SimpleNamespace(file_id="a1"))

@@ -32,40 +32,40 @@ def split_article_text(text: str, limit: int = 3500) -> list[str]:
     return chunks
 
 
-def is_photo_file_id(file_id: str | None) -> bool:
-    """判断 file_id 是否为 Photo 类型。
+def is_thumbnail_file_id(file_id: str | None) -> bool:
+    """判断 file_id 是否为 Thumbnail 类型。
 
-    video_cover= 只接受 Photo file_id, 传 Thumbnail 会报
-    "Expected PHOTO, got THUMBNAIL file id instead"。历史缓存可能残留 Thumbnail,
-    因此重发前必须校验; 解析失败按不可用处理(退回 TG 抽帧)。
+    缓存重发封面走 thumb=（首发 thumb 的 file_id 复用，真机验证
+    封面保留且自动播放正常）。video_cover= 虽能带 Photo 型封面，
+    但真机对照（2026-12-24）证明带 video_cover 的视频自动播放
+    不正常，禁用；历史缓存里的 Photo 型封面因此不传，退回 TG
+    抽帧保自动播放。解析失败按不可用处理。
     """
     if not file_id:
         return False
     try:
-        return FileId.decode(file_id).file_type == FileType.PHOTO
+        return FileId.decode(file_id).file_type == FileType.THUMBNAIL
     except Exception:
         return False
 
 
-def safe_cover_file_id(file_id: str | None) -> str | None:
-    """返回可安全用于 video_cover= 的 file_id, 不可用则 None。"""
-    return file_id if is_photo_file_id(file_id) else None
+def safe_thumb_file_id(file_id: str | None) -> str | None:
+    """返回可安全用于 thumb= 重发的 file_id, 不可用则 None。"""
+    return file_id if is_thumbnail_file_id(file_id) else None
 
 
 def _cover_file_id(v) -> str | None:
-    """取视频封面的 file_id —— 必须是 Photo, 否则返回 None。
+    """取首发封面的 file_id —— 存 v.thumbs[0]（Thumbnail 型）。
 
-    缓存重发走 video_cover=, pyrogram 内部用 FileType.PHOTO 解析该 file_id
-    (send_video.py:348 / input_media_video.py:183), 传 Thumbnail 会抛
-    "Expected PHOTO, got THUMBNAIL file id instead"。
-
-    本项目上传封面用的是 thumb=, 落在 v.thumbs(Thumbnail 类型), 因此**不能**用它当封面;
-    v.video_cover 才是真正的 InputPhoto 字段, 只有它可用。取不到就让 Telegram 自动抽首帧,
-    与原设计「封面不可用时退回 TG 抽帧」一致。
+    首发封面走 thumb=, 落在 v.thumbs；缓存存它的 file_id, 重发时
+    thumb= 带上即可保留封面且不破坏自动播放。不存 v.video_cover
+    （Photo 型）：重发只能经 video_cover= 传，而 video_cover 破坏
+    自动播放（2026-12-24 真机对照）。无 thumbs 返回 None, 重发
+    退回 TG 自动抽首帧。
     """
-    photo = getattr(v, "video_cover", None)
-    if photo and getattr(photo, "file_id", None):
-        return photo.file_id
+    thumbs = getattr(v, "thumbs", None) or []
+    if thumbs and getattr(thumbs[0], "file_id", None):
+        return thumbs[0].file_id
     return None
 
 
@@ -118,7 +118,12 @@ def cache_media_from_rich_message(m: Message) -> list[CacheMedia]:
 def build_cached_media_group(
     media: list[CacheMedia], *, video_cover: bool
 ) -> list[InputMediaPhoto | InputMediaVideo | InputMediaDocument]:
-    """从 CacheMedia 列表构建 Telegram media group。"""
+    """从 CacheMedia 列表构建 Telegram media group。
+
+    video_cover 参数是 /cfg「视频封面」开关（沿用旧参数名免大改
+    调用方）：开时封面经 thumb= 带首发 Thumbnail file_id，永不
+    传 video_cover（破坏自动播放）；关时不带封面。
+    """
     group: list[InputMediaPhoto | InputMediaVideo | InputMediaDocument] = []
     for m in media:
         match m.type:
@@ -130,13 +135,13 @@ def build_cached_media_group(
                     "height": m.height or None,
                     "duration": m.duration or None,
                 }
-                cover = safe_cover_file_id(m.cover_file_id) if video_cover else None
-                if cover:
+                thumb = safe_thumb_file_id(m.cover_file_id) if video_cover else None
+                if thumb:
                     group.append(
                         InputMediaVideo(
                             media=m.file_id,
                             supports_streaming=True,
-                            video_cover=cover,
+                            thumb=thumb,
                             **dims,
                         )
                     )

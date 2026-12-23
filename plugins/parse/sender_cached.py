@@ -17,7 +17,7 @@ from plugins.helpers import (
     plan_caption,
     split_text_chunks,
 )
-from plugins.parse.cache import build_cached_media_group, safe_cover_file_id, split_article_text
+from plugins.parse.cache import build_cached_media_group, safe_thumb_file_id, split_article_text
 from plugins.parse.rich import cached_rich_media_blocks, rich_caption_blocks
 from plugins.parse.sender_core import MessageSender
 from plugins.parse.sender_modes import send_rich_media
@@ -110,19 +110,24 @@ async def send_cached(sender: MessageSender, entry: CacheEntry, url: str, *, cus
 
 
 async def send_cached_single(sender: MessageSender, m: CacheMedia, caption: str, *, video_cover: bool) -> None:
-    """从缓存发送单个媒体。"""
+    """从缓存发送单个媒体。
+
+    video_cover 参数是 /cfg「视频封面」开关（沿用旧参数名）：开时
+    视频封面经 thumb= 带首发 Thumbnail file_id，永不传
+    video_cover（破坏自动播放，2026-12-24 真机对照）。
+    """
     match m.type:
         case CacheMediaType.PHOTO:
             await sender.upload_photo()
             await sender.photo(m.file_id, caption=caption)
         case CacheMediaType.VIDEO:
             await sender.upload_video()
-            # video_cover= 只接受 Photo file_id，历史 Thumbnail 经
-            # safe_cover_file_id 校验，不可用退回 TG 自动抽帧。
+            # 封面走 thumb= 复用首发 Thumbnail file_id；历史 Photo
+            # 型条目经 safe_thumb_file_id 拦下，退回 TG 自动抽帧。
             await sender.streaming_video(
                 m.file_id,
                 caption=caption,
-                video_cover=safe_cover_file_id(m.cover_file_id) if video_cover else None,
+                thumb=safe_thumb_file_id(m.cover_file_id) if video_cover else None,
                 duration=int(m.duration or 0),
                 width=m.width,
                 height=m.height,
