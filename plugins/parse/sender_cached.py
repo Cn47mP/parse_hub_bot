@@ -9,7 +9,7 @@ from pyrogram.types import InputRichMessage
 
 from log import logger
 from plugins.helpers import build_caption_by_str
-from plugins.parse.cache import build_cached_media_group, safe_cover_file_id
+from plugins.parse.cache import build_cached_media_group, safe_cover_file_id, split_article_text
 from plugins.parse.rich import cached_rich_media_blocks, rich_caption_blocks
 from plugins.parse.sender_core import MessageSender
 from plugins.parse.sender_modes import send_rich_media
@@ -22,6 +22,25 @@ logger = logger.bind(name="ParseSender")
 async def send_cached(sender: MessageSender, entry: CacheEntry, url: str, *, custom_content: str = "") -> None:
     """从 file_id 缓存直接发送，跳过解析/下载/转码。"""
     logger.debug(f"缓存发送: media={entry.media}")
+    if entry.article_plain:
+        # 文章配图+文本形态：与首次发送一致——配图 caption 只有标题，
+        # 全文按同一分块补发文本块（批次 B #3）。
+        title = (entry.parse_result.title or "").strip()
+        caption = f"**{title}**" if title and not sender.config.hide_title else ""
+        if entry.media:
+            if len(entry.media) == 1:
+                await send_cached_single(
+                    sender, entry.media[0], caption, video_cover=sender.config.video_cover
+                )
+            else:
+                await send_cached_multi(
+                    sender, entry.media, caption, video_cover=sender.config.video_cover
+                )
+        for chunk in split_article_text(entry.article_text):
+            await sender.text_no_preview(chunk)
+        if not entry.media and not entry.article_text:
+            await sender.text_no_preview(caption or url)
+        return
     caption = build_caption_by_str(
         entry.parse_result.title,
         entry.parse_result.content,

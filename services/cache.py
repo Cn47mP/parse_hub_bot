@@ -132,6 +132,12 @@ class CacheEntry(BaseModel):
     rich: bool = False
     # 来自 ImageParseResult/MultimediaParseResult 的条目, 允许走富文本幻灯片缓存发送
     rich_media: bool = False
+    # 文章配图+文本形态（article_rich_text 关）：parse_result.content 只存
+    # 标题侧信息（空），全文单独存 article_text，缓存命中时配图后补发
+    # 文本块——旧形态把全文塞进 media caption，超 1024 必失败/丢全文
+    # （批次 B #3）。旧条目无此字段 -> False，走旧路径自愈失效。
+    article_plain: bool = False
+    article_text: str = ""
 
 
 class PersistentCache:

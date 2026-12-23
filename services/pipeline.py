@@ -26,6 +26,7 @@ from core import bs, pl_cfg
 from log import logger
 from parsers.fork_xhs import ForkXhsVideoParseResult
 from services import ParseService
+from services.cache import parse_cache
 from services.covers import prefetch_covers
 from services.lanes import Lane, classify_lane, lanes, url_parse_priority
 from services.media import ProcessedMedia, process_media_files, process_slideshow_only
@@ -647,6 +648,10 @@ class ParsePipeline:
             raise
         if download_result is None:
             self._release_backlog()
+            # 下载失败常见原因是媒体签名 URL 过期：失效解析缓存，
+            # 否则队列退避重试仍命中 5 分钟 parse_cache 里的死 URL，
+            # 三次重试全烧在同一条死链上（批次 B #12）。
+            await parse_cache.pop(self._raw_url)
             return None
         logger.debug(f"下载完成: output_dir={download_result.output_dir}")
         total_size = 0
@@ -662,6 +667,12 @@ class ParsePipeline:
                     pass
         if total_size > MAX_DOWNLOAD_TOTAL_BYTES:
             self._release_backlog()
+            # 同链接重下必然还是超限：确定性失败，队列不要自动重试
+            # 白烧带宽/磁盘（批次 B #1 附带）。
+            from services.parser import mark_permanent_failure
+
+            mark_permanent_failure()
+            await parse_cache.pop(self._raw_url)
             shutil.rmtree(download_result.output_dir, ignore_errors=True)
             await self._reporter.report_error(
                 self._t("下载"), ValueError(f"下载内容过大: {total_size / 1024**3:.1f}GB")

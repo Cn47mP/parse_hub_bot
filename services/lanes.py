@@ -87,6 +87,10 @@ class _PriorityGate:
     def in_use(self) -> int:
         return self._in_use
 
+    @property
+    def idle(self) -> bool:
+        return self._in_use == 0 and not self._waiters
+
     async def acquire(self, *, priority: bool = False) -> None:
         if self._in_use < self._limit and not self._waiters:
             self._in_use += 1
@@ -230,8 +234,18 @@ async def send_lock(chat_id: int | None, *, priority: bool = False) -> AsyncIter
     if gate is None:
         gate = _PriorityGate(1)
         _send_gates[key] = gate
-    await gate.acquire(priority=priority)
+    try:
+        await gate.acquire(priority=priority)
+    except BaseException:
+        if gate.idle and _send_gates.get(key) is gate:
+            del _send_gates[key]
+        raise
     try:
         yield
     finally:
         gate.release()
+        # 空闲即摘除：_send_gates 此前按 chat_id 只增不减（批次 B #14）。
+        # release/检查/摘除全程无 await，单线程事件循环内原子；
+        # 名额转交等待者时 in_use 仍为 1、等待者非空，不会误摘。
+        if gate.idle and _send_gates.get(key) is gate:
+            del _send_gates[key]

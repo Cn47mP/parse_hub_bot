@@ -9,7 +9,7 @@ from typing import Any, cast
 import pytest
 
 from plugins.parse.context import ParseRequest
-from plugins.parse.queue import ParseQueue, dedupe_key, message_batch_key, parse_user_key
+from plugins.parse.queue import ParseQueue, dedupe_key, done_key, message_batch_key, parse_user_key
 from repo.settings import ParseMode, SettingsConfig
 
 
@@ -105,7 +105,7 @@ def test_msg8213_tail_skipped_counted_as_done() -> None:
     persist_calls = _no_persist(q)
     msg = FakeMsg(msg_id=8213)
     urls = _urls(14)
-    q._done_urls = {dedupe_key(_req(msg, u)) for u in urls[9:]}  # 尾部 5 条已完成
+    [q._add_done(done_key(_req(msg, u))) for u in urls[9:]]  # 尾部 5 条已完成
     reqs = [_req(msg, u) for u in urls]
 
     enqueued = asyncio.run(q.submit(reqs))
@@ -123,7 +123,7 @@ def test_head_skipped_counted_as_done() -> None:
     _no_persist(q)
     msg = FakeMsg(msg_id=8214)
     urls = _urls(14)
-    q._done_urls = {dedupe_key(_req(msg, u)) for u in urls[:5]}  # 头部 5 条已完成
+    [q._add_done(done_key(_req(msg, u))) for u in urls[:5]]  # 头部 5 条已完成
     reqs = [_req(msg, u) for u in urls]
 
     enqueued = asyncio.run(q.submit(reqs))
@@ -140,7 +140,7 @@ def test_all_skipped_message_settles_once() -> None:
     persist_calls = _no_persist(q)
     msg = FakeMsg(msg_id=8215)
     urls = _urls(3)
-    q._done_urls = {dedupe_key(_req(msg, u)) for u in urls}
+    [q._add_done(done_key(_req(msg, u))) for u in urls]
     reqs = [_req(msg, u) for u in urls]
 
     enqueued = asyncio.run(q.submit(reqs))
@@ -207,7 +207,7 @@ def test_skip_is_per_user() -> None:
     msg_a = FakeMsg(msg_id=8219, user_id=777)
     msg_b = FakeMsg(msg_id=8220, user_id=888)
     url = "https://example.com/0"
-    q._done_urls = {dedupe_key(_req(msg_a, url))}
+    q._add_done(done_key(_req(msg_a, url)))
     reqs = [_req(msg_a, url), _req(msg_b, url)]
 
     enqueued = asyncio.run(q.submit(reqs))
@@ -227,7 +227,7 @@ def test_pause_resume_and_clear_pending() -> None:
     assert q.paused is True
     q.resume()
     assert q.paused is False
-    assert q.clear_pending() == 2
+    assert asyncio.run(q.clear_pending()) == 2
     assert q.pending == 0
     assert q._pending_urls == set()
 
@@ -238,7 +238,7 @@ def test_single_done_link_skipped() -> None:
     _no_persist(q)
     msg = FakeMsg(msg_id=8222)
     url = "https://example.com/0"
-    q._done_urls = {dedupe_key(_req(msg, url))}
+    q._add_done(done_key(_req(msg, url)))
 
     enqueued = asyncio.run(q.submit([_req(msg, url)]))
 
@@ -252,7 +252,7 @@ def test_single_done_link_bypass_cache_not_skipped() -> None:
     _no_persist(q)
     msg = FakeMsg(msg_id=8223)
     url = "https://example.com/0"
-    q._done_urls = {dedupe_key(_req(msg, url, bypass_cache=True))}
+    q._add_done(done_key(_req(msg, url, bypass_cache=True)))
 
     enqueued = asyncio.run(q.submit([_req(msg, url, bypass_cache=True)]))
 
@@ -261,14 +261,13 @@ def test_single_done_link_bypass_cache_not_skipped() -> None:
 
 def test_done_skip_ignores_xsec_token() -> None:
     """小红书每次分享 xsec_token 都不同，同一笔记重新分享也应跳过。"""
-    from plugins.parse.queue import _done_key
 
     q = _queue()
     _no_persist(q)
     msg = FakeMsg(msg_id=8224)
     done_url = "https://www.xiaohongshu.com/explore/abc123?xsec_token=OLD&xsec_source=app_share"
     new_url = "https://www.xiaohongshu.com/explore/abc123?xsec_token=NEW&xsec_source=app_share"
-    q._done_urls = {_done_key(dedupe_key(_req(msg, done_url)))}
+    q._add_done(done_key(_req(msg, done_url)))
 
     enqueued = asyncio.run(q.submit([_req(msg, new_url)]))
 
@@ -299,7 +298,7 @@ def test_queue_notice_all_skipped_kept_for_jxjx() -> None:
     msg = FakeMsg(msg_id=8232)
     notice = FakeMsg(msg_id=8233)
     url = "https://example.com/0"
-    q._done_urls = {dedupe_key(_req(msg, url))}
+    q._add_done(done_key(_req(msg, url)))
 
     assert asyncio.run(q.submit([_req(msg, url)])) == 0
     asyncio.run(q.register_notice(msg, notice))
@@ -314,7 +313,7 @@ def test_queue_partial_skip_keeps_message_and_notice() -> None:
     msg = FakeMsg(msg_id=8234)
     notice = FakeMsg(msg_id=8235)
     urls = _urls(2)
-    q._done_urls = {dedupe_key(_req(msg, urls[0]))}
+    q._add_done(done_key(_req(msg, urls[0])))
     reqs = [_req(msg, u) for u in urls]
 
     assert asyncio.run(q.submit(reqs)) == 1

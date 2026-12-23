@@ -151,6 +151,10 @@ class InlineStatusReporter(_CoalescedReporter, StatusReporter):
         self._worker = None
         self._closed = False
 
+    @property
+    def inline_message_id(self) -> str:
+        return self._mid
+
     async def report(self, text: str) -> None:
         text = format_label(text)
         full = f"{self._caption}\n{text}" if self._caption else text

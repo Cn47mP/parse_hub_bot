@@ -212,7 +212,9 @@ async def process_media_files(
                 result = await processor.process(media_file.path)
             except ValueError as e:
                 if _is_tiny_non_media(Path(media_file.path), e):
-                    # 死链假成功下载的错误响应：永久失败，队列不要 1/5/15min 重试
+                    # 死链假成功下载的错误响应：永久失败，队列不要 1/5/15min 重试。
+                    # 这里在 gather 子任务里标记，靠 parser 的共享 holder
+                    # 回传父任务（bool ContextVar 在子任务 set 不回传）。
                     from services.parser import mark_permanent_failure
 
                     mark_permanent_failure()

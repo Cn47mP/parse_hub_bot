@@ -24,6 +24,7 @@ from plugins.parse.inline import (
     build_cached_inline_results,
     build_inline_results,
 )
+from plugins.parse.parse_flow import cache_key_url
 from plugins.parse.rich import (
     RICH_MEDIA_LIMIT,
     build_rich_media_blocks,
@@ -185,6 +186,46 @@ def _first_result(results: list[InlineQueryResult], config: SettingsConfig) -> I
     return results[0] if results else None
 
 
+async def _guest_cached_answer(
+    responder: _GuestResponder,
+    raw_url: str,
+    lang: str,
+    config: SettingsConfig,
+) -> bool:
+    """持久缓存命中则回复并返回 True；未命中/形态不合返回 False 走解析。
+
+    与主流程同一形态缓存键（批次 B #4）；article_plain（配图+多条
+    文本）与 rich_mode 不符的 rich 条目 guest 单条结果装不下，按未
+    命中处理，不把 markdown 原文/丢全文的形态发出去。
+    """
+    cached = await persistent_cache.get(cache_key_url(raw_url, config))
+    if cached is None or cached.article_plain:
+        return False
+    if cached.rich and not config.rich_mode:
+        return False
+    logger.debug("guest: 缓存命中")
+    if cached.media:
+        caption = build_caption_by_str(
+            cached.parse_result.title,
+            cached.parse_result.content,
+            raw_url,
+            cached.telegraph_url,
+            hide_source=config.hide_source,
+            hide_title=config.hide_title,
+            hide_desc=config.hide_desc,
+        )
+        await responder.answer(
+            _cached_rich_result(cached, raw_url, config),
+            fallback=_text_result(caption),
+        )
+        return True
+    result = _first_result(build_cached_inline_results(cached, raw_url, lang, config), config)
+    if result is None:
+        return False
+    await responder.answer(result)
+    return True
+
+
 async def _guest_parse(
     cli: Client,
     responder: _GuestResponder,
@@ -195,28 +236,7 @@ async def _guest_parse(
 ) -> None:
     raw_url = await ParseService().get_raw_url(query)
 
-    if cached := await persistent_cache.get(raw_url):
-        logger.debug("guest: 缓存命中")
-        if cached.media:
-            caption = build_caption_by_str(
-                cached.parse_result.title,
-                cached.parse_result.content,
-                raw_url,
-                cached.telegraph_url,
-                hide_source=config.hide_source,
-                hide_title=config.hide_title,
-                hide_desc=config.hide_desc,
-            )
-            await responder.answer(
-                _cached_rich_result(cached, raw_url, config),
-                fallback=_text_result(caption),
-            )
-        else:
-            result = _first_result(build_cached_inline_results(cached, raw_url, lang, config), config)
-            if result is None:
-                logger.warning("guest: 无可回复结果")
-            else:
-                await responder.answer(result)
+    if await _guest_cached_answer(responder, raw_url, lang, config):
         return
 
     parse_result = await parse_cache.get(raw_url)
@@ -233,19 +253,34 @@ async def _guest_parse(
         return
 
     fallback = _text_result(build_caption(parse_result, config=config))
-    with ParsePipeline(
-        query,
-        raw_url,
-        _GuestReporter(),
-        parse_result=_limit_media(parse_result),
-        singleflight=False,
-        t=_t,
-    ) as pipeline:
-        pr = await pipeline.run()
-        if pr is not None and pr.processed_list:
-            await responder.answer(await _to_guest_rich(pr, config), fallback=fallback)
-        else:
+    # singleflight 与主流程一致；等到别人结果时先查持久缓存，
+    # 没有可用缓存再自己跑一遍。形态开关按 /cfg 传（批次 B #8）。
+    for singleflight in (True, False):
+        with ParsePipeline(
+            query,
+            raw_url,
+            _GuestReporter(),
+            parse_result=_limit_media(parse_result),
+            singleflight=singleflight,
+            slideshow_keep_music=config.slideshow_keep_music,
+            twitter_live_photo=config.twitter_live_photo,
+            richtext_skip_download=config.article_rich_text,
+            t=_t,
+        ) as pipeline:
+            pr = await pipeline.run()
+            if pr is not None and pr.processed_list:
+                await responder.answer(await _to_guest_rich(pr, config), fallback=fallback)
+                return
+            waited = pipeline.waited
+        if not waited:
             await responder.answer(fallback)
+            return
+        if await _guest_cached_answer(responder, raw_url, lang, config):
+            return
+        refreshed = await parse_cache.get(raw_url)
+        if refreshed is not None:
+            parse_result = refreshed
+    await responder.answer(fallback)
 
 
 def _limit_media(parse_result: AnyParseResult) -> AnyParseResult:

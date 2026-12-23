@@ -12,7 +12,7 @@ import plugins.parse.queue as queue_mod
 from db.base import Base
 from db.models.queue import ParseQueuePending
 from plugins.parse.context import ParseRequest
-from plugins.parse.queue import ParseQueue, dedupe_key
+from plugins.parse.queue import ParseQueue, dedupe_key, done_key
 from repo.settings import ParseMode, SettingsConfig
 
 
@@ -107,7 +107,7 @@ def test_failure_schedules_retry_keeps_row_and_dedupe(monkeypatch: Any) -> None:
         assert retry_req.attempt == 1
         await q._run_one(retry_req)
         assert await _rows(maker) == []  # 成功删行
-        assert dedupe_key(req) in q._done_urls
+        assert done_key(req) in q._done_urls
         assert msg.delete_calls == 1  # 最终成功才结算删消息
 
     asyncio.run(main())
@@ -138,7 +138,7 @@ def test_retry_exhaustion_deletes_row_and_settles_failure(monkeypatch: Any) -> N
         await q._run_one(cur)
         assert await _rows(maker) == []
         assert dedupe_key(req) not in q._pending_urls
-        assert dedupe_key(req) not in q._done_urls
+        assert done_key(req) not in q._done_urls
         assert msg.delete_calls == 0
 
     asyncio.run(main())
@@ -162,7 +162,7 @@ def test_clear_pending_cancels_retry_waiting(monkeypatch: Any) -> None:
         monkeypatch.setattr(handlers, "_handle_parse_request", fail)
         await q._run_one(req)
         assert len(q._retry_waiting) == 1
-        assert q.clear_pending() == 1
+        assert await q.clear_pending() == 1
         await asyncio.sleep(0.05)
         assert await _rows(maker) == []
         assert q.pending == 0

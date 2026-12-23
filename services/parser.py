@@ -178,25 +178,49 @@ def is_permanent_failure(e: BaseException) -> bool:
 # 本任务是否撞过永久性解析失败：解析层抛错后错误细节在 pipeline/
 # handlers 里被吞成 bool，队列层靠这个标记决定要不要自动重试。
 # ContextVar 按任务隔离，并发任务互不串扰；队列层每跑一条先 reset。
-_permanent_failure_seen: ContextVar[bool] = ContextVar("permanent_failure_seen", default=False)
+# 标记本体是共享 holder（set 对象）：wait_for/gather 的子任务复制
+# ContextVar 绑定但共享同一 holder 对象，子任务里 mark 才能回传父
+# 任务——直接 set(bool) 只改子任务的上下文副本，父层永远看不到
+# （≤1KB 死链在 gather 子任务里标记后仍被队列重试，批次 B #1）。
+_failure_flags: ContextVar[set[str] | None] = ContextVar("failure_flags", default=None)
 
 
 def reset_permanent_failure() -> None:
-    _permanent_failure_seen.set(False)
+    _failure_flags.set(set())
+
+
+def _flags() -> set[str]:
+    flags = _failure_flags.get()
+    if flags is None:
+        flags = set()
+        _failure_flags.set(flags)
+    return flags
 
 
 def permanent_failure_seen() -> bool:
-    return _permanent_failure_seen.get()
+    flags = _failure_flags.get()
+    return flags is not None and "permanent" in flags
 
 
 def mark_permanent_failure() -> None:
     """下游（媒体处理等）确认的永久性失败也走同一标记，队列层据此不重试。"""
-    _permanent_failure_seen.set(True)
+    _flags().add("permanent")
+
+
+def mark_no_auto_retry() -> None:
+    """非永久失败但同样不该自动重试（如限速拒绝：重试只会把限速
+    变成延迟队列，且已通知用户稍后手动重试）。"""
+    _flags().add("no_retry")
+
+
+def auto_retry_blocked() -> bool:
+    flags = _failure_flags.get()
+    return flags is not None and bool(flags & {"permanent", "no_retry"})
 
 
 def _note_failure(e: BaseException) -> None:
     if is_permanent_failure(e):
-        _permanent_failure_seen.set(True)
+        mark_permanent_failure()
 
 
 def _is_retryable(e: BaseException) -> bool:

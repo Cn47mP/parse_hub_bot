@@ -67,7 +67,8 @@ def _extract_parse_urls(text: str) -> tuple[list[str], bool]:
     """
     lines = re.sub(r"[^!-~]+|(https?://)", lambda m: f" {m.group(1)}" if m.group(1) else " ", text).split()
     lines = [_canonicalize_short_link(i) for i in lines]
-    platform_urls = list({i for i in lines if ParseService().get_platform_or_none(i)})
+    # dict.fromkeys 保序去重：set 会打乱多链接顺序（批次 B #9）
+    platform_urls = list(dict.fromkeys(i for i in lines if ParseService().get_platform_or_none(i)))
     urls = [u for u in platform_urls if not is_blacklisted_url(u)]
     return urls, bool(platform_urls) and not urls
 
@@ -92,7 +93,7 @@ async def queue_control(cli: Client, msg: Message) -> None:
         parse_queue.resume()
         text = _t("解析队列已恢复")
     elif cmd == "stopqueue":
-        cleared = parse_queue.clear_pending()
+        cleared = await parse_queue.clear_pending()
         text = f"{_t('已清空待处理队列')}: {cleared} {_t('条')}; {_t('进行中的任务不受影响')}"
     else:  # queuestatus
         s = parse_queue.status()
@@ -219,6 +220,11 @@ async def _handle_parse_request(req: ParseRequest) -> bool:
     try:
         return await handle_parse(req)
     except ParseRateLimitExceeded as e:
+        # 限速拒绝直接结算不自动重试：已通知用户稍后手动重试，
+        # 队列再按 1/5/15min 自动重跑等于把限速变延迟队列（批次 B #11）
+        from services.parser import mark_no_auto_retry
+
+        mark_no_auto_retry()
         await report_rate_limit(req, e)
         return False
 

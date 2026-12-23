@@ -12,7 +12,7 @@ import plugins.parse.queue as queue_mod
 from db.base import Base
 from db.models.queue import ParseQueuePending
 from plugins.parse.context import ParseRequest
-from plugins.parse.queue import ParseQueue, dedupe_key
+from plugins.parse.queue import ParseQueue, done_key
 from repo.settings import ParseMode, SettingsConfig
 
 
@@ -106,7 +106,7 @@ def test_clear_pending_deletes_rows(monkeypatch: Any) -> None:
     assert asyncio.run(_pending_urls(maker)) == urls
 
     async def _clear() -> int:
-        cleared = q.clear_pending()
+        cleared = await q.clear_pending()
         await asyncio.sleep(0.05)  # 等 ensure_future 的删行任务跑完
         return cleared
 
@@ -149,7 +149,7 @@ def test_recover_reenqueues_and_filters_done_and_missing(monkeypatch: Any) -> No
     monkeypatch.setattr("plugins.context.get_config_target", lambda m: None)
 
     q2 = _started_queue()
-    q2._done_urls = {dedupe_key(_req(msg, urls[0]))}  # 已成功的残行应被过滤
+    q2._add_done(done_key(_req(msg, urls[0])))  # 已成功的残行应被过滤
     enqueued = asyncio.run(q2.recover(FakeCli()))
 
     assert enqueued == 1
@@ -178,7 +178,7 @@ def test_stopping_interrupted_task_keeps_pending_row(monkeypatch: Any) -> None:
     asyncio.run(q._run_one(req))
     # 行保留：下次启动 recover 能整任务重跑（含 zip 模式）
     assert asyncio.run(_pending_urls(maker)) == [req.url]
-    assert dedupe_key(req) not in q._done_urls
+    assert done_key(req) not in q._done_urls
 
 
 def test_stopping_succeeded_task_records_done(monkeypatch: Any) -> None:
@@ -198,7 +198,7 @@ def test_stopping_succeeded_task_records_done(monkeypatch: Any) -> None:
     q._stopping = True
     asyncio.run(q._run_one(req))
     assert asyncio.run(_pending_urls(maker)) == []
-    assert dedupe_key(req) in q._done_urls
+    assert done_key(req) in q._done_urls
 
 
 def test_cancelled_task_keeps_pending_row(monkeypatch: Any) -> None:

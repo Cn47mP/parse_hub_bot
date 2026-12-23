@@ -4,6 +4,34 @@ from pyrogram.types import InputMediaDocument, InputMediaPhoto, InputMediaVideo,
 from services import CacheMedia, CacheMediaType
 
 
+def split_article_text(text: str, limit: int = 3500) -> list[str]:
+    """文章全文按段落切成 TG 单条消息能装下的块。
+
+    首次发送（parse_flow）与缓存补发（sender_cached）共用同一分块，
+    两种形态的文本块一致。
+    """
+    chunks: list[str] = []
+    current = ""
+    for para in text.split("\n\n"):
+        para = para.strip()
+        if not para:
+            continue
+        while len(para) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(para[:limit])
+            para = para[limit:]
+        if len(current) + len(para) + 2 > limit:
+            chunks.append(current)
+            current = para
+        else:
+            current = f"{current}\n\n{para}" if current else para
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 def is_photo_file_id(file_id: str | None) -> bool:
     """判断 file_id 是否为 Photo 类型。
 

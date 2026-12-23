@@ -7,6 +7,7 @@ handle_parse 本身只剩 thin orchestrator（见 plugins/parse/handlers.py）�
 from __future__ import annotations
 
 import asyncio
+import copy
 import time
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
@@ -22,6 +23,7 @@ from plugins.helpers import (
     filter_rich_markdown_images,
     format_label,
 )
+from plugins.parse.cache import split_article_text
 from plugins.parse.context import GIF_ONLY_SKIP_DOWNLOAD_COUNT_THRESHOLD, ParseOptions, ParseRequest
 from plugins.parse.rich import build_rich_media_blocks, is_rich_media_result, rich_caption_blocks
 from plugins.parse.sender import (
@@ -65,16 +67,26 @@ async def _best_effort_cache_set(key: str, entry: CacheEntry) -> None:
     await _best_effort(persistent_cache.set(key, entry), "persistent_cache.set")
 
 
-def cache_key_url(raw_url: str, req: ParseRequest) -> str:
+def cache_key_url(raw_url: str, req_or_config: object) -> str:
     """持久缓存键：轮播保留音乐与否产物形态不同（视频 vs 原图集），
     必须分开缓存，否则切换 /cfg 开关后重发同一链接拿到旧形态。
-    文章富文本/配图+文本同理。"""
-    config = getattr(req, "config", None)
+    文章富文本/配图+文本、富文本/Telegraph 同理。
+
+    主流程传 ParseRequest、inline/guest 传 SettingsConfig，统一在此
+    解包——此前 inline/guest 用裸 raw_url 查缓存，与主流程形态后缀
+    不一致，推特永不命中、形态跨用户串扰（批次 B #4）。
+    rich_mode 只在开启时加后缀：关是默认态且旧缓存都在裸键下，
+    加了会让全部存量缓存一次性失效；开态条目（rich）单独隔离即可。
+    article_plain 形态与 rich_mode 无关，不叠加 rich 后缀。
+    """
+    config = getattr(req_or_config, "config", req_or_config)
     suffix = ""
     if getattr(config, "slideshow_keep_music", False):
         suffix += "#slideshow_keep_music=1"
     if not getattr(config, "article_rich_text", True):
         suffix += "#article_plain=1"
+    elif getattr(config, "rich_mode", False):
+        suffix += "#rich_mode=1"
     # 推特短视频转实况开关决定产物形态（实况 vs 普通视频），开关两态
     # 分开缓存；带后缀也顺带让功能上线前的推特旧缓存失效。
     if (urlparse(raw_url).hostname or "") in {
@@ -117,6 +129,13 @@ async def try_cached_send(
         logger.warning(f"缓存读取失败, 降级为未命中继续解析: {e}")
         return None
     if cached is None:
+        return None
+    # 形态守卫（旧裸键条目可能串形态）：rich 条目只有 rich_mode 用户能发，
+    # article_plain 条目只有配图模式能发；不匹配按未命中走解析，
+    # 不删条目——别的用户形态对得上还能用。
+    if cached.rich and not getattr(req.config, "rich_mode", False):
+        return None
+    if cached.article_plain and getattr(req.config, "article_rich_text", True):
         return None
     try:
         await send_cached(sender, cached, raw_url, custom_content=req.custom_content)
@@ -184,11 +203,20 @@ async def dispatch_result(
 ) -> bool:
     """Pipeline 出结果后：写解析缓存，按富文本/普通结果分发。"""
     parse_result = result.parse_result
+    # 解析缓存是跨用户共享对象：入缓存的必须是归一化链接的拷贝。
+    # 此前直接 mutate parse_result.raw_url 为本用户带 xsec_token 的
+    # 原链接再存入共享缓存，下一位用户命中后 Source 带的是别人的
+    # token（批次 B #5）；且 parse_result 本身可能就是缓存里的共享
+    # 对象，并发 mutate 还会互相覆盖。
+    cached_obj = copy.copy(result.source_parse_result or parse_result)
+    cached_obj.raw_url = raw_url
+    await _best_effort(parse_cache.set(raw_url, cached_obj), "parse_cache.set")
     # 小红书 Source 链接保留用户原链接（含 xsec_token/短链）：上游会把
     # token 从 raw_url 清掉，点开就是风控页（2026-12-17 用户反馈）。
+    # 只改本请求私有的拷贝，不写回共享对象。
     if getattr(parse_result.platform, "id", None) == "xhs":
+        parse_result = copy.copy(parse_result)
         parse_result.raw_url = req.url
-    await _best_effort(parse_cache.set(raw_url, result.source_parse_result or parse_result), "parse_cache.set")
 
     if isinstance(parse_result, RichTextParseResult):
         async with send_lock(req.chat_id, priority=True):
@@ -295,28 +323,8 @@ async def handle_rich_text(
     return True
 
 
-def _split_article_text(text: str, limit: int = 3500) -> list[str]:
-    """文章全文按段落切成 TG 单条消息能装下的块。"""
-    chunks: list[str] = []
-    current = ""
-    for para in text.split("\n\n"):
-        para = para.strip()
-        if not para:
-            continue
-        while len(para) > limit:
-            if current:
-                chunks.append(current)
-                current = ""
-            chunks.append(para[:limit])
-            para = para[limit:]
-        if len(current) + len(para) + 2 > limit:
-            chunks.append(current)
-            current = para
-        else:
-            current = f"{current}\n\n{para}" if current else para
-    if current:
-        chunks.append(current)
-    return chunks
+# 分块逻辑在 plugins/parse/cache.py 与缓存补发共用；保留旧名供既有引用。
+_split_article_text = split_article_text
 
 
 async def handle_article_plain(
@@ -327,9 +335,17 @@ async def handle_article_plain(
     parse_result: RichTextParseResult,
     raw_url: str,
 ) -> bool:
-    """文章非富文本模式（/cfg 关「文章富文本模式」）：配图相册 + 全文文本。"""
+    """文章非富文本模式（/cfg 关「文章富文本模式」）：配图相册 + 全文文本。
+
+    缓存条目形态标记 article_plain + 全文存 article_text，content 只留
+    空（标题在 title 字段），且等文本块全部发完才写缓存。此前 send_media
+    的条目 content=全文、配图一发完就写缓存：命中时 caption 超 1024
+    必失败回退、短文丢文本块形态、首次文本发送失败后重试命中缓存
+    假成功丢全文（批次 B #3）。
+    """
     title = (parse_result.title or "").strip()
     caption = f"**{title}**" if title and not req.config.hide_title else ""
+    media_cache_entry = None
     if result.processed_list:
         await reporter.report(req.t_("上 传 中..."))
         try:
@@ -340,8 +356,6 @@ async def handle_article_plain(
             logger.exception(e)
             await reporter.report_error(req.t_("上传"), e)
             return False
-        if media_cache_entry:
-            await _best_effort_cache_set(cache_key_url(raw_url, req), media_cache_entry)
     text = (parse_result.content or "").strip()
     if title and text.startswith(title):
         text = text[len(title) :].strip()
@@ -349,6 +363,15 @@ async def handle_article_plain(
         await sender.text_no_preview(chunk)
     if not result.processed_list and not text:
         await sender.text_no_preview(caption or raw_url)
+    # 全部发完才写缓存：文本块失败时不留假成功条目，重试整任务重跑。
+    if media_cache_entry is None:
+        media_cache_entry = CacheEntry(
+            parse_result=CacheParseResult(title=parse_result.title or "", content="")
+        )
+    media_cache_entry.parse_result.content = ""
+    media_cache_entry.article_plain = True
+    media_cache_entry.article_text = text
+    await _best_effort_cache_set(cache_key_url(raw_url, req), media_cache_entry)
     await _best_effort_dismiss(reporter)
     return True
 

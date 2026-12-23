@@ -26,25 +26,13 @@ logger = logger.bind(name="ParseQueue")
 MAX_AUTO_RETRIES = 3
 RETRY_DELAYS: tuple[float, ...] = (60, 300, 900)  # 1min / 5min / 15min
 
-# 去重键：同一链接在不同聊天/模式/绕缓存下是不同任务，不能互相吞。
-DedupeKey = tuple[int, int, str, bool, str]  # (user_id, chat_id, mode, bypass_cache, url)
-
-
-def dedupe_key(req: ParseRequest) -> DedupeKey:
-    return (parse_user_key(req), req.chat_id or 0, str(req.mode), bool(req.bypass_cache), req.url)
-
-
-def _row_dedupe_key(row: ParseQueuePending) -> DedupeKey:
-    return (int(row.user_id), int(row.chat_id), str(row.mode), bool(row.bypass_cache), row.url)
-
-
 # 每次分享都会变的追踪参数：小红书 xsec_token 每次分享都不同，
 # 不去掉的话同一笔记重新分享就认不出已完成、又重复发一遍。
 _VOLATILE_PARAMS = frozenset({"xsec_token", "xsec_source"})
 
 
 def normalize_done_url(url: str) -> str:
-    """已完成判定用的 URL 归一化：只去掉易变追踪参数，其余原样。"""
+    """URL 归一化：只去掉易变追踪参数，其余原样。"""
     if "xsec_" not in url:
         return url
     parts = urlsplit(url)
@@ -52,9 +40,122 @@ def normalize_done_url(url: str) -> str:
     return urlunsplit(parts._replace(query=query))
 
 
-def _done_key(key: DedupeKey) -> DedupeKey:
-    """done 集合专用键（URL 归一化）；pending/DB 行仍用原 URL 键。"""
-    return (*key[:4], normalize_done_url(key[4]))
+# 排队去重键：同一链接在不同聊天/模式/绕缓存/自定义文案下是不同
+# 任务，不能互相吞（自定义文案不同并发时第二个曾被吞并结算删原
+# 消息，批次 B #10）；URL 归一化使同笔记不同 xsec_token 并发只跑
+# 一条。pending DB 行仍存原 URL（恢复时 Source 要保留 token），
+# 删/改行用 _RowKey 按原 URL 匹配。
+DedupeKey = tuple[int, int, str, bool, str, str]
+# (user_id, chat_id, mode, bypass_cache, url_归一化, custom_content)
+# 已完成键：不含 bypass_cache——/jxjx 成功后普通重发必须能命中跳过，
+# 此前 done 键带 bypass=True、普通检查 bypass=False 永不命中而重复
+# 发送（批次 B #2）。含 custom_content 但判定不对称（见 _is_done）：
+# 带文案的请求只认同文案的完成记录（新文案是新产物），不带文案的
+# 认任意完成记录（普通重发跳过语义不变）。
+DoneKey = tuple[int, int, str, str, str]
+# (user_id, chat_id, mode, url_归一化, custom_content)
+# pending 行定位键（原 URL）：删行/改重试计数时精确匹配 DB 行。
+_RowKey = tuple[int, int, str, bool, str, str]
+# (user_id, chat_id, mode, bypass_cache, url_原样, custom_content)
+
+
+def dedupe_key(req: ParseRequest) -> DedupeKey:
+    return (
+        parse_user_key(req),
+        req.chat_id or 0,
+        str(req.mode),
+        bool(req.bypass_cache),
+        normalize_done_url(req.url),
+        req.custom_content or "",
+    )
+
+
+def done_key(req: ParseRequest) -> DoneKey:
+    return (
+        parse_user_key(req),
+        req.chat_id or 0,
+        str(req.mode),
+        normalize_done_url(req.url),
+        req.custom_content or "",
+    )
+
+
+def _row_key(req: ParseRequest) -> _RowKey:
+    return (
+        parse_user_key(req),
+        req.chat_id or 0,
+        str(req.mode),
+        bool(req.bypass_cache),
+        req.url,
+        req.custom_content or "",
+    )
+
+
+def _row_dedupe_key(row: ParseQueuePending) -> DedupeKey:
+    return (
+        int(row.user_id),
+        int(row.chat_id),
+        str(row.mode),
+        bool(row.bypass_cache),
+        normalize_done_url(row.url),
+        row.custom_content or "",
+    )
+
+
+def _row_done_key(row: ParseQueuePending) -> DoneKey:
+    return (
+        int(row.user_id),
+        int(row.chat_id),
+        str(row.mode),
+        normalize_done_url(row.url),
+        row.custom_content or "",
+    )
+
+
+def _row_key_of(row: ParseQueuePending) -> _RowKey:
+    return (
+        int(row.user_id),
+        int(row.chat_id),
+        str(row.mode),
+        bool(row.bypass_cache),
+        row.url,
+        row.custom_content or "",
+    )
+
+
+# 内存状态有界化（批次 B #14）：done 内存集合只留最近 N 条，DB
+# done 表仍在、重启重载最近 N 条；超限淘汰的是最旧记录，极旧链接
+# 在本进程内重发会重新解析一次，不丢数据。消息级 settled/decided/
+# keep 同理 FIFO 淘汰，淘汰后至多迟到提示不删/原消息多删一次尝试。
+DONE_MEMORY_LIMIT = 50_000
+MESSAGE_STATE_LIMIT = 10_000
+
+
+class _BoundedSet[T]:
+    """FIFO 有界集合：超限淘汰最旧元素。"""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._items: dict[T, None] = {}
+
+    def add(self, item: T) -> None:
+        if item in self._items:
+            del self._items[item]
+        self._items[item] = None
+        while len(self._items) > self._limit:
+            del self._items[next(iter(self._items))]
+
+    def discard(self, item: T) -> None:
+        self._items.pop(item, None)
+
+    def clear(self) -> None:
+        self._items.clear()
+
+    def __contains__(self, item: object) -> bool:
+        return item in self._items
+
+    def __len__(self) -> int:
+        return len(self._items)
 
 
 def message_batch_key(msg: object) -> str:
@@ -95,8 +196,12 @@ class ParseQueue:
         self._resume_event.set()
         self._started = False
         self._stopping = False
-        # 断点续跑/排队去重键：(user_id, chat_id, mode, bypass_cache, url)
-        self._done_urls: set[DedupeKey] = set()
+        # 调度器已取走、正卡在 resume 等待的任务（暂停时 /stopqueue
+        # 也要能清掉它，批次 B #6）
+        self._held_req: ParseRequest | None = None
+        # 已完成键（有序，FIFO 有界）+ 不带文案判定的任意完成计数
+        self._done_urls: dict[DoneKey, None] = {}
+        self._done_any_counts: dict[tuple[int, int, str, str], int] = {}
         self._pending_urls: set[DedupeKey] = set()
         self._submit_lock = asyncio.Lock()
         self._batch_active = False
@@ -115,14 +220,14 @@ class ParseQueue:
         # msg_key -> 已确认成功的链接
         self._message_done: dict[str, set[str]] = {}
         # 已就删除做出最终判定的 (msg_key, url)
-        self._message_decided: set[tuple[str, str]] = set()
+        self._message_decided: _BoundedSet[tuple[str, str]] = _BoundedSet(MESSAGE_STATE_LIMIT)
         # msg_key -> 「已加入解析队列」提示消息，批次结算时一并删除
         self._notice_msgs: dict[str, object] = {}
         # 已结算的消息（提示消息可能在结算后才登记，如全跳过/缓存秒完成）
-        self._message_settled: set[str] = set()
+        self._message_settled: _BoundedSet[str] = _BoundedSet(MESSAGE_STATE_LIMIT)
         # 本批有已完成链接被跳过的消息：原消息与队列提示
         # 都保留，用户要靠它们用 /jxjx 强制重解析（2026-12-23 用户指出）
-        self._message_keep: set[str] = set()
+        self._message_keep: _BoundedSet[str] = _BoundedSet(MESSAGE_STATE_LIMIT)
 
     @property
     def worker_count(self) -> int:
@@ -135,7 +240,32 @@ class ParseQueue:
 
     @property
     def pending(self) -> int:
-        return self._queue.qsize() + len(self._running) + len(self._retry_waiting)
+        held = 1 if self._held_req is not None else 0
+        return self._queue.qsize() + len(self._running) + len(self._retry_waiting) + held
+
+    def _is_done(self, key: DoneKey) -> bool:
+        """已完成判定（不对称）：带自定义文案只认同文案完成记录；
+        不带文案认任意文案的完成记录，普通重发一律跳过。"""
+        if key[4]:
+            return key in self._done_urls
+        return self._done_any_counts.get(key[:4], 0) > 0
+
+    def _add_done(self, key: DoneKey) -> None:
+        if key in self._done_urls:
+            del self._done_urls[key]
+        else:
+            prefix = key[:4]
+            self._done_any_counts[prefix] = self._done_any_counts.get(prefix, 0) + 1
+        self._done_urls[key] = None
+        while len(self._done_urls) > DONE_MEMORY_LIMIT:
+            oldest = next(iter(self._done_urls))
+            del self._done_urls[oldest]
+            prefix = oldest[:4]
+            left = self._done_any_counts.get(prefix, 1) - 1
+            if left > 0:
+                self._done_any_counts[prefix] = left
+            else:
+                self._done_any_counts.pop(prefix, None)
 
     async def start(self) -> None:
         """启动 worker 池，并从数据库载入成功完成的 URL。"""
@@ -174,6 +304,7 @@ class ParseQueue:
         )
         self._retry_waiting.clear()
         self._dispatcher = None
+        self._held_req = None
         self._running.clear()
         self._started = False
         self._batch_active = False
@@ -228,7 +359,7 @@ class ParseQueue:
                 self._message_keys.setdefault(key, set()).add(dkey)
                 self._message_seen.add(key)
                 first_req_by_key.setdefault(key, req)
-            if not req.bypass_cache and _done_key(dkey) in self._done_urls:
+            if not req.bypass_cache and self._is_done(done_key(req)):
                 skipped += 1
                 msg_presettled.setdefault(key, []).append(req.url)
                 if key:
@@ -356,6 +487,11 @@ class ParseQueue:
                 self._message_stages.pop(key, None)
         if succeeded:
             self._message_done.setdefault(key, set()).add(req.url)
+        if key in self._message_seen and len(self._message_urls.get(key, ())) > 1:
+            # 多链接消息逐链接落最终结果：进程重启后 recover 据此知道
+            # 同消息其他链接已成功/已失败，不会只恢复剩余链接、成功后
+            # 删原消息丢掉失败链接上下文（批次 B #13）。
+            await self._persist_message_outcome(key, req.url, succeeded=succeeded)
         if key not in self._message_seen:
             # 本队列未登记的消息：保持旧行为，单链接成功即删除。
             if succeeded:
@@ -412,39 +548,45 @@ class ParseQueue:
         self._resume_event.set()
         logger.info("解析队列已恢复")
 
-    def clear_pending(self) -> int:
-        """清空未执行任务，不影响已取出的任务；对应请求从本批总数移除。"""
-        cleared = 0
-        cleared_keys: list[DedupeKey] = []
-        while True:
-            try:
-                req = self._queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            else:
-                key = dedupe_key(req)
-                self._pending_urls.discard(key)
-                cleared_keys.append(key)
+    async def clear_pending(self) -> int:
+        """清空未执行任务（含调度器已取走卡在暂停等待的、退避等待的），
+        不影响正在执行的任务；对应请求从本批总数移除。
+
+        删行在 submit 锁内 await 完成：此前 fire-and-forget 删行与
+        立即重发竞态，新任务的行会被异步删掉（批次 B #6）。清掉的
+        任务逐条按失败结算，stages 归零、队列提示删除、原消息保留。
+        """
+        cleared_reqs: list[ParseRequest] = []
+        async with self._submit_lock:
+            while True:
+                try:
+                    req = self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                self._pending_urls.discard(dedupe_key(req))
                 self._queue.task_done()
-                cleared += 1
-        for key, (task, _req) in list(self._retry_waiting.items()):
-            task.cancel()
-            self._retry_waiting.pop(key, None)
-            self._pending_urls.discard(key)
-            cleared_keys.append(key)
-            cleared += 1
-        if cleared_keys:
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
-                pass  # 无事件循环时跳过删行，残行在恢复时按 done/原消息过滤
-            else:
-                asyncio.ensure_future(self._delete_pending(cleared_keys))
-        if cleared:
-            self._batch_total = max(self._batch_total - cleared, self._batch_processed)
+                cleared_reqs.append(req)
+            if self._held_req is not None:
+                # 调度器醒来后发现 held 已被清走便跳过（见 _dispatch_loop）
+                held, self._held_req = self._held_req, None
+                self._pending_urls.discard(dedupe_key(held))
+                cleared_reqs.append(held)
+            for key, (task, req) in list(self._retry_waiting.items()):
+                task.cancel()
+                self._retry_waiting.pop(key, None)
+                self._pending_urls.discard(key)
+                cleared_reqs.append(req)
+            if cleared_reqs:
+                await self._delete_pending([_row_key(r) for r in cleared_reqs])
+                self._batch_total = max(
+                    self._batch_total - len(cleared_reqs), self._batch_processed
+                )
+        for req in cleared_reqs:
+            await self._settle_message(req, succeeded=False)
+        if cleared_reqs:
             self._finish_batch_if_idle()
-        logger.info(f"已清空待处理队列: {cleared} 条")
-        return cleared
+        logger.info(f"已清空待处理队列: {len(cleared_reqs)} 条")
+        return len(cleared_reqs)
 
     def status(self) -> dict[str, int | bool | dict]:
         # 转码槽位快照（步骤 3）：/queuestatus 可见在跑的转码与排队数。
@@ -492,12 +634,12 @@ class ParseQueue:
         except Exception as e:
             logger.warning(f"待处理任务落库失败(重启后不可恢复): {e}")
 
-    async def _delete_pending(self, keys: list[DedupeKey]) -> None:
+    async def _delete_pending(self, keys: list[_RowKey]) -> None:
         """删除待处理记录（清空队列时用）；失败只留残行，恢复时会被 done 去重过滤。"""
         try:
             async with get_session() as session:
                 async with session.begin():
-                    for user_id, chat_id, mode, bypass_cache, url in keys:
+                    for user_id, chat_id, mode, bypass_cache, url, custom_content in keys:
                         await session.execute(
                             delete(ParseQueuePending).where(
                                 ParseQueuePending.user_id == user_id,
@@ -505,6 +647,7 @@ class ParseQueue:
                                 ParseQueuePending.mode == mode,
                                 ParseQueuePending.bypass_cache == bypass_cache,
                                 ParseQueuePending.url == url,
+                                ParseQueuePending.custom_content == custom_content,
                             )
                         )
         except Exception as e:
@@ -513,10 +656,13 @@ class ParseQueue:
     async def recover(self, cli: object, *, timeout: float = 120) -> int:
         """启动后恢复上次进程未跑完的待处理任务，返回实际重新入队数。
 
-        已成功的残行（崩溃发生在发送成功与删行之间）按 done 集合过滤；
-        原始消息已不存在的任务丢弃并删行。瞬时错误（FloodWait/断线/读
-        config 失败）不删行，留待下次启动重试；逐组隔离，一组坏数据不
-        阻断整批；总超时后剩余组同样保留。
+        已成功的残行（崩溃发生在发送成功与删行之间）按 done 集合过滤
+        （含 bypass 残行：done 键已不带 bypass，/jxjx 成功后崩溃的
+        残行同样过滤，不重复发送）；原始消息已不存在的任务丢弃并删行。
+        瞬时错误（FloodWait/断线/读 config 失败）不删行，留待下次启动
+        重试；逐组隔离，一组坏数据不阻断整批；总超时后剩余组同样保留。
+        next_retry_at 未到期的行按剩余退避延迟入队，重启不打穿退避；
+        get_messages 单组加超时，挂死不卡启动（批次 B #7）。
         """
         try:
             async with get_session() as session:
@@ -530,10 +676,10 @@ class ParseQueue:
         if not rows:
             return 0
 
-        stale = [r for r in rows if _done_key(_row_dedupe_key(r)) in self._done_urls]
-        rows = [r for r in rows if _done_key(_row_dedupe_key(r)) not in self._done_urls]
+        stale = [r for r in rows if self._is_done(_row_done_key(r))]
+        rows = [r for r in rows if not self._is_done(_row_done_key(r))]
         if stale:
-            await self._delete_pending([_row_dedupe_key(r) for r in stale])
+            await self._delete_pending([_row_key_of(r) for r in stale])
         if not rows:
             return 0
 
@@ -546,20 +692,32 @@ class ParseQueue:
         for row in rows:
             by_msg.setdefault((int(row.chat_id), int(row.msg_id)), []).append(row)
 
-        requests: list[ParseRequest] = []
-        dropped: list[DedupeKey] = []
+        # 跨重启批次判定：同消息其他链接的最终结果（成功/失败）先注入，
+        # 剩余链接结算时据此决定删不删原消息（批次 B #13）。必须在
+        # submit 前注入，任务可能入队即跑完结算。
+        await self._inject_message_outcomes([f"{c}:{m}" for c, m in by_msg])
+
+        due: list[ParseRequest] = []
+        delayed: list[tuple[float, ParseRequest]] = []
+        dropped: list[_RowKey] = []
+        now = datetime.now(tz=UTC)
         deadline = asyncio.get_running_loop().time() + timeout
         for (chat_id, msg_id), group in by_msg.items():
-            if asyncio.get_running_loop().time() > deadline:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
                 logger.warning("恢复队列超时, 剩余任务保留待下次启动")
                 break
             try:
                 try:
-                    msg = await cli.get_messages(chat_id, msg_id)  # type: ignore[attr-defined]
+                    msg = await asyncio.wait_for(
+                        cli.get_messages(chat_id, msg_id),  # type: ignore[attr-defined]
+                        timeout=min(30.0, remaining),
+                    )
                 except Exception as e:
-                    # 只有明确「消息不存在」才删行；FloodWait/断线等瞬时错误保留。
+                    # 只有明确「消息不存在」才删行；超时/FloodWait/断线
+                    # 等瞬时错误保留行待下次启动。
                     if type(e).__name__ in ("MessageIdInvalid", "MsgIdInvalid"):
-                        dropped.extend(_row_dedupe_key(r) for r in group)
+                        dropped.extend(_row_key_of(r) for r in group)
                     else:
                         logger.warning(
                             f"恢复队列拉取原消息瞬时失败, 保留 {len(group)} 条待下次启动: "
@@ -567,7 +725,7 @@ class ParseQueue:
                         )
                     continue
                 if msg is None or getattr(msg, "empty", False):
-                    dropped.extend(_row_dedupe_key(r) for r in group)
+                    dropped.extend(_row_key_of(r) for r in group)
                     continue
                 lang = None
                 async with get_session() as session:
@@ -579,20 +737,29 @@ class ParseQueue:
                         mode = ParseMode(row.mode)
                     except ValueError:
                         mode = ParseMode.PREVIEW
-                    requests.append(
-                        ParseRequest(
-                            cli=cli,  # type: ignore[arg-type]
-                            msg=msg,
-                            url=row.url,
-                            mode=mode,
-                            config=config,
-                            t_=t_[lang],
-                            bypass_cache=bool(row.bypass_cache),
-                            delete_share_url_msg=bool(row.delete_share_url_msg),
-                            custom_content=row.custom_content or "",
-                            attempt=int(row.attempts or 0),
-                        )
+                    req = ParseRequest(
+                        cli=cli,  # type: ignore[arg-type]
+                        msg=msg,
+                        url=row.url,
+                        mode=mode,
+                        config=config,
+                        t_=t_[lang],
+                        bypass_cache=bool(row.bypass_cache),
+                        delete_share_url_msg=bool(row.delete_share_url_msg),
+                        custom_content=row.custom_content or "",
+                        attempt=int(row.attempts or 0),
                     )
+                    next_at = row.next_retry_at
+                    if next_at is not None:
+                        if next_at.tzinfo is None:
+                            next_at = next_at.replace(tzinfo=UTC)
+                        wait = (next_at - now).total_seconds()
+                    else:
+                        wait = 0.0
+                    if wait > 0:
+                        delayed.append((wait, req))
+                    else:
+                        due.append(req)
             except Exception as e:
                 # 单组坏数据/瞬时错误不阻断整批恢复，行保留待下次启动。
                 logger.warning(f"恢复队列单组失败, 保留 {len(group)} 条: chat_id={chat_id}, msg_id={msg_id}, error={e}")
@@ -600,11 +767,58 @@ class ParseQueue:
         if dropped:
             await self._delete_pending(dropped)
             logger.warning(f"恢复队列丢弃原消息已不存在的任务 {len(dropped)} 条")
-        if not requests:
-            return 0
-        enqueued = await self.submit(requests)
-        logger.info(f"队列恢复完成: 待处理记录 {len(rows)} 条, 重新入队 {enqueued} 条")
-        return enqueued
+        # 先登记退避行再 submit 到期行：同消息的到期任务可能入队即
+        # 跑完结算，stages 里必须已有退避链接，否则会提前删原消息。
+        adopted = 0
+        for wait, req in delayed:
+            if self._adopt_delayed_retry(wait, req):
+                adopted += 1
+        enqueued = await self.submit(due) if due else 0
+        if adopted:
+            logger.info(f"恢复队列退避未到期, 延迟入队 {adopted} 条")
+        total = enqueued + adopted
+        logger.info(f"队列恢复完成: 待处理记录 {len(rows)} 条, 重新入队 {total} 条")
+        return total
+
+    def _adopt_delayed_retry(self, delay: float, req: ParseRequest) -> bool:
+        """recover 的退避行：登记去重/消息批次/stage 后挂退避任务，
+        到期直接入队（与 _schedule_retry 同形态）。已在队列中则跳过。"""
+        key = dedupe_key(req)
+        if key in self._pending_urls:
+            return False
+        self._pending_urls.add(key)
+        msg_key = message_batch_key(req.msg)
+        if msg_key:
+            self._message_urls.setdefault(msg_key, set()).add(req.url)
+            self._message_keys.setdefault(msg_key, set()).add(key)
+            self._message_seen.add(msg_key)
+            self._register_message_stage(msg_key, req.url)
+        task = asyncio.ensure_future(self._retry_after(delay, req))
+        self._retry_waiting[key] = (task, req)
+        return True
+
+    async def _inject_message_outcomes(self, msg_keys: list[str]) -> None:
+        """把落库的多链接逐链接最终结果注入内存批次状态。"""
+        if not msg_keys:
+            return
+        try:
+            async with get_session() as session:
+                result = await session.execute(
+                    select(
+                        ParseMessageBatchDone.msg_key,
+                        ParseMessageBatchDone.url,
+                        ParseMessageBatchDone.succeeded,
+                    ).where(ParseMessageBatchDone.msg_key.in_(msg_keys))
+                )
+                outcomes = list(result)
+        except Exception as e:
+            logger.warning(f"载入多链接批次结果失败(不影响恢复): {e}")
+            return
+        for msg_key, url, succeeded in outcomes:
+            self._message_seen.add(msg_key)
+            self._message_urls.setdefault(msg_key, set()).add(url)
+            if succeeded:
+                self._message_done.setdefault(msg_key, set()).add(url)
 
     async def _load_done_urls(self) -> None:
         try:
@@ -614,16 +828,23 @@ class ParseQueue:
                         ParseQueueDone.user_id,
                         ParseQueueDone.chat_id,
                         ParseQueueDone.mode,
-                        ParseQueueDone.bypass_cache,
                         ParseQueueDone.url,
+                        ParseQueueDone.custom_content,
                     )
+                    .order_by(ParseQueueDone.finished_at.desc())
+                    .limit(DONE_MEMORY_LIMIT)
                 )
-                self._done_urls = {
-                    (int(uid), int(cid), str(mode), bool(bypass), normalize_done_url(url))
-                    for uid, cid, mode, bypass, url in rows
-                }
+                loaded = list(rows)
+            self._done_urls = {}
+            self._done_any_counts = {}
+            # 查询是新->旧，倒序灌入使 FIFO 淘汰顺序与完成时间一致
+            for uid, cid, mode, url, custom in reversed(loaded):
+                self._add_done(
+                    (int(uid), int(cid), str(mode), normalize_done_url(url), custom or "")
+                )
         except Exception as e:
-            self._done_urls = set()
+            self._done_urls = {}
+            self._done_any_counts = {}
             logger.warning(f"载入已完成 URL 失败, 本次启动不去重: {e}")
         await self._prune_message_batch_done()
 
@@ -649,7 +870,15 @@ class ParseQueue:
                 return
             req = await self._queue.get()
             # 先取后等：pause 后已醒来的调度器也不得开始新解析。
+            # held 登记使暂停期间 /stopqueue 能清掉这条（批次 B #6：
+            # 此前它不在队列里，clear 清不到、resume 后照跑）。
+            self._held_req = req
             await self._resume_event.wait()
+            if self._held_req is not req:
+                # 已被 clear_pending 清走并结算，不要再跑
+                self._queue.task_done()
+                continue
+            self._held_req = None
             if self._stopping:
                 self._queue.task_done()
                 self._queue.put_nowait(req)
@@ -660,7 +889,11 @@ class ParseQueue:
 
     async def _run_one(self, req: ParseRequest) -> None:
         from plugins.parse.handlers import _handle_parse_request  # 延迟导入避免循环依赖
-        from services.parser import permanent_failure_seen, reset_permanent_failure
+        from services.parser import (
+            auto_retry_blocked,
+            permanent_failure_seen,
+            reset_permanent_failure,
+        )
 
         reset_permanent_failure()
 
@@ -690,8 +923,9 @@ class ParseQueue:
             self._pending_urls.discard(dedupe_key(req))
             logger.info(f"停机打断未完成任务, 保留待处理记录待重启恢复: url={req.url}, mode={req.mode}")
             return
-        if not succeeded and permanent_failure_seen():
-            logger.info(f"永久性解析失败, 不自动重试: url={req.url}, mode={req.mode}")
+        if not succeeded and auto_retry_blocked():
+            reason = "永久性解析失败" if permanent_failure_seen() else "限速拒绝"
+            logger.info(f"{reason}, 不自动重试: url={req.url}, mode={req.mode}")
         elif not succeeded and req.attempt < MAX_AUTO_RETRIES:
             # 失败自动重试：pending 行与去重键保留（重发同链接不双发），
             # 消息结算推迟到最终成功/超次；退避后整任务重跑。
@@ -704,6 +938,7 @@ class ParseQueue:
         delay = RETRY_DELAYS[min(req.attempt, len(RETRY_DELAYS) - 1)]
         retry_req = replace(req, attempt=req.attempt + 1)
         key = dedupe_key(req)
+        row_key = _row_key(req)
         next_at = datetime.now(tz=UTC) + timedelta(seconds=delay)
         logger.info(
             f"任务失败, {delay:.0f}s 后自动重试 ({retry_req.attempt}/{MAX_AUTO_RETRIES}): "
@@ -715,11 +950,12 @@ class ParseQueue:
                     await session.execute(
                         update(ParseQueuePending)
                         .where(
-                            ParseQueuePending.user_id == key[0],
-                            ParseQueuePending.chat_id == key[1],
-                            ParseQueuePending.mode == key[2],
-                            ParseQueuePending.bypass_cache == key[3],
-                            ParseQueuePending.url == key[4],
+                            ParseQueuePending.user_id == row_key[0],
+                            ParseQueuePending.chat_id == row_key[1],
+                            ParseQueuePending.mode == row_key[2],
+                            ParseQueuePending.bypass_cache == row_key[3],
+                            ParseQueuePending.url == row_key[4],
+                            ParseQueuePending.custom_content == row_key[5],
                         )
                         .values(attempts=retry_req.attempt, next_retry_at=next_at)
                     )
@@ -736,7 +972,11 @@ class ParseQueue:
             # （clear_pending 已另行删行）。
             raise
         finally:
-            self._retry_waiting.pop(dedupe_key(req), None)
+            # 只摘自己的登记：clear 后同键新任务已登记退避时，旧任务
+            # 的 finally 不能把新登记摘掉（clear_pending 不再可见它）。
+            entry = self._retry_waiting.get(dedupe_key(req))
+            if entry is not None and entry[0] is asyncio.current_task():
+                self._retry_waiting.pop(dedupe_key(req), None)
         if self._stopping:
             return
         # 阶段计数沿用首次登记（结算推迟至今），不重复登记。
@@ -747,6 +987,25 @@ class ParseQueue:
             self._batch_active = False
             logger.info(f"解析批次结束: 本批 {self._batch_total} 条处理完成, 成功 {self._batch_done} 条")
 
+    async def _persist_message_outcome(
+        self, msg_key: str, url: str, *, succeeded: bool
+    ) -> None:
+        """多链接消息单链接最终结果落库，供跨重启批次判定（批次 B #13）。"""
+        try:
+            async with get_session() as session:
+                async with session.begin():
+                    stmt = (
+                        sqlite_insert(ParseMessageBatchDone)
+                        .values(msg_key=msg_key, url=url, succeeded=succeeded)
+                        .on_conflict_do_update(
+                            index_elements=["msg_key", "url"],
+                            set_={"succeeded": succeeded},
+                        )
+                    )
+                    await session.execute(stmt)
+        except Exception as e:
+            logger.warning(f"多链接单链接结果落库失败(不影响解析): msg_key={msg_key}, error={e}")
+
     async def _persist_message_batch(self, msg_key: str, urls: set[str]) -> None:
         """把该消息内已完成链接落库，供跨进程重启后的完成判定。"""
         try:
@@ -755,8 +1014,11 @@ class ParseQueue:
                     for url in urls:
                         stmt = (
                             sqlite_insert(ParseMessageBatchDone)
-                            .values(msg_key=msg_key, url=url)
-                            .on_conflict_do_nothing()
+                            .values(msg_key=msg_key, url=url, succeeded=True)
+                            .on_conflict_do_update(
+                                index_elements=["msg_key", "url"],
+                                set_={"succeeded": True},
+                            )
                         )
                         await session.execute(stmt)
         except Exception as e:
@@ -764,12 +1026,12 @@ class ParseQueue:
 
     async def _record_result(self, req: ParseRequest, *, succeeded: bool) -> None:
         """成功与失败都结束进度；只有成功才写 done 集合并落库。"""
-        user_id, chat_id, mode, bypass_cache, url = dedupe_key(req)
+        user_id, chat_id, mode, bypass_cache, url, custom_content = _row_key(req)
         self._pending_urls.discard(dedupe_key(req))
         self._batch_processed += 1
         if succeeded:
             self._batch_done += 1
-            self._done_urls.add(_done_key(dedupe_key(req)))
+            self._add_done(done_key(req))
         logger.info(
             f"队列进度: 已完成 {self._batch_done} / 总数 {self._batch_total} "
             f"(剩余 {max(self._batch_total - self._batch_processed, 0)}, 待处理 {self.pending})"
@@ -785,6 +1047,7 @@ class ParseQueue:
                             ParseQueuePending.mode == mode,
                             ParseQueuePending.bypass_cache == bypass_cache,
                             ParseQueuePending.url == url,
+                            ParseQueuePending.custom_content == custom_content,
                         )
                     )
                     if succeeded:
@@ -794,8 +1057,8 @@ class ParseQueue:
                                 user_id=user_id,
                                 chat_id=chat_id,
                                 mode=mode,
-                                bypass_cache=bypass_cache,
                                 url=url,
+                                custom_content=custom_content,
                             )
                             .on_conflict_do_nothing()
                         )
