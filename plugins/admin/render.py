@@ -236,12 +236,16 @@ def cookie_status_text(_t: PreLocaleSelector, pid: str) -> str:
 
 
 def build_page(
-    _t: PreLocaleSelector, page: str, notice: str | None = None, selection: Selection | None = None
+    _t: PreLocaleSelector,
+    page: str,
+    notice: str | None = None,
+    selection: Selection | None = None,
+    queue_text: str | None = None,
 ) -> InputRichMessage:
     selection = selection or {}
     match page:
         case "home":
-            return build_home(_t, notice)
+            return build_home(_t, notice, queue_text)
         case "add":
             return build_add_platform(_t)
         case "_":
@@ -249,8 +253,26 @@ def build_page(
     return build_platform(_t, page, notice, selection)
 
 
-def build_home(_t: PreLocaleSelector, notice: str | None = None) -> InputRichMessage:
-    blocks: list[InputRichBlock] = [_heading(f"🌐 {_t('平台配置')}")]
+def build_home(
+    _t: PreLocaleSelector, notice: str | None = None, queue_text: str | None = None
+) -> InputRichMessage:
+    blocks: list[InputRichBlock] = []
+    if queue_text is not None:
+        # 管理员队列控制（2026-12-24 收进面板，替代 g* / /status 指令）
+        blocks.append(_heading(f"📋 {_t('解析队列')}"))
+        blocks.append(InputRichBlockParagraph(text=_r(queue_text)))
+        blocks.append(
+            InputRichBlockButtons(
+                buttons=[
+                    _button(_t("暂停"), cb("qpause")),
+                    _button(_t("恢复"), cb("qresume")),
+                    _button(_t("停止"), cb("qstop"), ButtonStyle.DANGER),
+                    _button(_t("刷新"), cb("qrefresh")),
+                ],
+                align="center",
+            )
+        )
+    blocks.append(_heading(f"🌐 {_t('平台配置')}"))
     blocks.append(_italic(_t("修改后立即生效，无需重启。")))
 
     if pl_cfg.platforms:

@@ -36,6 +36,7 @@ from plugins.admin.render import (
     proxy_mode,
 )
 from plugins.helpers import format_label
+from plugins.parse.queue import parse_queue, queue_status_text
 from services import ParseService, UserService, cookie_health, platform_config_service
 
 PROXY_TEST_URL = "https://cp.cloudflare.com/generate_204"
@@ -120,7 +121,7 @@ async def admin(_: Client, msg: Message) -> None:
     if not msg.from_user:
         return
     _t = await _get_t(msg.from_user.id)
-    await msg.reply_rich(rich_message=build_page(_t, HOME))
+    await msg.reply_rich(rich_message=build_page(_t, HOME, queue_text=queue_status_text(_t)))
 
 
 def _set_proxies(cfg: PlatformsConfig, pid: str, kind: str, urls: list[AnyUrl] | None) -> None:
@@ -150,9 +151,25 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
     _t = await _get_t(cq.from_user.id)
     chat_id = _chat_id(cq.message)
     page = HOME
+    notice = None
 
     try:
         match act:
+            case "qpause":
+                parse_queue.pause()
+                notice = f"⏸️ {_t('全局解析队列已暂停, 进行中的任务不受影响')}"
+            case "qresume":
+                parse_queue.resume()
+                notice = f"▶️ {_t('全局解析队列已恢复')}"
+            case "qstop":
+                cleared, cancelled = await parse_queue.stop_all()
+                notice = (
+                    f"⏹️ {_t('已全局停止解析')}: "
+                    f"{_t('清待处理')} {cleared} {_t('条')}, "
+                    f"{_t('取消进行中')} {cancelled} {_t('条')}"
+                )
+            case "qrefresh":
+                pass
             case "open":
                 page = args[0]
                 if page not in (HOME, ADD_PLATFORM, GLOBAL) and page not in KNOWN_PLATFORM_IDS:
@@ -264,7 +281,16 @@ async def admin_callback(cli: Client, cq: CallbackQuery) -> None:
         await cq.answer(_t("列表已变化，请刷新后重试"), show_alert=True)
         return
 
-    await _edit_panel(cq.message, build_page(_t, page, selection=_selection(chat_id, cq.message.id, page)))
+    await _edit_panel(
+        cq.message,
+        build_page(
+            _t,
+            page,
+            notice,
+            _selection(chat_id, cq.message.id, page),
+            queue_text=queue_status_text(_t) if page == HOME else None,
+        ),
+    )
     await cq.answer()
 
 
@@ -459,7 +485,13 @@ async def _handle_input(cli: Client, msg: Message) -> None:
 
 
 async def _refresh_panel(cli: Client, _t: PreLocaleSelector, pending: PendingInput, notice: str | None) -> None:
-    page = build_page(_t, pending.pid, notice, _selection(pending.panel_chat_id, pending.panel_message_id, pending.pid))
+    page = build_page(
+        _t,
+        pending.pid,
+        notice,
+        _selection(pending.panel_chat_id, pending.panel_message_id, pending.pid),
+        queue_text=queue_status_text(_t) if pending.pid == HOME else None,
+    )
     try:
         await cli.edit_message_text(pending.panel_chat_id, pending.panel_message_id, rich_message=page)
     except MessageNotModified:

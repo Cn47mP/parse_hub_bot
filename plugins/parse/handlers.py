@@ -4,7 +4,7 @@ from dataclasses import replace
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
-from core import admin_filter, allowed_users_filter
+from core import allowed_users_filter
 from db import get_session
 from i18n import t_
 from log import logger
@@ -107,64 +107,6 @@ async def queue_pause_chat(cli: Client, msg: Message) -> None:
     else:
         requeued = parse_queue.resume_chat(chat_id)
         text = f"{_t('本会话解析已恢复')}, {_t('重新入队')} {requeued} {_t('条')}"
-    await msg.reply(format_label(text))
-
-
-@Client.on_message(
-    filters.command(["gpause", "gresume", "gstop", "status"])
-    & admin_filter
-)
-async def queue_control(cli: Client, msg: Message) -> None:
-    """管理员全局队列控制: /gpause /gresume /gstop /status。
-
-    与会话级 /pause /resume /stop 两套并存（2026-12-23 用户决定）：
-    用户管自己会话，管理员管全局。
-    """
-    lang = None
-    if msg.from_user:
-        async with get_session() as session:
-            lang = await UserService(session).get_lang(msg.from_user.id)
-    _t = t_[lang]
-
-    cmd = msg.command[0]
-    if cmd == "gpause":
-        parse_queue.pause()
-        await msg.reply(format_label(_t("全局解析队列已暂停, 进行中的任务不受影响")))
-        return
-    if cmd == "gresume":
-        parse_queue.resume()
-        await msg.reply(format_label(_t("全局解析队列已恢复")))
-        return
-    if cmd == "gstop":
-        cleared, cancelled = await parse_queue.stop_all()
-        text = (
-            f"{_t('已全局停止解析')}: "
-            f"{_t('清待处理')} {cleared} {_t('条')}, "
-            f"{_t('取消进行中')} {cancelled} {_t('条')}"
-        )
-        await msg.reply(format_label(text))
-        return
-
-    s = parse_queue.status()
-    state = _t("运行中") if s["running"] else _t("未启动")
-    if s["paused"]:
-        state = _t("已暂停")
-    tc = s["transcode"]
-    transcode_line = f"\n{_t('转码')}: {tc['active']}/{tc['max_slots']}"
-    if tc["waiting"]:
-        transcode_line += f" ({_t('排队')}: {tc['waiting']})"
-    if tc["jobs"]:
-        names = ", ".join(f"{j['name']}({j['elapsed']:.0f}s)" for j in tc["jobs"])
-        transcode_line += f"\n{names}"
-    ln = s["lanes"]
-    text = (
-        f"{_t('队列状态')}: {state}\n"
-        f"{_t('已完成')}: {s['done']} / {_t('总数')}: {s['total']}\n"
-        f"{_t('剩余')}: {s['pending']}\n"
-        f"{_t('图片道')}: {ln['image_in_use']}/{ln['image_limit']}, "
-        f"{_t('视频道')}: {ln['video_in_use']}/{ln['video_limit']}"
-        f"{transcode_line}"
-    )
     await msg.reply(format_label(text))
 
 

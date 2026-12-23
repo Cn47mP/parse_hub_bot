@@ -19,7 +19,7 @@ from utils.url_safety import host_matches_suffixes, stream_public_get
 
 # 转码槽位与分道队列分开限流：固定 1 槽（§15.12，视频道并发 2、转码 1，
 # 图片道与转码完全独立）。进程内所有 MediaProcessingUnit 共用这一个 limiter，
-# 并设为默认 limiter，/status 的转码状态读的就是它。
+# 并设为默认 limiter，/admin 面板的转码状态读的就是它。
 TRANSCODE_LIMITER = set_default_limiter(TranscodeLimiter(max_slots=1))
 
 # thumb 下载上限（审计第三批 #21）：封面原图再大也用不上，20MB 足够。

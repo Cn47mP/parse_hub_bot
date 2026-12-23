@@ -274,14 +274,16 @@ def test_admin_filter_no_from_user_denied(monkeypatch):
 
 
 def test_queue_control_uses_admin_filter():
-    """结构护栏：queue_control 四个命令走 admin_filter，不走白名单。"""
+    """结构护栏：全局队列控制在 /admin 面板，回调走 admin_filter；
+    parse handlers 不再有全局队列指令。"""
     root = Path(__file__).resolve().parent.parent
-    text = (root / "plugins" / "parse" / "handlers.py").read_text(encoding="utf-8")
-    idx = text.index("async def queue_control")
-    decorator = text[max(0, idx - 500):idx]
+    admin_text = (root / "plugins" / "admin" / "handlers.py").read_text(encoding="utf-8")
+    idx = admin_text.index("async def admin_callback")
+    decorator = admin_text[max(0, idx - 200):idx]
     assert "admin_filter" in decorator
-    assert "allowed_users_filter" not in decorator
-    assert '"pause"' in decorator and '"status"' in decorator
+    parse_text = (root / "plugins" / "parse" / "handlers.py").read_text(encoding="utf-8")
+    for cmd in ('"gpause"', '"gresume"', '"gstop"', '"status"'):
+        assert cmd not in parse_text
 
 
 # ---- 配置解析：缺失/空值 = 未配置白名单 ----

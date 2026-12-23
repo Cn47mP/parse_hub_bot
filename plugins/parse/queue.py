@@ -251,7 +251,7 @@ class ParseQueue:
 
     @property
     def worker_count(self) -> int:
-        # 分道总并发（图片道 + 视频道），/status 展示用。
+        # 分道总并发（图片道 + 视频道），/admin 面板展示用。
         return bs.image_lane_concurrency + bs.video_lane_concurrency
 
     @property
@@ -687,7 +687,7 @@ class ParseQueue:
         return cleared, cancelled
 
     def status(self) -> dict[str, int | bool | dict]:
-        # 转码槽位快照（步骤 3）：/status 可见在跑的转码与排队数。
+        # 转码槽位快照（步骤 3）：/admin 面板可见在跑的转码与排队数。
         # 函数内导入，避免队列模块与媒体处理模块的顶层 import 耦合。
         from services.lanes import lanes
         from utils.media_processing_unit import transcode_status
@@ -1183,3 +1183,27 @@ class ParseQueue:
 
 
 parse_queue = ParseQueue()
+
+
+def queue_status_text(_t) -> str:
+    """队列状态文本（/admin 面板顶部展示，原 /status 指令内容）。"""
+    s = parse_queue.status()
+    state = _t("运行中") if s["running"] else _t("未启动")
+    if s["paused"]:
+        state = _t("已暂停")
+    tc = s["transcode"]
+    transcode_line = f"\n{_t('转码')}: {tc['active']}/{tc['max_slots']}"
+    if tc["waiting"]:
+        transcode_line += f" ({_t('排队')}: {tc['waiting']})"
+    if tc["jobs"]:
+        names = ", ".join(f"{j['name']}({j['elapsed']:.0f}s)" for j in tc["jobs"])
+        transcode_line += f"\n{names}"
+    ln = s["lanes"]
+    return (
+        f"{_t('队列状态')}: {state}\n"
+        f"{_t('已完成')}: {s['done']} / {_t('总数')}: {s['total']}\n"
+        f"{_t('剩余')}: {s['pending']}\n"
+        f"{_t('图片道')}: {ln['image_in_use']}/{ln['image_limit']}, "
+        f"{_t('视频道')}: {ln['video_in_use']}/{ln['video_limit']}"
+        f"{transcode_line}"
+    )
