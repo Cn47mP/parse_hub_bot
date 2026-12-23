@@ -122,7 +122,10 @@ class CacheMedia(BaseModel):
 # v1（2026-12-19）：引入版本字段，此前无版本条目全部失效一次。
 # v2（2026-12-23）：YouTube HDR 下载段未注入开关，HDR 缓存键下
 # 存的是 H.264 SDR 产物；bump 让旧条目失效，重发拿真 HDR。
-CACHE_POLICY_VERSION = 2
+# v3（2026-12-24）：文章小图标/分隔图过滤补齐 Telegraph 与配图
+# 相册路径；bump 让旧文章缓存失效，重发拿过滤后形态（用户确认
+# 全部重跑）。
+CACHE_POLICY_VERSION = 3
 
 
 class CacheEntry(BaseModel):
