@@ -37,6 +37,7 @@ class _CoalescedReporter:
 
     _pending: tuple[str, dict[str, Any]] | None = None
     _worker: asyncio.Task[None] | None = None
+    _error_cleanup_task: asyncio.Task[None] | None = None
     _closed: bool = False
     # 固定后缀（如 HDR 开关提示）：跟随每条状态消息，进度编辑不覆盖
     _status_suffix: str = ""
@@ -133,8 +134,15 @@ class MessageStatusReporter(_CoalescedReporter, StatusReporter):
             )
         except Exception as e:
             logger.warning(f"错误状态消息发送失败（忽略）: {e}")
-        # 错误消息一律保留, 不再定时删除 (keep_error_log 默认 True)
-        return
+        if self._config.keep_error_log:
+            return
+
+        async def fn() -> None:
+            await asyncio.sleep(15)
+            await self.dismiss()
+
+        loop = asyncio.get_running_loop()
+        self._error_cleanup_task = loop.create_task(fn())
 
     async def dismiss(self) -> None:
         await self._flush_stop()
@@ -221,8 +229,19 @@ class InlineStatusReporter(_CoalescedReporter, StatusReporter):
         except Exception as e:
             logger.warning(f"inline 错误状态发送失败（忽略）: {e}")
 
-        # 错误消息一律保留, 不再定时还原 (keep_error_log 默认 True)
-        return
+        if self._user_config.keep_error_log:
+            return
+
+        async def fn() -> None:
+            await asyncio.sleep(15)
+            await self._edit_inline_text(
+                inline_message_id=self._mid,
+                text=self._caption,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+
+        loop = asyncio.get_running_loop()
+        self._error_cleanup_task = loop.create_task(fn())
 
     async def _edit_inline_text(self, **kwargs: Any) -> None:
         try:

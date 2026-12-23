@@ -13,6 +13,7 @@ from pyrogram.types import InputMediaPhoto
 
 import plugins.helpers as helpers
 import plugins.parse.parse_flow as parse_flow
+import plugins.parse.reporters as reporters
 import plugins.parse.sender_core as sender_core
 import plugins.parse.sender_live as sender_live
 import plugins.parse.sender_media as sender_media
@@ -24,7 +25,7 @@ from plugins.helpers import (
     plan_caption,
     split_text_chunks,
 )
-from plugins.parse.reporters import MessageStatusReporter, _error_text
+from plugins.parse.reporters import InlineStatusReporter, MessageStatusReporter, _error_text
 from plugins.parse.rich import (
     build_rich_media_blocks,
     cached_rich_media_blocks,
@@ -545,6 +546,94 @@ def test_reporter_dismiss_and_hide_error_best_effort() -> None:
     # hide_error: dismiss 进度消息，删除抛错也不冒泡
     asyncio.run(reporter.report_error("上传", RuntimeError("boom")))
     assert deleted == [True]
+
+
+def test_keep_error_log_controls_auto_delete(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(reporters.asyncio, "sleep", fake_sleep)
+
+    def make_reporter(keep: bool, deleted: list[bool]) -> MessageStatusReporter:
+        reporter = MessageStatusReporter.__new__(MessageStatusReporter)
+
+        class _Progress:
+            text = ""
+
+            async def delete(self) -> None:
+                deleted.append(True)
+
+        async def fake_edit(text: str, **kwargs: Any) -> None:
+            pass
+
+        reporter._msg = cast(Any, _Progress())
+        reporter._closed = False
+        reporter._worker = None
+        reporter._pending = None
+        reporter._error_cleanup_task = None
+        reporter._config = SettingsConfig(keep_error_log=keep)
+        reporter._t = lambda s: s  # type: ignore[method-assign]
+        reporter._edit_text = fake_edit  # type: ignore[method-assign]
+        return reporter
+
+    async def run() -> None:
+        kept_deleted: list[bool] = []
+        kept = make_reporter(True, kept_deleted)
+        await kept.report_error("上传", RuntimeError("boom"))
+        assert kept._error_cleanup_task is None
+        assert kept_deleted == []
+
+        dropped_deleted: list[bool] = []
+        dropped = make_reporter(False, dropped_deleted)
+        await dropped.report_error("上传", RuntimeError("boom"))
+        assert dropped._error_cleanup_task is not None
+        await dropped._error_cleanup_task
+        assert dropped_deleted == [True]
+
+    asyncio.run(run())
+    assert sleeps == [15]
+
+
+def test_keep_error_log_controls_inline_restore(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_sleep(seconds: float) -> None:
+        assert seconds == 15
+
+    monkeypatch.setattr(reporters.asyncio, "sleep", fake_sleep)
+
+    def make_reporter(keep: bool, edits: list[str]) -> InlineStatusReporter:
+        reporter = InlineStatusReporter.__new__(InlineStatusReporter)
+
+        async def fake_edit_inline(inline_message_id: str, text: str, **kwargs: Any) -> None:
+            edits.append(text)
+
+        reporter._mid = "mid-1"
+        reporter._caption = "原说明"
+        reporter._closed = False
+        reporter._worker = None
+        reporter._pending = None
+        reporter._error_cleanup_task = None
+        reporter._user_config = SettingsConfig(keep_error_log=keep)
+        reporter._t = lambda s: s  # type: ignore[method-assign]
+        reporter._edit_inline_text = fake_edit_inline  # type: ignore[method-assign]
+        return reporter
+
+    async def run() -> None:
+        kept_edits: list[str] = []
+        kept = make_reporter(True, kept_edits)
+        await kept.report_error("上传", RuntimeError("boom"))
+        assert kept._error_cleanup_task is None
+        assert len(kept_edits) == 1 and "boom" in kept_edits[0]
+
+        dropped_edits: list[str] = []
+        dropped = make_reporter(False, dropped_edits)
+        await dropped.report_error("上传", RuntimeError("boom"))
+        assert dropped._error_cleanup_task is not None
+        await dropped._error_cleanup_task
+        assert dropped_edits[-1] == "原说明"
+
+    asyncio.run(run())
 
 
 # --- #10 封面按下标 ------------------------------------------------------------
