@@ -100,8 +100,8 @@ def test_probe_parse_video_fields_and_fps_fallback() -> None:
     "codec,profile,channels,expected",
     [
         ("aac", "LC", 2, True),
-        ("mp3", "", 2, True),
-        ("mp3", "", 1, True),
+        ("mp3", "", 2, False),
+        ("mp3", "", 1, False),
         ("mp3", "", 6, False),
         ("aac", "HE-AAC", 2, False),
         ("opus", "", 2, False),

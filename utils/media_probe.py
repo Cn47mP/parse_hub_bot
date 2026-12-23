@@ -551,13 +551,11 @@ async def _detect_hw_encoder_uncached() -> str | None:
 def audio_can_copy(result: ProbeResult) -> bool:
     """音轨能否 -c:a copy 进自动播放 mp4（不重编码）。
 
-    白名单：AAC-LC ≤2 声道，或 MP3 ≤2 声道（mp4 容器可装 mp3，
-    Telegram 可播）。HE-AAC/HE-AACv2（SBR/PS）在部分客户端上无声
-    或不自动播放，必须重编码成 AAC-LC；多声道同理回退重编码降混。
+    白名单仅 AAC-LC ≤2 声道（自动播放规定 H.264+AAC+faststart，
+    用户 2026-12-23 确认严格执行）。MP3/HE-AAC/多声道/杜比等一律
+    重编码成 AAC-LC 双声道，不赌部分客户端的兼容性。
     AAC profile 探不到（空）时保守重编码，不赌。
     """
     if not (0 < result.audio_channels <= 2):
         return False
-    if result.audio_codec == "mp3":
-        return True
     return result.audio_codec == "aac" and result.audio_profile == "LC"

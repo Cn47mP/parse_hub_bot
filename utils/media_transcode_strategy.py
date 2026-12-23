@@ -35,7 +35,7 @@ def audio_args(has_audio: bool, audio_copy: bool) -> list[str]:
     """按判定生成音频参数：无音轨不加；可 copy 直接 copy；否则统一重编码。"""
     if not has_audio:
         return []
-    # AAC-LC/MP3 立体声直接 copy 不重编码（判定见 media_probe.audio_can_copy，
+    # AAC-LC 立体声直接 copy 不重编码（判定见 media_probe.audio_can_copy，
     # HE-AAC/多声道/Opus 等回退重编码）；省 CPU 且避免音质二次损失
     return ["-c:a", "copy"] if audio_copy else list(AUDIO_REENCODE_ARGS)
 

@@ -232,7 +232,7 @@ async def remux_to_mp4(
 ) -> Path:
     """重封装到 faststart mp4（视频 -c:v copy 零重编码）。
 
-    音频判定复用 audio_can_copy 白名单（AAC-LC/MP3 ≤2 声道 copy，
+    音频判定复用 audio_can_copy 白名单（AAC-LC ≤2 声道 copy，
     其余 Opus/HE-AAC/多声道等统一 -c:a aac -ac 2 -b:a 192k）；
     失败（返回码非 0 或产物为空）抛异常并删产物，不静默产出坏文件。
     占转码槽（批次 D #17）；调用方不在转码槽内，不嵌套。
@@ -293,7 +293,7 @@ async def merge_av_tracks(
 
     给 B 站登录态 DASH 用：playurl 的 DASH 流音视频是分离的（视频轨无声），
     下游转码/发送只认单文件视频，所以这里先合成一个文件再往下走。
-    视频 -c:v copy；音频判定复用 audio_can_copy（AAC-LC/MP3 ≤2 声道
+    视频 -c:v copy；音频判定复用 audio_can_copy（AAC-LC ≤2 声道
     copy，Opus 等统一转 aac -ac 2 -b:a 192k，批次 D #17）。
     map 显式选轨：0:v:0 / 1:a:0。600 秒超时；失败抛异常并删产物。
     占转码槽；调用方（B 站解析）不在转码槽内，不嵌套。
