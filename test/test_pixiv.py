@@ -18,6 +18,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 os.environ.setdefault("BOT_TOKEN", "123456:pixiv-test-token")
@@ -233,6 +234,42 @@ def test_parse_ugoira_no_frames_rejected(monkeypatch):
     _mock_ajax(monkeypatch, _illust_body(illustType=2), ugoira_meta={"originalSrc": "x", "frames": []})
     with pytest.raises(ParseError, match="没有可下载的帧包"):
         asyncio.run(ForkPixivParser().parse(ARTWORK_URL))
+
+
+def test_ugoira_download_zip_streams_response(monkeypatch, tmp_path):
+    # 回归：httpx.Response 不支持 async with，帧包下载曾在读 body 前
+    # 直接 TypeError（生产日志 2026-12-25 ugoira 两轮重试首跳全挂）。
+    # 用真实 httpx 客户端 + MockTransport 跑完整下载路径，含一跳重定向。
+    payload = b"PK\x03\x04" + b"x" * 100
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        if len(calls) == 1:
+            return httpx.Response(302, headers={"location": "https://i.pximg.net/y.zip"})
+        return httpx.Response(200, content=payload, headers={"content-length": str(len(payload))})
+
+    real_client = httpx.AsyncClient
+
+    def fake_client(**kwargs):
+        kwargs.pop("proxy", None)
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(fork_pixiv.httpx, "AsyncClient", fake_client)
+    dest = tmp_path / "ugoira.zip"
+    asyncio.run(
+        PixivUgoiraParseResult._download_zip(
+            "https://i.pximg.net/x.zip",
+            dest,
+            proxy="socks5://127.0.0.1:40000",
+            headers={},
+            callback=None,
+            callback_args=(),
+            callback_kwargs=None,
+        )
+    )
+    assert calls == ["https://i.pximg.net/x.zip", "https://i.pximg.net/y.zip"]
+    assert dest.read_bytes() == payload
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="需要 ffmpeg")

@@ -300,7 +300,10 @@ class PixivUgoiraParseResult(ImageParseResult):
                     break
                 else:
                     raise DownloadError("ugoira 帧包下载失败: 重定向次数过多")
-                async with response:
+                # httpx.Response 不支持 async with（只有 client.stream 的
+                # 上下文管理器），流式响应靠 aclose 关；写成 async with
+                # 会在读 body 前直接 TypeError，ugoira 帧包永远下不下来。
+                try:
                     if response.status_code != 200:
                         raise DownloadError(f"ugoira 帧包下载失败: HTTP {response.status_code}")
                     try:
@@ -320,6 +323,8 @@ class PixivUgoiraParseResult(ImageParseResult):
                                 await callback(
                                     downloaded, total, "bytes", *callback_args, **(callback_kwargs or {})
                                 )
+                finally:
+                    await response.aclose()
         except httpx.HTTPError as e:
             raise DownloadError(f"ugoira 帧包下载失败: {e}") from e
         if not dest.exists() or dest.stat().st_size == 0:
