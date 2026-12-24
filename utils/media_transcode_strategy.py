@@ -17,7 +17,7 @@ test/test_media_transcode.py::test_sw_transcode_tiers / test_hw_transcode_cmd �
   -global_quality 23/26；videotoolbox -q:v 55/45（越大越好）。
 
 命令统一：-nostdin -nostats（不读 stdin、不刷进度到 stderr，
-批次 D #10）；-map 0:v:0 与 -map 0:a:0? 显式选主视频/第一音轨，
+批次 D #10）；-map 0:V:0 与 -map 0:a:0? 显式选主视频/第一音轨，
 与探测层跳过 attached_pic 的判定统一（批次 D #9）；音频重编码
 统一 -c:a aac -ac 2 -b:a 192k（降混成立体声，不让多声道/高码率
 原样进 mp4）。
@@ -74,7 +74,7 @@ def build_sw_transcode_cmd(
         "-i",
         str(file_path),
         "-map",
-        "0:v:0",
+        "0:V:0",
         *(["-map", "0:a:0?"] if has_audio else []),
         "-c:v",
         "libx264",
@@ -115,7 +115,7 @@ def build_hw_transcode_cmd(
         "-i",
         str(file_path),
         "-map",
-        "0:v:0",
+        "0:V:0",
         *(["-map", "0:a:0?"] if has_audio else []),
         "-c:v",
         encoder,

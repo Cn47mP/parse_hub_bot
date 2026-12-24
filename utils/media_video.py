@@ -281,7 +281,7 @@ class VideoProcessor:
         has_audio = bool(probe.audio_codec)
         cmd = [
             FFMPEG, "-nostdin", "-nostats", "-i", str(file_path),
-            "-map", "0:v:0",
+            "-map", "0:V:0",
             *(["-map", "0:a:0?"] if has_audio else []),
             "-vf", f"fps={target_fps},scale=trunc(iw/2)*2:trunc(ih/2)*2",
             "-c:v", "libx264", "-preset", "fast", "-crf", "18",
@@ -324,7 +324,7 @@ class VideoProcessor:
         frames_dir.mkdir(parents=True, exist_ok=False)
         cmd = [
             FFMPEG, "-nostdin", "-nostats", "-i", str(file_path),
-            "-map", "0:v:0",
+            "-map", "0:V:0",
             "-frames:v", str(MAX_SLIDESHOW_FRAMES),
             "-q:v", "1", "-y", str(frames_dir / "%04d.jpg"),
         ]
@@ -580,7 +580,7 @@ class VideoProcessor:
                         "-i",
                         str(file_path),
                         "-map",
-                        "0:v:0",
+                        "0:V:0",
                         "-map",
                         "0:a:0?",
                         *(["-t", f"{seg_dur:.3f}"] if seg_dur is not None else []),

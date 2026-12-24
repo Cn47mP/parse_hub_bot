@@ -191,7 +191,7 @@ def _parse_probe_json(raw: str) -> ProbeResult:
         ) == 1
         if stream.get("codec_type") == "video" and not is_attached_pic and not result.has_video:
             # attached_pic 是封面图不是主视频：跳过，否则纯音频+封面会被判成视频，
-            # -map 0:v:0 也会把封面当视频轨（与命令层 map 判定统一）。
+            # 命令层统一 -map 0:V:0 排除封面轨（审查复核 C5），探测层同口径。
             result.has_video = True
             result.video_codec = str(stream.get("codec_name") or "").lower()
             result.video_profile = str(stream.get("profile") or "")

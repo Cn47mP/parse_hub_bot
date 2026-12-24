@@ -267,7 +267,7 @@ async def remux_to_mp4(
         "-i",
         str(file_path),
         "-map",
-        "0:v:0",
+        "0:V:0",
         *(["-map", "0:a:0?"] if has_audio else []),
         "-c:v",
         "copy",
@@ -307,7 +307,7 @@ async def merge_av_tracks(
     下游转码/发送只认单文件视频，所以这里先合成一个文件再往下走。
     视频 -c:v copy；音频判定复用 audio_can_copy（AAC-LC ≤2 声道
     copy，Opus 等统一转 aac -ac 2 -b:a 192k，批次 D #17）。
-    map 显式选轨：0:v:0 / 1:a:0。600 秒超时；失败抛异常并删产物。
+    map 显式选轨：0:V:0 / 1:a:0。600 秒超时；失败抛异常并删产物。
     占轻量名额（limiter 参数传轻量 limiter），不占转码槽。
     """
     out = reserve_unique_output(output_dir, video_path.stem, "_merged", ".mp4")
@@ -327,7 +327,7 @@ async def merge_av_tracks(
         "-i",
         str(audio_path),
         "-map",
-        "0:v:0",
+        "0:V:0",
         "-map",
         "1:a:0",
         "-c:v",

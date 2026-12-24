@@ -118,7 +118,7 @@ def test_audio_can_copy_whitelist(codec, profile, channels, expected) -> None:
 def test_transcode_cmds_map_nostdin_audio_reencode() -> None:
     sw = build_sw_transcode_cmd(Path("in.mkv"), Path("out.mp4"), 10, 720, True)
     assert "-nostdin" in sw and "-nostats" in sw
-    assert sw[sw.index("-map") + 1] == "0:v:0"
+    assert sw[sw.index("-map") + 1] == "0:V:0"
     assert "0:a:0?" in sw
     assert sw[sw.index("-c:a"):sw.index("-c:a") + 6] == ["-c:a", "aac", "-ac", "2", "-b:a", "192k"]
     hw = build_hw_transcode_cmd(Path("in.mkv"), Path("out.mp4"), 10, 720, "h264_qsv", True,
@@ -126,6 +126,30 @@ def test_transcode_cmds_map_nostdin_audio_reencode() -> None:
     assert "-nostdin" in hw and "-nostats" in hw
     assert hw[hw.index("-c:a") + 1] == "copy"
     assert "-crf" not in hw and "p5" not in hw
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="需要 ffmpeg")
+def test_transcode_skips_attached_pic_cover_track(tmp_path) -> None:
+    # C5: 封面轨在前时 0:v:0 会选静态图，0:V:0 选真视频轨
+    cover = tmp_path / "cover.jpg"
+    Image.new("RGB", (500, 500), "red").save(cover)
+    src = tmp_path / "in.mp4"
+    _ffmpeg(
+        "-i", str(cover),
+        "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=30",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+        "-map", "0:v", "-map", "1:v", "-map", "2:a",
+        "-c:v:0", "mjpeg", "-disposition:v:0", "attached_pic",
+        "-c:v:1", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+        str(src),
+    )
+    out = tmp_path / "out.mp4"
+    subprocess.run(build_sw_transcode_cmd(src, out, 2, 240, True),
+                   check=True, capture_output=True, timeout=120)
+    result = asyncio.run(probe.probe_file(out))
+    assert result.has_video
+    assert (result.video_width, result.video_height) == (320, 240)
+    assert result.duration > 1
 
 
 def test_encoder_trial_uses_real_quality_args(monkeypatch) -> None:

@@ -306,7 +306,7 @@ class ImageProcessor:
                 [
                     FFMPEG, "-nostdin", "-nostats", "-v", "error",
                     "-i", str(file_path),
-                    "-map", "0:v:0",
+                    "-map", "0:V:0",
                     "-frames:v", "1",
                     *scale_args,
                     "-q:v", "1",
