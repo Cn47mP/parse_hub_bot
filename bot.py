@@ -163,8 +163,6 @@ class Bot(Client):
 
             # 启动时清空缓存：旧 file_id 缓存会导致同链接直接发旧产物，
             # 绕过新代码的转码/过滤逻辑。清空后首次请求必重新解析。
-            # （2026-12-19 曾改为策略版本失效、启动不清全表，用户
-            # 2026-12-25 不认可，恢复启动清全表；版本号保留作第二道。）
             cleared_db = await persistent_cache.clear_all()
             await parse_cache.clear()
             logger.info(f"启动时清空缓存: persistent={cleared_db} 条, parse_cache 已清空")

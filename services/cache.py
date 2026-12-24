@@ -117,20 +117,7 @@ class CacheMedia(BaseModel):
     duration: float = 0
 
 
-# 缓存策略版本：旧版本条目读时失效删除。启动清全表已于
-# 2026-12-25 按用户要求恢复，版本号只作第二道防线。
-# v1（2026-12-19）：引入版本字段，此前无版本条目全部失效一次。
-# v2（2026-12-23）：YouTube HDR 下载段未注入开关，HDR 缓存键下
-# 存的是 H.264 SDR 产物；bump 让旧条目失效，重发拿真 HDR。
-# v3（2026-12-24）：文章小图标/分隔图过滤补齐 Telegraph 与配图
-# 相册路径；bump 让旧文章缓存失效，重发拿过滤后形态（用户确认
-# 全部重跑）。
-CACHE_POLICY_VERSION = 3
-
-
 class CacheEntry(BaseModel):
-    # 旧条目无此字段 -> 0，与当前版本不一致即失效
-    version: int = 0
     parse_result: CacheParseResult
     media: list[CacheMedia] | None = None
     telegraph_url: str | None = None
@@ -186,13 +173,6 @@ class PersistentCache:
                 await repo.remove(cache)
                 return None
 
-            if entry.version != CACHE_POLICY_VERSION:
-                self.logger.debug(
-                    f"缓存版本过期, 已删除: key={url}, version={entry.version} != {CACHE_POLICY_VERSION}"
-                )
-                await repo.remove(cache)
-                return None
-
             await repo.touch(cache, self._now())
             self.logger.debug(f"缓存命中: key={url}")
             return entry
@@ -201,7 +181,6 @@ class PersistentCache:
         if self._disable:
             return
 
-        entry.version = CACHE_POLICY_VERSION
         key = self._make_key(url)
         now = self._now()
         async with get_session() as session:

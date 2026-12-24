@@ -15,7 +15,7 @@ from parsers.fork_xhs import (
     raw_image_url,
     slideshow_urls_from_note,
 )
-from services.cache import CACHE_POLICY_VERSION, CacheEntry, CacheParseResult, PersistentCache, TTLCache
+from services.cache import CacheEntry, CacheParseResult, PersistentCache, TTLCache
 from services.image_download import download_images_parallel
 from services.pipeline import ParsePipeline
 from utils.retry import retry_async
@@ -224,7 +224,7 @@ def test_ttl_cache_expiry_and_pop():
     asyncio.run(_run())
 
 
-def test_persistent_cache_roundtrip_and_version(tmp_path: Path, monkeypatch):
+def test_persistent_cache_roundtrip(tmp_path: Path, monkeypatch):
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     import services.cache as cache_mod
@@ -249,20 +249,7 @@ def test_persistent_cache_roundtrip_and_version(tmp_path: Path, monkeypatch):
         entry = CacheEntry(parse_result=CacheParseResult(title="t"))
         await cache.set("https://example.com/x", entry)
         got = await cache.get("https://example.com/x")
-        assert got is not None and got.version == CACHE_POLICY_VERSION and got.parse_result.title == "t"
-        # 旧版本条目读时失效
-        entry.version = CACHE_POLICY_VERSION - 1
-        from repo.cache import CacheRepo
-
-        async with maker() as session:
-            await CacheRepo(session).upsert(
-                key=PersistentCache._make_key("https://example.com/y"),
-                url="https://example.com/y",
-                entry_json=entry.model_dump(mode="json"),
-                accessed_at=PersistentCache._now(),
-            )
-            await session.commit()
-        assert await cache.get("https://example.com/y") is None
+        assert got is not None and got.parse_result.title == "t"
         await cache.remove("https://example.com/x")
         assert await cache.get("https://example.com/x") is None
         await engine.dispose()

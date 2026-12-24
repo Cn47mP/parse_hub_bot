@@ -1,4 +1,4 @@
-# 审计第二批（性能）：解析/下载限流、图集并行、B站并行、缓存版本、AAC copy。
+# 审计第二批（性能）：解析/下载限流、图集并行、B站并行、AAC copy。
 
 import asyncio
 from pathlib import Path
@@ -10,7 +10,6 @@ import pytest
 from parsehub.types import DownloadResult, ImageFile
 
 from parsers.fork_bilibili import _download_range_file, _try_dash_select
-from services.cache import CACHE_POLICY_VERSION, CacheEntry, CacheParseResult, PersistentCache
 from services.lanes import DOWNLOAD_CONCURRENCY, PARSE_CONCURRENCY, lanes
 from services.media import process_media_files
 from utils.media_probe import ProbeResult, audio_can_copy
@@ -160,18 +159,6 @@ def test_dash_probe_parallel() -> None:
     pair = asyncio.run(_try_dash_select(FakeBili(), "https://x", 1, "s", "", ""))  # type: ignore[arg-type]
     assert pair is not None
     assert peak > 1
-
-
-def test_cache_entry_version_invalidation() -> None:
-    # 旧条目无 version 字段 -> 0，与当前版本不一致
-    old = CacheEntry.model_validate({"parse_result": {"title": "t", "content": "c"}})
-    assert old.version == 0
-    assert old.version != CACHE_POLICY_VERSION
-    # set 时盖当前版本（不连 DB，只验证盖章逻辑的字段赋值路径）
-    entry = CacheEntry(parse_result=CacheParseResult(title="t"))
-    entry.version = CACHE_POLICY_VERSION
-    assert CacheEntry.model_validate(entry.model_dump(mode="json")).version == CACHE_POLICY_VERSION
-    assert PersistentCache._make_key("https://x")  # key 逻辑不变
 
 
 @pytest.mark.parametrize(
