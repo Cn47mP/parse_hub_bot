@@ -37,7 +37,7 @@ from services.parser import (
 )
 from utils.doh_ipv6 import _is_real_ipv6, _parse_doh_answer, pinned_url
 from utils.ph import Telegraph
-from utils.url_safety import is_public_http_url, safe_media_ext, sanitize_ext
+from utils.url_safety import is_public_http_url, safe_media_ext, sanitize_ext, sanitize_ref_urls
 
 # --- #1/#8/#16 微博 -------------------------------------------------------
 
@@ -359,6 +359,28 @@ def test_ext_and_ssrf_table() -> None:
         "https://v3-web.douyinvod.com/a.mp4?sign=x",
     ):
         assert is_public_http_url(url), url
+
+
+def test_sanitize_ref_urls_filters_backup_and_thumb() -> None:
+    # E1: 备用/封面坏只降级，主 URL 坏且无合规备用才硬拦截
+    ref = ImageRef(
+        url="https://cdn.example.com/a.jpg",
+        thumb_url="http://127.0.0.1/cover.jpg",
+        backup_urls=["http://10.0.0.1/b.jpg", "https://cdn2.example.com/b.jpg"],
+    )
+    assert sanitize_ref_urls(ref) is True
+    assert ref.thumb_url is None
+    assert ref.backup_urls == ["https://cdn2.example.com/b.jpg"]
+
+    promoted = ImageRef(
+        url="http://192.168.1.1/a.jpg",
+        backup_urls=["https://cdn.example.com/a.jpg"],
+    )
+    assert sanitize_ref_urls(promoted) is True
+    assert promoted.url == "https://cdn.example.com/a.jpg"
+
+    dead = ImageRef(url="http://192.168.1.1/a.jpg", backup_urls=["http://10.0.0.1/b.jpg"])
+    assert sanitize_ref_urls(dead) is False
 
 
 def test_image_ref_backup_field() -> None:

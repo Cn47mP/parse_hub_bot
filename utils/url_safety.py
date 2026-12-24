@@ -54,6 +54,38 @@ def is_public_http_url(url: object) -> bool:
     )
 
 
+def sanitize_ref_urls(ref: Any) -> bool:
+    """过滤式 SSRF 清洗单个媒体 ref（审查复核 E1）。
+
+    主 URL（url/video_url/dash_audio_url）不合规时先看对应备用列表，
+    有合规备用就提升为该主 URL；无可救才返回 False 由调用方硬拦截。
+    备用列表只保留合规项；封面不合规只丢封面，不拖死媒体本体。
+    """
+    for primary_attr, backup_attr in (
+        ("url", "backup_urls"),
+        ("video_url", "backup_urls"),
+        ("dash_audio_url", "dash_audio_backup_urls"),
+    ):
+        primary = getattr(ref, primary_attr, None)
+        if not primary:
+            continue
+        backups = list(getattr(ref, backup_attr, None) or [])
+        safe_backups = [u for u in backups if is_public_http_url(str(u))]
+        if is_public_http_url(str(primary)):
+            if hasattr(ref, backup_attr):
+                setattr(ref, backup_attr, safe_backups)
+            continue
+        if not safe_backups:
+            return False
+        setattr(ref, primary_attr, safe_backups[0])
+        if hasattr(ref, backup_attr):
+            setattr(ref, backup_attr, safe_backups[1:])
+    thumb = getattr(ref, "thumb_url", None)
+    if thumb and not is_public_http_url(str(thumb)):
+        ref.thumb_url = None
+    return True
+
+
 def assert_public_http_url(url: object) -> str:
     if not is_public_http_url(url):
         host = ""
