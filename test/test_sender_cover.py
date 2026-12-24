@@ -307,3 +307,30 @@ def test_send_cached_single_cover_disabled(thumb_fid: str) -> None:
 
     assert msg.calls[0]["thumb"] is None
     assert msg.calls[0]["video_cover"] is None
+
+
+def test_fetch_missing_covers_retries_only_missing(monkeypatch, tmp_path: Path) -> None:
+    # C15: 预下载缺失的封面现下回退，已有的不重下
+    from parsehub.types import VideoRef
+
+    import services.covers as covers
+
+    fetched: list[str] = []
+
+    async def fake_fetch(url: str, out: Path, *, aspect=None, client=None) -> str:
+        fetched.append(url)
+        return str(out)
+
+    monkeypatch.setattr(covers, "fetch_thumb", fake_fetch)
+    refs = [
+        VideoRef(url="https://cdn.example.com/1.mp4", thumb_url="https://cdn.example.com/1.jpg"),
+        VideoRef(url="https://cdn.example.com/2.mp4", thumb_url="https://cdn.example.com/2.jpg"),
+        VideoRef(url="https://cdn.example.com/3.mp4"),
+    ]
+    result = asyncio.run(
+        covers.fetch_missing_covers(refs, [], {0: "/tmp/existing.jpg"}, tmp_path)
+    )
+    assert result[0] == "/tmp/existing.jpg"
+    assert result[1].endswith("_cover_1.jpg")
+    assert 2 not in result
+    assert fetched == ["https://cdn.example.com/2.jpg"]

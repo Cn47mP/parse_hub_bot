@@ -27,6 +27,9 @@ async def prefetch_covers(
     media_refs: Sequence[AnyMediaRef],
     processed_list: Sequence[ProcessedMedia],
     tmpdir: Path,
+    *,
+    deadline: float = COVER_TOTAL_DEADLINE,
+    only_indices: set[int] | None = None,
 ) -> dict[int, str]:
     """把视频封面 URL 预下载为本地 JPEG 再上传。
 
@@ -50,6 +53,8 @@ async def prefetch_covers(
     """
     jobs: list[tuple[int, str, float | None]] = []
     for idx, ref in enumerate(media_refs):
+        if only_indices is not None and idx not in only_indices:
+            continue
         url = getattr(ref, "thumb_url", None)
         if not url:
             continue
@@ -76,7 +81,7 @@ async def prefetch_covers(
                 return await fetch_thumb(url, tmpdir / f"_cover_{idx}.jpg", aspect=aspect, client=shared)
 
         tasks = [asyncio.create_task(fetch_one(idx, url, aspect)) for idx, url, aspect in jobs]
-        done, pending = await asyncio.wait(tasks, timeout=COVER_TOTAL_DEADLINE)
+        done, pending = await asyncio.wait(tasks, timeout=deadline)
         for task in pending:
             task.cancel()
         if pending:
@@ -118,3 +123,31 @@ async def recrop_cover(cover_path: str, width: int, height: int) -> str:
     out = Path(cover_path).with_name(f"{Path(cover_path).stem}_r{width}x{height}.jpg")
     result = await asyncio.to_thread(make_thumb, cover_path, out, aspect=aspect)
     return result or cover_path
+
+
+async def fetch_missing_covers(
+    media_refs: Sequence[AnyMediaRef],
+    processed_list: Sequence[ProcessedMedia],
+    cover_map: dict[int, str] | None,
+    tmpdir: Path,
+) -> dict[int, str]:
+    """预下载缺失的封面发送构建时现下回退（审查复核 C15）。
+
+    预下载并发 4+30 秒截止，多分P慢 CDN 会大面积丢封面且此前
+    不再现下（上游是发送时现下）。回退再给一轮短截止并行现下，
+    仍失败才交 TG 抽帧；已预下载好的不重下。
+    """
+    covers = dict(cover_map or {})
+    missing = {
+        idx
+        for idx, ref in enumerate(media_refs)
+        if idx not in covers and getattr(ref, "thumb_url", None)
+    }
+    if not missing:
+        return covers
+    covers.update(
+        await prefetch_covers(
+            media_refs, processed_list, tmpdir, deadline=10.0, only_indices=missing
+        )
+    )
+    return covers

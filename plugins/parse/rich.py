@@ -131,7 +131,8 @@ async def build_rich_media_blocks(
                         thumb = pr.prepared_covers.get(idx)
                         if thumb:
                             thumb = await recrop_cover(thumb, width, height)
-                    elif video_cover and pr.output_dir is not None:
+                    if video_cover and not thumb and pr.output_dir is not None:
+                        # 预下载缺失现下回退（C15），与普通发送路径一致
                         thumb_path = pr.output_dir / f"_thumb_{thumb_index}.jpg"
                         thumb_index += 1
                         if media_ref.thumb_url:

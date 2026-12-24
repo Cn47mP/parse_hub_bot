@@ -43,7 +43,7 @@ from plugins.parse.sender_core import MessageSender, PathType, is_flood_or_forbi
 from plugins.parse.sender_cover import _prefetch_covers
 from plugins.parse.sender_live import build_live_photo_items, send_as_live_photos
 from services import CacheEntry, CacheMedia, CacheMediaType, CacheParseResult
-from services.covers import recrop_cover
+from services.covers import fetch_missing_covers, recrop_cover
 from services.media import ProcessedMedia, fetch_thumb, resolve_media_info_async
 from utils.helpers import PartialSendError, to_list
 
@@ -121,7 +121,11 @@ async def send_media(
                     else {}
                 )
             photos_videos, animations = await build_input_media(
-                media_refs, processed_list, video_cover=sender.config.video_cover, cover_map=covers
+                media_refs,
+                processed_list,
+                video_cover=sender.config.video_cover,
+                cover_map=covers,
+                cover_dir=Path(_cover_dir),
             )
             all_count = len(photos_videos) + len(animations)
             logger.debug(f"媒体分类完成: animations={len(animations)}, photos_videos={len(photos_videos)}")
@@ -159,6 +163,7 @@ async def build_input_media(
     *,
     video_cover: bool,
     cover_map: dict[int, str] | None = None,
+    cover_dir: Path | None = None,
 ) -> tuple[list[InputMediaPhoto | InputMediaVideo | InputMediaDocument], list[InputMediaAnimation]]:
     """根据处理结果和媒体引用构建 Telegram InputMedia 列表。
 
@@ -169,6 +174,9 @@ async def build_input_media(
     """
     photos_videos: list[InputMediaPhoto | InputMediaVideo | InputMediaDocument] = []
     animations: list[InputMediaAnimation] = []
+    if video_cover and cover_dir is not None:
+        # 预下载失败/超时的封面现下回退（C15），不直接丢给 TG 抽帧
+        cover_map = await fetch_missing_covers(media_refs, processed_list, cover_map, cover_dir)
 
     for idx, (_media_ref, processed) in enumerate(zip(media_refs, processed_list, strict=False)):
         file_paths = processed.output_paths or [processed.source.path]
