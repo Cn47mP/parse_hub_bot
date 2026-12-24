@@ -1,5 +1,6 @@
 import asyncio
 import html
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -10,7 +11,7 @@ from pyrogram.types import LinkPreviewOptions, Message
 
 from core import bs
 from db import get_session
-from log import logger
+from log import logger, redact_text
 from plugins.context import get_config_target
 from plugins.helpers import format_label
 from plugins.parse.sender import MessageSender
@@ -80,10 +81,14 @@ class _CoalescedReporter:
         raise NotImplementedError
 
 
+_LOCAL_PATH_RE = re.compile(r"(?<![\w.:])/(?:home|opt|tmp|var|root|usr|etc|mnt|data)(?:/[^\s'\"<>]+)+")
+
+
 def _error_text(stage_label: str, error: Exception) -> str:
-    """错误文本：转义后进代码块并截断，避免反引号/超 4096 使
-    编辑本身失败、掩盖原错误（批次 C #8）。"""
-    detail = html.escape(str(error)).replace("`", "&#96;")
+    """错误文本：脱敏后转义进代码块并截断，避免反引号/超 4096 使
+    编辑本身失败、掩盖原错误（批次 C #8）；本地路径与签名 URL/cookie
+    不发给用户（审查复核 C23，zip 打包失败曾把含本地路径的异常直发）。"""
+    detail = html.escape(_LOCAL_PATH_RE.sub("<path>", redact_text(str(error)))).replace("`", "&#96;")
     text = f"{stage_label} \n```\n{detail}```"
     if len(text) > 4000:
         text = text[:3990] + "…```"

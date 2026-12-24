@@ -172,3 +172,16 @@ def test_send_raw_slideshow_frames_as_doc_group(monkeypatch, tmp_path):
     assert ok is True
     assert len(groups) == 1 and [d.media for d in groups[0]] == [str(f) for f in frames]
     assert groups[0][0].caption == "CAP"
+
+
+def test_error_text_hides_local_path_and_signed_url() -> None:
+    # C23: zip 打包失败等用户可见错误不带本地路径/签名参数
+    from plugins.parse.reporters import _error_text
+
+    text = _error_text(
+        "打包错误:",
+        RuntimeError("不是有效目录: /opt/parse_hub_bot/data/tmp/abc https://cdn.example.com/v?sign=SECRET"),
+    )
+    assert "/opt/parse_hub_bot" not in text
+    assert "SECRET" not in text
+    assert "&lt;path&gt;" in text
