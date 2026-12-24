@@ -35,9 +35,11 @@ from services.parser import (
 
 class FakeMsg:
     def __init__(self, *, chat_id: int = 1001, msg_id: int = 9001, user_id: int = 777) -> None:
-        self.chat = SimpleNamespace(id=chat_id)
+        self.chat = SimpleNamespace(id=chat_id, type="private", is_forum=False)
         self.id = msg_id
         self.from_user = SimpleNamespace(id=user_id)
+        self.message_thread_id = None
+        self.reply_to_message_id = None
         self.empty = False
         self.delete_calls = 0
 
@@ -228,25 +230,55 @@ def test_jxjx_success_then_plain_resend_skipped(monkeypatch: Any) -> None:
     asyncio.run(main())
 
 
-def test_recover_filters_bypass_residual_row(monkeypatch: Any) -> None:
+def test_recover_keeps_bypass_reset_row(monkeypatch: Any) -> None:
+    # A1 重置语义：/jxjx 提交即清 done，重启 recover 不得按已完成
+    # 筛掉未执行的重置任务（旧行为静默丢失）。成功后崩溃的残行
+    # 重启重跑一次（at-least-once），同样保留。
     maker = _install_db(monkeypatch)
     q = _started_queue()
     msg = FakeMsg()
     url = "https://example.com/residual"
 
     async def main() -> None:
-        # /jxjx 已成功但崩溃在删行前：done 在、bypass 残行在
         assert await q.submit([_req(msg, url, bypass_cache=True)]) == 1
-        q._add_done(done_key(_req(msg, url)))
 
         class FakeCli:
             async def get_messages(self, chat_id: int, msg_id: int) -> Any:
                 return msg
 
         q2 = _started_queue()
-        q2._add_done(done_key(_req(msg, url)))
-        assert await q2.recover(FakeCli()) == 0
-        assert await _pending_rows(maker) == []
+        q2._add_done(done_key(_req(msg, url)))  # 旧版本遗留 done
+        assert await q2.recover(FakeCli()) == 1
+        assert len(await _pending_rows(maker)) == 1
+        assert not q2._is_done(done_key(_req(msg, url)))
+
+    asyncio.run(main())
+
+
+def test_jxjx_submit_clears_done_and_plain_resend_dedupes(monkeypatch: Any) -> None:
+    # A1: /jxjx 提交清已完成（内存+DB）；排队期普通重发算重复；
+    # 重置失败后普通重发不跳过、可再解析。
+    _install_db(monkeypatch)
+    q = _started_queue()
+    msg = FakeMsg()
+    url = "https://example.com/reset"
+
+    async def main() -> None:
+        assert await q.submit([_req(msg, url)]) == 1
+        q._queue.get_nowait()
+        await q._record_result(_req(msg, url), succeeded=True)
+        assert q._is_done(done_key(_req(msg, url)))
+        # 普通重发跳过
+        assert await q.submit([_req(FakeMsg(msg_id=9101), url)]) == 0
+        # /jxjx 入队并清 done
+        assert await q.submit([_req(FakeMsg(msg_id=9102), url, bypass_cache=True)]) == 1
+        assert not q._is_done(done_key(_req(msg, url)))
+        # 排队期普通重发算重复，不产生第二个任务
+        assert await q.submit([_req(FakeMsg(msg_id=9103), url)]) == 0
+        # 重置失败结算后普通重发可再解析
+        q._queue.get_nowait()
+        await q._record_result(_req(msg, url, bypass_cache=True), succeeded=False)
+        assert await q.submit([_req(FakeMsg(msg_id=9104), url)]) == 1
 
     asyncio.run(main())
 

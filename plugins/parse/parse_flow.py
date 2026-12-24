@@ -81,6 +81,14 @@ async def _best_effort_dismiss(reporter: MessageStatusReporter) -> None:
     await _best_effort(reporter.dismiss(), "dismiss")
 
 
+async def reset_cache_for_bypass(raw_url: str, req: ParseRequest) -> None:
+    """/jxjx 重置的缓存半边（审查复核 A1）：执行时删对应形态的持久
+    缓存条目并失效内存解析缓存，成功后由正常路径写入新缓存。失败
+    保持无缓存，普通重发重新解析而不是命中作废的旧产物。"""
+    await _best_effort(persistent_cache.remove(cache_key_url(raw_url, req)), "persistent_cache.remove")
+    await _best_effort(parse_cache.pop(raw_url), "parse_cache.pop")
+
+
 async def _best_effort_cache_set(key: str, entry: CacheEntry) -> None:
     await _best_effort(persistent_cache.set(key, entry), "persistent_cache.set")
 

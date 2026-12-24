@@ -290,6 +290,40 @@ class ParseQueue:
             else:
                 self._done_any_counts.pop(prefix, None)
 
+    def _remove_done_prefix(self, prefix: tuple[int, int, str, str]) -> None:
+        """清掉某链接全部文案变体的已完成记录（内存）。"""
+        for key in [k for k in self._done_urls if k[:4] == prefix]:
+            del self._done_urls[key]
+        self._done_any_counts.pop(prefix, None)
+
+    async def _clear_done_for_reset(self, req: ParseRequest) -> None:
+        """/jxjx 重置：提交即清已完成记录（内存+DB），算没完成。
+
+        用户 2026-12-25 定：/jxjx 是重置不是绕过。清全部文案变体，
+        否则旧文案记录会让失败后的普通重发仍被跳过。DB 按归一化
+        URL 匹配（行里存原 URL，xsec_token 等易变参数不影响）。
+        """
+        prefix = done_key(req)[:4]
+        self._remove_done_prefix(prefix)
+        user_id, chat_id, mode, norm_url = prefix
+        try:
+            async with get_session() as session:
+                async with session.begin():
+                    rows = await session.execute(
+                        select(ParseQueueDone.id, ParseQueueDone.url).where(
+                            ParseQueueDone.user_id == user_id,
+                            ParseQueueDone.chat_id == chat_id,
+                            ParseQueueDone.mode == mode,
+                        )
+                    )
+                    ids = [i for i, url in rows if normalize_done_url(url) == norm_url]
+                    if ids:
+                        await session.execute(
+                            delete(ParseQueueDone).where(ParseQueueDone.id.in_(ids))
+                        )
+        except Exception as e:
+            logger.warning(f"/jxjx 清已完成记录落库失败(内存已清): url={req.url}, error={e}")
+
     async def start(self) -> None:
         """启动 worker 池，并从数据库载入成功完成的 URL。"""
         if self._started:
@@ -391,7 +425,10 @@ class ParseQueue:
                     self._message_keep.add(key)
                 continue
             # 队列内去重: 同一用户的同一 URL 已在待处理队列中(无论单条还是批量)一律不再入队。
-            if dkey in self._pending_urls:
+            # /jxjx 重置任务排队期间普通重发同一链接算重复（重置已在路上），
+            # 反之普通任务在跑时 /jxjx 也算重复，不产生第二个任务。
+            alt_dkey = (dkey[0], dkey[1], dkey[2], not dkey[3], dkey[4], dkey[5])
+            if dkey in self._pending_urls or alt_dkey in self._pending_urls:
                 # 排队中重复不保留：原任务本来就会送达，不需要 /jxjx
                 skipped_dup += 1
                 msg_presettled.setdefault(key, []).append(req.url)
@@ -411,6 +448,11 @@ class ParseQueue:
         for key, urls in msg_presettled.items():
             if key:
                 self._message_done.setdefault(key, set()).update(urls)
+        # /jxjx 重置：入队前清已完成记录（内存+DB）。先清后落 pending 行，
+        # 重启 recover 不会再按已完成把未执行的重置任务筛掉（A1）。
+        for req in enqueued_reqs:
+            if req.bypass_cache:
+                await self._clear_done_for_reset(req)
         # 先落库再入队：任务被调度器取走前待处理行已存在，快速失败/清队列
         # 不会再出现「删行在前、插行在后」的任务复活；崩溃也不丢已告知入队的任务。
         await self._persist_pending(enqueued_reqs)
@@ -754,9 +796,10 @@ class ParseQueue:
     async def recover(self, cli: object, *, timeout: float = 120) -> int:
         """启动后恢复上次进程未跑完的待处理任务，返回实际重新入队数。
 
-        已成功的残行（崩溃发生在发送成功与删行之间）按 done 集合过滤
-        （含 bypass 残行：done 键已不带 bypass，/jxjx 成功后崩溃的
-        残行同样过滤，不重复发送）；原始消息已不存在的任务丢弃并删行。
+        已成功的普通残行（崩溃发生在发送成功与删行之间）按 done 集合
+        过滤；bypass 行是 /jxjx 重置任务（提交时已清 done），永不按
+        已完成筛掉，成功后崩溃的残行重启会重跑一次（at-least-once）。
+        原始消息已不存在的任务丢弃并删行。
         瞬时错误（FloodWait/断线/读 config 失败）不删行，留待下次启动
         重试；逐组隔离，一组坏数据不阻断整批；总超时后剩余组同样保留。
         next_retry_at 未到期的行按剩余退避延迟入队，重启不打穿退避；
@@ -774,8 +817,13 @@ class ParseQueue:
         if not rows:
             return 0
 
-        stale = [r for r in rows if self._is_done(_row_done_key(r))]
-        rows = [r for r in rows if not self._is_done(_row_done_key(r))]
+        # bypass 行是 /jxjx 重置任务：提交时已清 done，永不按已完成筛掉。
+        # 旧版本遗留行 done 还在的，这里补清（内存；DB 由 submit 再清）。
+        for r in rows:
+            if r.bypass_cache:
+                self._remove_done_prefix(_row_done_key(r)[:4])
+        stale = [r for r in rows if not r.bypass_cache and self._is_done(_row_done_key(r))]
+        rows = [r for r in rows if r.bypass_cache or not self._is_done(_row_done_key(r))]
         if stale:
             await self._delete_pending([_row_key_of(r) for r in stale])
         if not rows:
@@ -869,6 +917,8 @@ class ParseQueue:
         # 跑完结算，stages 里必须已有退避链接，否则会提前删原消息。
         adopted = 0
         for wait, req in delayed:
+            if req.bypass_cache:
+                await self._clear_done_for_reset(req)
             if self._adopt_delayed_retry(wait, req):
                 adopted += 1
         enqueued = await self.submit(due) if due else 0

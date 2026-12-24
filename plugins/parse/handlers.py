@@ -20,6 +20,7 @@ from plugins.parse.context import ParseOptions, ParseRequest
 from plugins.parse.parse_flow import (
     dispatch_result,
     report_rate_limit,
+    reset_cache_for_bypass,
     resolve_raw_url,
     run_pipeline,
     try_cached_send,
@@ -235,7 +236,7 @@ async def handle_parse(req: ParseRequest) -> bool:
     options = ParseOptions.from_mode(req.mode, bypass_cache=req.bypass_cache)
     logger.info(f"收到解析请求: url={req.url}, chat_id={req.chat_id}, msg_id={req.msg.id}, mode={req.mode}")
     if req.bypass_cache:
-        logger.debug("bypass_cache=True 绕过缓存")
+        logger.debug("bypass_cache=True /jxjx 重置重解析")
 
     reporter = MessageStatusReporter(
         req.cli, req.msg, t=req.t_, config=req.config, on_forbidden=disable_progress_on_report_forbidden
@@ -245,6 +246,8 @@ async def handle_parse(req: ParseRequest) -> bool:
     raw_url = await resolve_raw_url(req, reporter)
     if raw_url is None:
         return False
+    if req.bypass_cache and options.use_caching:
+        await reset_cache_for_bypass(raw_url, req)
 
     if options.use_caching:
         # 发送保序：同一聊天串行发送，作品之间不穿插（§15.12）。
