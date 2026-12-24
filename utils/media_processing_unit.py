@@ -287,7 +287,8 @@ class MediaProcessingUnit:
         cmd = build_sw_transcode_cmd(file_path, out, duration, height, has_audio)
         self.logger(
             f"SW 转码策略: preset={cmd[cmd.index('-preset') + 1]}, "
-            f"crf={cmd[cmd.index('-crf') + 1]}, scale={'720p' if '-vf' in cmd else 'original'}"
+            f"crf={cmd[cmd.index('-crf') + 1]}, "
+            f"scale={'720p' if 'scale=-2:720' in cmd[cmd.index('-vf') + 1] else 'original'}"
         )
         return cmd
 

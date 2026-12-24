@@ -461,11 +461,15 @@ class VideoProcessor:
             # 截断占位保留路径预留，软件转码覆写同一路径。
             out.write_bytes(b"")
 
-        self.logger(f"h264 转码: {file_path.name} -> {out.name}, duration={duration:.0f}s, encoder=SW:libx264")
+        self.logger(
+            f"h264 转码: {file_path.name} -> {out.name}, duration={duration:.0f}s, "
+            f"src={probe.video_width}x{probe.video_height}@{probe.video_fps:g}fps, encoder=SW:libx264"
+        )
         cmd = build_sw_transcode_cmd(file_path, out, duration, height, has_audio, audio_copy=audio_copy)
         self.logger(
             f"SW 转码策略: preset={cmd[cmd.index('-preset') + 1]}, "
-            f"crf={cmd[cmd.index('-crf') + 1]}, scale={'720p' if '-vf' in cmd else 'original'}"
+            f"crf={cmd[cmd.index('-crf') + 1]}, "
+            f"scale={'720p' if 'scale=-2:720' in cmd[cmd.index('-vf') + 1] else 'original'}"
         )
         ok = await run_transcode(
             cmd, duration, logger=self.logger,
