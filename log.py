@@ -2,6 +2,7 @@ import inspect
 import logging
 import re
 import sys
+import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -64,8 +65,19 @@ def redact_text(text: str) -> str:
 
 
 def _redact_record(record: Any) -> None:
-    """loguru patcher：所有日志消息统一脱敏（URL/Cookie 头/凭据键值）。"""
+    """loguru patcher：消息与异常文本统一脱敏（URL/Cookie 头/凭据键值）。
+
+    loguru 的 exception 占位符直接渲染 traceback，末行异常信息里的签名
+    URL/cookie 不经 message 脱敏（审查复核 A4）。这里先把异常格式化成
+    文本、脱敏后放进 extra，formatter 改用 extra 里的 exception_text。
+    """
     record["message"] = redact_text(record["message"])
+    exc = record.get("exception")
+    if exc is not None and exc.type is not None:
+        text = "".join(traceback.format_exception(exc.type, exc.value, exc.traceback))
+        record["extra"]["exception_text"] = redact_text(text)
+    else:
+        record["extra"]["exception_text"] = ""
 
 
 def formatter(record: Any) -> str:
@@ -78,7 +90,7 @@ def formatter(record: Any) -> str:
             "<level>{level: <8}</level> | "
             "<cyan>{name}:{function}:{line}</cyan> | "
             "<level>[{extra[name]}][{extra[req_id]}] {message}</level>\n"
-            "{exception}"
+            "{extra[exception_text]}"
         )
     else:
         return (
@@ -86,7 +98,7 @@ def formatter(record: Any) -> str:
             "<level>{level: <8}</level> | "
             "<cyan>{name}:{function}:{line}</cyan> | "
             "<level>[{extra[name]}] {message}</level>\n"
-            "{exception}"
+            "{extra[exception_text]}"
         )
 
 

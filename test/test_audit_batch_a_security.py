@@ -20,7 +20,7 @@ import plugins.settings.handlers as cfg_handlers
 from core.config import SUPPORTED_LANGUAGES, BotSettings, WatchdogSettings
 from core.platform_config import PlatformConfigError, PlatformsConfig
 from i18n import LANG_MAP
-from log import redact_text, redact_url
+from log import formatter, logger, redact_text, redact_url
 from parsers.fork_bilibili import ForkBiliAPI
 from parsers.fork_xhs import ForkXhsParser
 from parsers.hub import ForkParseHub, host_allowed
@@ -229,6 +229,23 @@ def test_redact_text_cookie_header_and_kv() -> None:
     redacted = redact_text(text)
     for secret in ("abc123", "xyz", "deadbeef", "u:p@"):
         assert secret not in redacted
+
+
+def test_exception_traceback_redacted_in_log_output() -> None:
+    # A4: traceback 末行异常信息里的签名 URL/cookie 不能明文进日志
+    lines: list[str] = []
+    sink_id = logger.add(lines.append, format=formatter, level="ERROR")
+    try:
+        try:
+            raise RuntimeError("GET https://cdn.example.com/v.mp4?sign=SECRET1 Cookie: SESSDATA=SECRET2")
+        except RuntimeError:
+            logger.exception("下载失败")
+    finally:
+        logger.remove(sink_id)
+    out = "".join(lines)
+    assert "RuntimeError" in out
+    assert "SECRET1" not in out
+    assert "SECRET2" not in out
 
 
 def test_mask_secret_short_values_fully_masked() -> None:
