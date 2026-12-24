@@ -378,6 +378,8 @@ def is_permanent_failure(e: BaseException) -> bool:
         return True
     if isinstance(e, (FallbackError, DownloadFallbackError)):
         return bool(e.attempts) and all(is_permanent_failure(a.error) for a in e.attempts)
+    if getattr(e, "permanent_failure", False):
+        return True
     if isinstance(e, ContentUnavailableError):
         return True
     if isinstance(e, DownloadError) and e.status_code in (404, 410):

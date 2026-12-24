@@ -35,6 +35,7 @@ from services.covers import prefetch_covers
 from services.lanes import Lane, classify_lane, lanes, url_parse_priority
 from services.media import ProcessedMedia, is_tiny_non_media, process_media_files, process_slideshow_only
 from services.media import progress as fmt_progress
+from utils.download_guard import MAX_DOWNLOAD_TOTAL_BYTES, DownloadTooLargeError
 from utils.helpers import to_list
 from utils.media_probe import probe_file
 from utils.media_video import is_hdr_video
@@ -62,10 +63,7 @@ PARSE_STEP_TIMEOUT = 300.0
 MEDIA_STEP_TIMEOUT = 4 * 3600.0
 # singleflight 等待上限：owner 异常挂死时等待者不无限等。
 SINGLEFLIGHT_WAIT_TIMEOUT = 1800.0
-# 主下载总量上限：上游下载器无大小限制，异常作品能把磁盘填满
-# 连环失败（审计第三批 #21）。单文件 TG 上限 2GB、视频可分割，
-# 总量给 8GB 余量。
-MAX_DOWNLOAD_TOTAL_BYTES = 8 * 1024**3
+# 主下载总量上限见 utils.download_guard（唯一定义，C7）。
 # 下载无进展看门狗：CDN TCP 连上不回 HTTP 时单次下载能挂约 2 分钟、
 # 重试 2 次共 6 分钟，下载名额全被挂死任务占住、队列塞死而机器
 # 空转（2026-12-19 抖音 zjcdn 实测）。60 秒无任何进展（进度回调 /
@@ -90,13 +88,6 @@ DOWNLOAD_RATE_NEAR_COMPLETE_MAX_SECONDS = 180.0
 
 class DownloadStallError(Exception):
     """下载长时间无进展（连接挂死），可重试。"""
-
-
-class DownloadTooLargeError(ValueError):
-    """下载总量超上限：确定性失败，不步内重试、队列不自动重试。"""
-
-    non_retryable = True
-    permanent_failure = True
 
 
 # 后台收尾任务强引用（取消竞态下清理转后台时防 GC）
@@ -233,14 +224,15 @@ async def run_with_stall_watchdog[T](
                     # 换文件/重试重置：旧文件的 near-complete 豁免不带过来
                     last_cb_generation = progress_cb.progress_generation
                     near_complete_since = None
-            # 8GB 熔断：按实际分配占用，不等下载完成
-            if current[2] > max_total_bytes:
+            # 总量熔断：max(逻辑, 分配) 与下载后校验同口径（C7），
+            # 预分配稀疏文件逻辑大小即最终大小，不等下载完成
+            if max(current[1], current[2]) > max_total_bytes:
                 await _cancel_and_reap(task)
                 from services.parser import mark_permanent_failure
 
                 mark_permanent_failure()
                 raise DownloadTooLargeError(
-                    f"下载内容过大: staging 占用 {current[2] / 1024**3:.1f}GB 超过上限"
+                    f"下载内容过大: staging 总量 {max(current[1], current[2]) / 1024**3:.1f}GB 超过上限"
                 )
             if now - last_progress_at >= stall_timeout:
                 await _cancel_and_reap(task)

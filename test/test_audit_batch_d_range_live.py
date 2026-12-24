@@ -267,8 +267,13 @@ def test_download_range_max_total_rejected_before_creating_dest(
     fake = _BlobClient(b"x" * 1000)
     _patch_client(monkeypatch, fake)
     dest = tmp_path / "sub" / "v.m4s"
-    with pytest.raises(DownloadError, match="总量超限"):
+    from services.parser import is_permanent_failure
+    from utils.download_guard import DownloadTooLargeError
+
+    with pytest.raises(DownloadTooLargeError, match="总量超限") as exc_info:
         asyncio.run(_download_range_file("https://x/v.m4s", dest, chunk_size=100, max_total=999))
+    # C7: 确定性超限标永久，队列不自动重试
+    assert is_permanent_failure(exc_info.value)
     assert not dest.exists()
     assert not dest.parent.exists()  # 建 dest/目录/预分配/任务前就拒绝
     assert len(fake.calls) == 1  # 只 probe 了一次

@@ -70,6 +70,7 @@ from parsehub.utils.downloader import download as _download_file
 from parsehub.utils.helpers import UA
 
 from log import logger, redact_text
+from utils.download_guard import MAX_DOWNLOAD_TOTAL_BYTES, DownloadTooLargeError
 from utils.helpers import gather_cancel_others, to_list
 from utils.media_transcode_runner import merge_av_tracks
 
@@ -120,9 +121,8 @@ _BILI_REFERER = "https://www.bilibili.com"
 _DASH_RANGE_CHUNK = 4 * 1024 * 1024
 _DASH_RANGE_RETRIES = 3
 _DASH_RANGE_CONCURRENCY = 4
-# 单文件总量上限：与 pipeline 单任务下载总量上限（8GB）衔接，
-# probe 出的 total 超限在建文件/预分配/建任务前就拒绝（批次 D #2）。
-_RANGE_MAX_TOTAL_BYTES = 8 * 1024**3
+# 单文件总量上限与 pipeline 共用唯一定义（utils.download_guard，C7）。
+_RANGE_MAX_TOTAL_BYTES = MAX_DOWNLOAD_TOTAL_BYTES
 
 
 class _RetryableFetch(Exception):
@@ -340,7 +340,8 @@ async def _download_range_file(
         if not total or total <= 0:
             raise DownloadError(f"DASH 流大小探测失败: host={urlparse(url).hostname}")
         if total > max_total:
-            raise DownloadError(
+            # 确定性超限标永久，队列不自动重试白烧（C7）
+            raise DownloadTooLargeError(
                 f"Range 下载总量超限: probe 总量 {total} 字节 > 上限 {max_total} 字节"
             )
         dest.parent.mkdir(parents=True, exist_ok=True)
