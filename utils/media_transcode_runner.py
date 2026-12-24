@@ -13,11 +13,10 @@
 - 进度可见性：limiter.status() 快照（槽位占用、排队数、在跑任务的文件名/
   源时长/已跑秒数）+ 开始/排队/完成日志；/admin 面板经 ParseQueue.status()
   一并返回（见 plugins/parse/queue.py）。
-- remux/merge/split/拆帧同样占转码槽（批次 D #17）：它们是 -c copy
-  快操作，但大文件 copy 也吃 IO/CPU，不限流会与转码抢资源。
-  调用方核实：remux/merge/split/frames 都不在已占转码槽的上下文里
-  调用（ensure_h264/_pad_fps 的槽在 run_transcode 内、返回即释放），
-  不会嵌套死锁。
+- remux/merge/split/拆帧走单独的轻量名额（默认 2），不占转码槽：
+  它们是 -c copy 快操作，大文件 copy 也吃 IO/CPU 需要限流，但塞进
+  转码槽会让轻活排在整串转码后面（2026-12-24 实测等 26 分钟，
+  批次 D #17 的占槽做法已改掉）。轻量名额与转码槽互不嵌套。
 
 executor 可注入：测试用假执行器代替真实 ffmpeg，不跑真实长转码。
 """
@@ -37,6 +36,10 @@ from utils.media_transcode_strategy import AUDIO_REENCODE_ARGS
 
 # 默认转码槽位数：与生产一致（services/media.py 固定 1 槽）。
 DEFAULT_TRANSCODE_SLOTS = 1
+
+# 轻量名额数：remux/merge/split/拆帧等 -c copy 操作的并发上限，
+# 与转码槽分开，轻活不排在转码后面。
+DEFAULT_LIGHT_SLOTS = 2
 
 # 单次转码超时绝对上限（秒）：再长的视频也不许占死转码槽超过 3 小时。
 TRANSCODE_TIMEOUT_CAP = 3 * 3600
@@ -162,6 +165,7 @@ class TranscodeLimiter:
 
 
 _default_limiter: TranscodeLimiter | None = None
+_default_light_limiter: TranscodeLimiter | None = None
 
 
 def get_default_limiter(max_slots: int = DEFAULT_TRANSCODE_SLOTS) -> TranscodeLimiter:
@@ -170,6 +174,14 @@ def get_default_limiter(max_slots: int = DEFAULT_TRANSCODE_SLOTS) -> TranscodeLi
     if _default_limiter is None:
         _default_limiter = TranscodeLimiter(max_slots)
     return _default_limiter
+
+
+def get_default_light_limiter(max_slots: int = DEFAULT_LIGHT_SLOTS) -> TranscodeLimiter:
+    """进程内默认共享轻量名额；首次创建时用给定的名额数，之后忽略该参数。"""
+    global _default_light_limiter
+    if _default_light_limiter is None:
+        _default_light_limiter = TranscodeLimiter(max_slots)
+    return _default_light_limiter
 
 
 def set_default_limiter(limiter: TranscodeLimiter) -> TranscodeLimiter:
@@ -235,7 +247,7 @@ async def remux_to_mp4(
     音频判定复用 audio_can_copy 白名单（AAC-LC ≤2 声道 copy，
     其余 Opus/HE-AAC/多声道等统一 -c:a aac -ac 2 -b:a 192k）；
     失败（返回码非 0 或产物为空）抛异常并删产物，不静默产出坏文件。
-    占转码槽（批次 D #17）；调用方不在转码槽内，不嵌套。
+    占轻量名额（limiter 参数传轻量 limiter），不占转码槽。
     """
     out = reserve_unique_output(output_dir, file_path.stem, "_remux", ".mp4")
     probe = await probe_file(file_path)
@@ -265,7 +277,7 @@ async def remux_to_mp4(
         "-y",
         str(out),
     ]
-    lim = limiter or get_default_limiter()
+    lim = limiter or get_default_light_limiter()
     try:
         async with lim.slot(out.name, probe.duration or 0.0):
             rc, _, stderr = await run_subprocess(
@@ -296,7 +308,7 @@ async def merge_av_tracks(
     视频 -c:v copy；音频判定复用 audio_can_copy（AAC-LC ≤2 声道
     copy，Opus 等统一转 aac -ac 2 -b:a 192k，批次 D #17）。
     map 显式选轨：0:v:0 / 1:a:0。600 秒超时；失败抛异常并删产物。
-    占转码槽；调用方（B 站解析）不在转码槽内，不嵌套。
+    占轻量名额（limiter 参数传轻量 limiter），不占转码槽。
     """
     out = reserve_unique_output(output_dir, video_path.stem, "_merged", ".mp4")
     audio_probe = await probe_file(audio_path)
@@ -326,7 +338,7 @@ async def merge_av_tracks(
         "-y",
         str(out),
     ]
-    lim = limiter or get_default_limiter()
+    lim = limiter or get_default_light_limiter()
     try:
         async with lim.slot(out.name, audio_probe.duration or 0.0):
             rc, _, stderr = await run_subprocess(

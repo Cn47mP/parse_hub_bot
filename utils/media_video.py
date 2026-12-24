@@ -34,6 +34,7 @@ from utils.media_probe import (
 from utils.media_transcode_runner import (
     Executor,
     TranscodeLimiter,
+    get_default_light_limiter,
     get_default_limiter,
     reserve_unique_output,
     run_transcode,
@@ -103,6 +104,7 @@ class VideoProcessor:
         skip_max_duration: float = 600,
         skip_max_size: int = 500 * 1000**2,
         transcode_limiter: TranscodeLimiter | None = None,
+        light_limiter: TranscodeLimiter | None = None,
         transcode_executor: Executor | None = None,
         slideshow_keep_music: bool = False,
         hdr_passthrough: bool = False,
@@ -113,6 +115,7 @@ class VideoProcessor:
         self.skip_max_duration = skip_max_duration
         self.skip_max_size = skip_max_size
         self.transcode_limiter = transcode_limiter or get_default_limiter()
+        self.light_limiter = light_limiter or get_default_light_limiter()
         self.transcode_executor = transcode_executor
         self.slideshow_keep_music = slideshow_keep_music
         self.hdr_passthrough = hdr_passthrough
@@ -305,7 +308,7 @@ class VideoProcessor:
 
         先探总帧数（nb_frames 或 duration*fps），>300 直接回退
         （返回 []，上层走正常视频）；帧目录唯一化，只收本次清单；
-        ffmpeg + 去重占转码槽，去重在线程里跑不堵事件循环。
+        ffmpeg + 去重占轻量名额，去重在线程里跑不堵事件循环。
         """
         probe = await probe_file(file_path)
         total_frames = probe.video_nb_frames
@@ -326,7 +329,7 @@ class VideoProcessor:
             "-q:v", "1", "-y", str(frames_dir / "%04d.jpg"),
         ]
         try:
-            async with self.transcode_limiter.slot(f"{file_path.name}#frames", probe.duration or 0.0):
+            async with self.light_limiter.slot(f"{file_path.name}#frames", probe.duration or 0.0):
                 rc, _, _ = await run_subprocess(
                     cmd, timeout=600,
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
@@ -418,7 +421,7 @@ class VideoProcessor:
     async def remux_to_mp4(self, file_path: Path) -> Path:
         """重封装到 faststart mp4（视频 -c:v copy 零重编码）；失败抛异常。"""
         return await _runner_remux_to_mp4(
-            file_path, self.output_dir, logger=self.logger, limiter=self.transcode_limiter
+            file_path, self.output_dir, logger=self.logger, limiter=self.light_limiter
         )
 
     async def ensure_h264(self, file_path: Path) -> Path:
@@ -532,7 +535,7 @@ class VideoProcessor:
             bytes_per_sec = 0.0
 
         output_paths: list[Path] = []
-        async with self.transcode_limiter.slot(f"{file_path.name}#split", total_duration):
+        async with self.light_limiter.slot(f"{file_path.name}#split", total_duration):
             keyframes = await self._probe_keyframe_times(file_path)
             if keyframes and keyframes[0] > 0.5:
                 # 首关键帧不在片头（异常 start_time）：对齐不可靠，退回旧行为

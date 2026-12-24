@@ -464,10 +464,10 @@ def test_remux_opus_audio_reencoded_stereo(tmp_path: Path) -> None:
     assert result.audio_codec == "aac" and result.audio_channels == 2
 
 
-# --- #17 limiter 占用 -----------------------------------------------------------
+# --- 轻量名额占用（remux/merge/split/frames 不占转码槽） ------------------------
 
 
-def test_remux_merge_occupy_limiter(tmp_path: Path, monkeypatch) -> None:
+def test_remux_merge_occupy_light_limiter(tmp_path: Path, monkeypatch) -> None:
     limiter = TranscodeLimiter(1)
     seen: list[int] = []
 
@@ -493,13 +493,15 @@ def test_remux_merge_occupy_limiter(tmp_path: Path, monkeypatch) -> None:
         return merged
 
     merged = asyncio.run(main())
-    assert seen == [1, 1]  # remux/merge 都占槽
+    assert seen == [1, 1]  # remux/merge 都占轻量名额
     assert merged.name.endswith("_merged.mp4")
 
 
-def test_split_and_frames_occupy_limiter(tmp_path: Path, monkeypatch) -> None:
+def test_split_and_frames_occupy_light_limiter(tmp_path: Path, monkeypatch) -> None:
     limiter = TranscodeLimiter(1)
-    proc = VideoProcessor(tmp_path / "out", logger=lambda *a: None, transcode_limiter=limiter)
+    transcode_limiter = TranscodeLimiter(1)
+    proc = VideoProcessor(tmp_path / "out", logger=lambda *a: None,
+                          transcode_limiter=transcode_limiter, light_limiter=limiter)
     (tmp_path / "out").mkdir()
     src = _make_video(tmp_path / "v.mp4", duration=2)
     seen: list[int] = []
@@ -517,6 +519,7 @@ def test_split_and_frames_occupy_limiter(tmp_path: Path, monkeypatch) -> None:
     seen.clear()
     frames = asyncio.run(proc._extract_frames(slideshow))
     assert frames and seen and all(n == 1 for n in seen)
+    assert transcode_limiter.active_count == 0  # 全程没占转码槽
     # frames 唯一目录
     assert "_frames_" in str(frames[0].parent.name)
 
