@@ -75,9 +75,9 @@ def _redact_record(record: Any) -> None:
     exc = record.get("exception")
     if exc is not None and exc.type is not None:
         text = "".join(traceback.format_exception(exc.type, exc.value, exc.traceback))
-        record["extra"]["exception_text"] = redact_text(text)
+        record.setdefault("extra", {})["exception_text"] = redact_text(text)
     else:
-        record["extra"]["exception_text"] = ""
+        record.setdefault("extra", {})["exception_text"] = ""
 
 
 def formatter(record: Any) -> str:

@@ -81,6 +81,9 @@ class FakeCache:
     async def remove(self, key: str) -> None:
         self.remove_calls.append(key)
 
+    async def pop(self, key: str) -> None:
+        self.remove_calls.append(key)
+
 
 class FakeParseService:
     def __init__(self, raw_url: str = "https://raw.example/1", error: Exception | None = None) -> None:
@@ -266,6 +269,9 @@ def test_bypass_cache_skips_both_caches(env: dict) -> None:
     assert _run(_req(msg, bypass_cache=True)) is True
     assert env["persistent"].get_calls == []
     assert env["parse_cache"].get_calls == []
+    # /jxjx 重置：执行时删持久缓存条目 + 失效内存解析缓存（A1）
+    assert env["persistent"].remove_calls == ["https://raw.example/1"]
+    assert env["parse_cache"].remove_calls == ["https://raw.example/1"]
 
 
 def test_pipeline_none_not_waited_returns_false(env: dict) -> None:

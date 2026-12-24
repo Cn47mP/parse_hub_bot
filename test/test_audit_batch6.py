@@ -171,11 +171,11 @@ def test_rich_reuses_prepared_covers(tmp_path, monkeypatch):
         parse_result=parse_result,
         processed_list=[processed],
         output_dir=tmp_path,
-        prepared_covers={0: "/tmp/cover.jpg"},
+        prepared_covers={0: str(tmp_path / "cover.jpg")},
     )
     blocks = asyncio.run(build_rich_media_blocks(pr, video_cover=True))
     video_block = blocks[0]
-    assert video_block.video.thumb == "/tmp/cover.jpg"
+    assert video_block.video.thumb == str(tmp_path / "cover.jpg")
 
 
 def test_pipeline_cover_prefetch_starts_and_awaits(monkeypatch):

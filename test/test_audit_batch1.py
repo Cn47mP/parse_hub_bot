@@ -126,10 +126,10 @@ def test_dedupe_key_separates_chat_and_mode() -> None:
         _req(FakeMsg(chat_id=1001, msg_id=1), url),
         _req(FakeMsg(chat_id=2002, msg_id=2), url),  # 不同聊天：不吞
         _req(FakeMsg(chat_id=1001, msg_id=3), url, mode=ParseMode.RAW),  # 不同模式：不吞
-        _req(FakeMsg(chat_id=1001, msg_id=4), url, bypass_cache=True),  # 绕缓存：不吞
+        _req(FakeMsg(chat_id=1001, msg_id=4), url, bypass_cache=True),  # /jxjx 重置与普通任务同链接：算重复吞（A1）
         _req(FakeMsg(chat_id=1001, msg_id=5), url),  # 完全相同：吞
     ]
-    assert asyncio.run(q.submit(reqs)) == 4
+    assert asyncio.run(q.submit(reqs)) == 3
 
 
 def test_recover_transient_error_keeps_rows(monkeypatch: pytest.MonkeyPatch) -> None:
