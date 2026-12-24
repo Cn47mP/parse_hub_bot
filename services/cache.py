@@ -117,8 +117,8 @@ class CacheMedia(BaseModel):
     duration: float = 0
 
 
-# 缓存策略版本：转码/发送产物形态变化时 bump，旧版本条目读时失效删除，
-# 不再每次重启清全表（部署后重复链接仍可秒发）。
+# 缓存策略版本：旧版本条目读时失效删除。启动清全表已于
+# 2026-12-25 按用户要求恢复，版本号只作第二道防线。
 # v1（2026-12-19）：引入版本字段，此前无版本条目全部失效一次。
 # v2（2026-12-23）：YouTube HDR 下载段未注入开关，HDR 缓存键下
 # 存的是 H.264 SDR 产物；bump 让旧条目失效，重发拿真 HDR。
@@ -219,7 +219,7 @@ class PersistentCache:
             await CacheRepo(session).remove_by_key(key)
 
     async def clear_all(self) -> int:
-        """清空全部持久缓存（手动维护用；启动不再调用，版本失效见 CACHE_POLICY_VERSION）"""
+        """清空全部持久缓存（bot 启动时调用）"""
         if self._disable:
             return 0
         async with get_session() as session:
