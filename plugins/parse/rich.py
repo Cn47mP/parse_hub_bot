@@ -195,14 +195,16 @@ def _gallery_chunks(
     此前只按 gallery 切 50，standalone 再叠加到末条可超上限被拒
     （批次 C #6）。standalone 本身 ≥limit 时单独成条（见下）。
     """
-    chunks = list(batched(gallery_blocks, limit))
-    if not chunks or standalone_count >= limit:
-        return chunks
-    last = chunks[-1]
+    if not gallery_blocks or standalone_count >= limit:
+        return list(batched(gallery_blocks, limit))
+    # 末条要给 standalone 预留名额：先切出末条（≤limit-standalone），
+    # 其余按 limit 分块。此前先按 limit 切再拆末条，拆出的新末条
+    # 叠加 standalone 仍可超限（审查复核 C1，100 图+49 文档末条 98）。
     capacity = limit - standalone_count
-    if len(last) > capacity:
-        chunks[-1:] = [last[:capacity], last[capacity:]]
-    return chunks
+    if len(gallery_blocks) <= capacity:
+        return [tuple(gallery_blocks)]
+    head, last = gallery_blocks[:-capacity], gallery_blocks[-capacity:]
+    return [*batched(head, limit), tuple(last)]
 
 
 def rich_media_messages(

@@ -475,6 +475,30 @@ def test_rich_standalone_counts_toward_limit() -> None:
     assert sum(media_count(m.blocks) for m in messages) == 54
 
 
+@pytest.mark.parametrize(
+    "gallery_count,standalone_count",
+    [(100, 49), (51, 49), (50, 1), (99, 50), (120, 30), (49, 5), (200, 49), (10, 60)],
+)
+def test_rich_chunks_never_exceed_limit(gallery_count: int, standalone_count: int) -> None:
+    # C1: 任意 gallery/standalone 组合每条 ≤limit 且总数不丢
+    from pyrogram.types import InputMediaDocument, InputRichBlockDocument, InputRichBlockPhoto
+
+    gallery = [InputRichBlockPhoto(InputMediaPhoto(media=f"p{i}")) for i in range(gallery_count)]
+    docs = [InputRichBlockDocument(InputMediaDocument(media=f"d{i}")) for i in range(standalone_count)]
+    for slideshow in (True, False):
+        messages = rich_media_messages(gallery + docs, [], slideshow=slideshow, limit=50)
+
+        def media_count(blocks: list) -> int:
+            n = 0
+            for b in blocks:
+                inner = getattr(b, "blocks", None)
+                n += media_count(inner) if inner else 1
+            return n
+
+        assert all(media_count(m.blocks) <= 50 for m in messages)
+        assert sum(media_count(m.blocks) for m in messages) == gallery_count + standalone_count
+
+
 def test_send_rich_media_empty_raises() -> None:
     with pytest.raises(ValueError):
         asyncio.run(sender_modes.send_rich_media(cast(Any, None), [], [], slideshow=False))
