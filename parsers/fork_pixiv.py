@@ -70,7 +70,7 @@ logger = logger.bind(name="ForkPixiv")
 
 
 _PIXIV_REFERER = "https://www.pixiv.net/"
-_PIXIV_ID = r"[1-9]\d{0,11}"
+_PIXIV_ID = r"[1-9]\d{0,14}"
 _ILLUST_ID_PATH_RE = re.compile(rf"/(?:artworks|i)/({_PIXIV_ID})(?![0-9A-Za-z])")
 _PIXIV_ID_FULL_RE = re.compile(rf"^{_PIXIV_ID}$")
 MAX_UGOIRA_FRAME_DELAY_MS = 60_000

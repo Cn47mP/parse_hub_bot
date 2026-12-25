@@ -1013,6 +1013,16 @@ class ParseQueue:
             self._done_any_counts = {}
             logger.warning(f"载入已完成 URL 失败, 本次启动不去重: {e}")
         await self._prune_message_batch_done()
+        # done 表 90 天清理（A17），url/文案不永久留存
+        try:
+            cutoff = datetime.now(tz=UTC) - timedelta(days=90)
+            async with get_session() as session:
+                async with session.begin():
+                    await session.execute(
+                        delete(ParseQueueDone).where(ParseQueueDone.finished_at < cutoff)
+                    )
+        except Exception as e:
+            logger.warning(f"清理旧 done 记录失败(不影响解析): {e}")
 
     async def _prune_message_batch_done(self, keep_days: int = 7) -> None:
         """清理 7 天前的多链接消息批次记录，避免表无限增长。"""

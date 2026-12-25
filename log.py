@@ -14,11 +14,17 @@ if TYPE_CHECKING:
 
 logger: "Logger" = loguru.logger.bind(name="Main")
 
-_SENSITIVE_PARAM_RE = re.compile(
-    r"token|cookie|session|secret|password|passwd|auth|credential|sign|sig|key|code|"
-    r"phpsessid|sessdata|api_hash|bot_token",
-    re.I,
-)
+# 分段匹配（A14）：author/design/monkey 不误伤；__biz/sn/a_bogus 入名单
+_SENSITIVE_SEGMENTS = {
+    "token", "cookie", "session", "secret", "password", "passwd", "auth",
+    "credential", "sign", "sig", "key", "code", "phpsessid", "sessdata",
+    "api", "hash", "bot", "biz", "sn", "bogus", "xsec",
+}
+
+
+def _is_sensitive_param(name: str) -> bool:
+    segments = [seg for seg in re.split(r"[^a-z0-9]+", name.lower()) if seg]
+    return any(seg in _SENSITIVE_SEGMENTS for seg in segments)
 _URL_RE = re.compile(r"(?:https?|socks5h?|ftp)://[^\s'\"<>]+", re.I)
 # 非 URL 形态的凭据：Cookie 头、key=value 形式的会话/令牌。
 # 值到空白/分号/逗号为止；Cookie 头整段（含多个 cookie）一并脱敏。
@@ -50,7 +56,7 @@ def redact_url(url: str) -> str:
         netloc = f"{netloc}:{port}"
     query = urlencode(
         [
-            (k, "***" if _SENSITIVE_PARAM_RE.search(k) else v)
+            (k, "***" if _is_sensitive_param(k) else v)
             for k, v in parse_qsl(parts.query, keep_blank_values=True)
         ]
     )

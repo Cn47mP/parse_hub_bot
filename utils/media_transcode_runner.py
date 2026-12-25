@@ -72,6 +72,7 @@ def reserve_unique_output(output_dir: Path, stem: str, tag: str, ext: str) -> Pa
     覆写占位即可；失败路径由调用方删除产物。
     """
     output_dir.mkdir(parents=True, exist_ok=True)
+    stem = stem[:100]  # 超长 stem 截断防 OSError（C29）
     candidates = [output_dir / f"{stem}{tag}{ext}"]
     candidates += [output_dir / f"{stem}_{uuid.uuid4().hex[:8]}{tag}{ext}" for _ in range(8)]
     for candidate in candidates:
