@@ -422,7 +422,7 @@ def test_weixin_empty_article_and_text_raise(monkeypatch):
 def test_pixiv_id_validation_and_delay_clamp():
     from parsers.fork_pixiv import MAX_UGOIRA_FRAME_DELAY_MS, ForkPixivParser
 
-    for bad in ("0", "000123", "1234567890123"):
+    for bad in ("0", "000123", "1234567890123456"):
         assert ForkPixivParser._extract_illust_id(f"https://www.pixiv.net/artworks/{bad}") is None
         assert ForkPixivParser._extract_novel_id(
             f"https://www.pixiv.net/novel/show.php?id={bad}"

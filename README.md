@@ -79,7 +79,9 @@
 ### 🐳 Docker 运行 (推荐)
 
 ```bash
-mkdir parse_hub_bot && cd parse_hub_bot
+git clone https://github.com/Cn47mP/parse_hub_bot.git && cd parse_hub_bot
+docker build -t parse_hub_bot:local .
+mkdir -p logs data && sudo chown -R 10001:10001 logs data  # 容器非 root(uid 10001)，bind mount 需可写
 
 docker run -d \
   --restart=unless-stopped \
@@ -91,7 +93,7 @@ docker run -d \
   -v ./logs:/app/logs \
   -v ./data:/app/data \
   --name parse-hub-bot \
-  parse_hub_bot:local  # 先在本仓库根目录 docker build -t parse_hub_bot:local .
+  parse_hub_bot:local
 ```
 
 ### 💻 源码运行

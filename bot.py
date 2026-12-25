@@ -147,6 +147,9 @@ class Bot(Client):
 
     async def start(self, *args: Any, **kwargs: Any) -> "Bot":
         ws.exit_flag = False
+        from core.watchdog import reset_watchdog_state
+
+        reset_watchdog_state()
         self.init_watchdog()
         queue_started = False
         connected = False

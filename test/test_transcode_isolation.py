@@ -2,7 +2,6 @@
 # 需要 ffmpeg 的小用例一律用 2 秒以内的合成视频，转码本身用假执行器代替。
 
 import asyncio
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -173,7 +172,11 @@ def test_ensure_h264_shares_one_slot_across_instances(tmp_path: Path) -> None:
         # 模拟一次成功的转码：把输入拷成输出（不跑真实 ffmpeg）。
         src = cmd[cmd.index("-i") + 1]
         out = cmd[cmd.index("-y") + 1]
-        shutil.copyfile(src, out)
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", src, "-c:v", "libx264",
+             "-pix_fmt", "yuv420p", "-movflags", "+faststart", out],
+            check=True, timeout=60,
+        )
         tracker.current += 1
         tracker.peak = max(tracker.peak, tracker.current)
         try:

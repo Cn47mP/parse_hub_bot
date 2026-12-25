@@ -141,8 +141,8 @@ def cache_key_url(raw_url: str, req_or_config: object) -> str:
         suffix += "#hdr_passthrough=1"
     if getattr(config, "rich_media_mode", False):
         suffix += "#rich_media=1"
-    if getattr(config, "video_cover", False):
-        suffix += "#video_cover=1"
+    if not getattr(config, "video_cover", True):
+        suffix += "#video_cover=0"
     if not getattr(config, "article_rich_text", True):
         suffix += "#article_plain=1"
     elif getattr(config, "rich_mode", False):

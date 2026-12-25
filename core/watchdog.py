@@ -34,9 +34,6 @@ async def on_connect(_: Client, session: Session) -> None:
 
     if session.is_media:
         return
-    global _stopping
-    if not ws.exit_flag:
-        _stopping = False  # 进程内重启后复位（C28）
     if _stopping or ws.exit_flag:
         # 退出阶段的重连回调不干预：不取消正在 stop 的 grace 任务，
         # 也不改断线计时（进程马上退出/正在主动停止）。
@@ -122,3 +119,10 @@ async def _exit_if_not_reconnected(cli: Client) -> None:
     finally:
         if current is not None:
             _clear_grace_task(current)
+
+
+def reset_watchdog_state() -> None:
+    """进程内重启复位（C28）：bot.start 调用。"""
+    global _stopping, _disconnected_at
+    _stopping = False
+    _disconnected_at = None

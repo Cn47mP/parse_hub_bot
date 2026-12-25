@@ -284,7 +284,12 @@ class ParseQueue:
         if key in self._done_urls:
             return True
         legacy = (*key[:5], "")
-        return legacy in self._done_urls
+        if legacy in self._done_urls:
+            return True
+        if not key[5]:
+            # recover 行无形态信息：同文案任意形态完成即过滤残行
+            return any(k[:5] == key[:5] for k in self._done_urls)
+        return False
 
     def _add_done(self, key: DoneKey) -> None:
         if key in self._done_urls:

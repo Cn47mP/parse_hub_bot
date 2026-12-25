@@ -272,7 +272,7 @@ def test_select_dash_pair_skips_non_avc_and_above_1080p():
         {"id": 80, "baseUrl": "https://example.com/v1080-hevc.m4s", "mimeType": "video/mp4", "codecs": "hev1.1.6.L120.90", "width": 1920, "height": 1080},
     ]
     pair = select_dash_pair(videos, dash["audio"], _dash_sizes())
-    assert pair is None  # 4K 超出非大会员上限，HEVC 不用
+    assert pair is not None and pair[0]["id"] == 80  # E6 HEVC 兜底，4K 仍超上限
 
 
 # --- DASH 请求：qn=80、fnval=4048、带 SESSDATA ------------------------------

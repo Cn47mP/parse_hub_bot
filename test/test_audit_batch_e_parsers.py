@@ -75,7 +75,7 @@ def _stream(sid: Any, url: str, codecs: str = "avc1.640028", **kw: Any) -> dict:
 def test_bili_select_low_quality_falls_back_and_bandwidth_and_mp4a() -> None:
     audio = [_stream(30232, "https://x/a.m4s", "mp4a.40.2")]
     low = [_stream(32, "https://x/v480.m4s")]
-    assert select_dash_pair(low, audio, {"https://x/v480.m4s": 10, "https://x/a.m4s": 10}) is None
+    assert select_dash_pair(low, audio, {"https://x/v480.m4s": 10, "https://x/a.m4s": 10}) is not None  # E6 低画质兜底
     videos = [
         _stream(80, "https://x/low.m4s", bandwidth=500),
         _stream(80, "https://x/high.m4s", bandwidth=3000),

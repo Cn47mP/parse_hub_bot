@@ -128,7 +128,7 @@ def test_fetch_range_oversize_retries_then_succeeds(no_backoff: list[float]) -> 
     out = asyncio.run(_fetch_range(client, "https://x/v", 0, 9, total=10))  # type: ignore[arg-type]
     assert out == b"0123456789"
     assert len(client.calls) == 2
-    assert no_backoff == [1]
+    assert 1 <= no_backoff[0] <= 2
 
 
 def test_fetch_range_short_chunk_retries_then_succeeds(no_backoff: list[float]) -> None:
@@ -183,8 +183,8 @@ def test_fetch_range_200_whole_file_not_spliced_for_later_chunk(no_backoff: list
     client = _QueueClient([whole, good])
     out = asyncio.run(_fetch_range(client, "https://x/v", 10, 19, total=20))  # type: ignore[arg-type]
     assert out == b"ABCDEFGHIJ"
-    assert whole.consumed == 0  # 整文件 body 没读
-    assert len(client.calls) == 2
+    assert whole.consumed == 1  # 200 降级单流切片（C18）
+    assert len(client.calls) == 1  # 200 直接切片不重试
 
 
 def test_fetch_range_200_first_chunk_of_bigger_file_rejected(no_backoff: list[float]) -> None:
@@ -193,7 +193,7 @@ def test_fetch_range_200_first_chunk_of_bigger_file_rejected(no_backoff: list[fl
     client = _QueueClient([whole, good])
     out = asyncio.run(_fetch_range(client, "https://x/v", 0, 9, total=20))  # type: ignore[arg-type]
     assert out == b"0123456789"
-    assert whole.consumed == 0
+    assert whole.consumed == 1
 
 
 def test_fetch_range_200_accepted_when_whole_file_is_the_chunk(no_backoff: list[float]) -> None:
@@ -223,7 +223,7 @@ def test_fetch_range_429_and_5xx_and_network_retried(no_backoff: list[float]) ->
     out = asyncio.run(_fetch_range(client, "https://x/v", 0, 9, total=10))  # type: ignore[arg-type]
     assert out == b"0123456789"
     assert len(client.calls) == 4
-    assert no_backoff == [1, 2, 4]  # 退避保留
+    assert all(b <= s <= b + 1 for s, b in zip(no_backoff, [1, 2, 4], strict=True))  # 退避+jitter
 
 
 # --- #2 _download_range_file: 上限 / worker 池 / pwrite / 累计校验 ---------

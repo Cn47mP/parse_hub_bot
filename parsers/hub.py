@@ -84,11 +84,18 @@ async def _resolve_short_link(parser_cls: type[BaseParser], url: str, proxy: str
     import httpx
 
     current = url
-    async with httpx.AsyncClient(proxy=proxy, follow_redirects=False, timeout=20) as client:
+    try:
+        client_ctx = httpx.AsyncClient(proxy=proxy, follow_redirects=False, timeout=20)
+    except Exception:
+        return None
+    async with client_ctx as client:
         for _ in range(6):
             if not _parser_host_allowed(parser_cls, current):
                 raise ParseError("链接无效: 重定向到不支持的主机")
-            resp = await client.get(current, headers={"User-Agent": "Mozilla/5.0"})
+            try:
+                resp = await client.get(current, headers={"User-Agent": "Mozilla/5.0"})
+            except Exception:
+                return None  # 逐跳解析失败回退上游 get_raw_url
             location = resp.headers.get("location")
             if resp.status_code not in (301, 302, 303, 307, 308) or not location:
                 return current

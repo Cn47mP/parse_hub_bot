@@ -415,9 +415,9 @@ def test_cache_key_url_rich_and_config_unwrap() -> None:
     rich_on = SettingsConfig(rich_mode=True)
     rich_off = SettingsConfig(rich_mode=False)
     plain = SettingsConfig(rich_mode=True, article_rich_text=False)
-    assert cache_key_url(raw, rich_on) == f"{raw}#video_cover=1#rich_mode=1"
-    assert cache_key_url(raw, rich_off) == f"{raw}#video_cover=1"
-    assert cache_key_url(raw, plain) == f"{raw}#video_cover=1#article_plain=1"
+    assert cache_key_url(raw, rich_on) == f"{raw}#rich_mode=1"
+    assert cache_key_url(raw, rich_off) == raw
+    assert cache_key_url(raw, plain) == f"{raw}#article_plain=1"
     # req 与 config 两种传法等价（inline/guest 传 config）
     req = _req(FakeMsg(), config=rich_on)
     assert cache_key_url(raw, req) == cache_key_url(raw, rich_on)

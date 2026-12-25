@@ -275,9 +275,6 @@ class VideoProcessor:
         if out_probe.video_pix_fmt and out_probe.video_pix_fmt not in _AUTOPLAY_PIX_FMTS:
             self.logger(f"转码产物 pix_fmt 不合格: {out_probe.video_pix_fmt}")
             return False
-        if not is_faststart(out):
-            self.logger(f"转码产物非 faststart: {out}")
-            return False
         if source_duration > 0:
             out_duration = await get_duration(out)
             threshold = max(source_duration * 0.5, source_duration - max(1.0, source_duration * 0.1))

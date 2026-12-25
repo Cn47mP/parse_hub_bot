@@ -18,7 +18,7 @@ logger: "Logger" = loguru.logger.bind(name="Main")
 _SENSITIVE_SEGMENTS = {
     "token", "cookie", "session", "secret", "password", "passwd", "auth",
     "credential", "sign", "sig", "key", "code", "phpsessid", "sessdata",
-    "api", "hash", "bot", "biz", "sn", "bogus", "xsec",
+    "api", "hash", "bot", "biz", "sn", "bogus",
 }
 
 

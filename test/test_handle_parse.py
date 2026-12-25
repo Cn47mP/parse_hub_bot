@@ -259,7 +259,7 @@ def test_persistent_cache_hit_send_failure_falls_back_to_parse(env: dict, monkey
     monkeypatch.setattr(parse_flow, "send_cached", failing_send_cached)
 
     assert _run(_req(msg)) is True
-    assert env["persistent"].remove_calls == ["https://raw.example/1"]
+    assert env["persistent"].remove_calls == ["https://raw.example/1#video_cover=0"]
 
 
 def test_bypass_cache_skips_both_caches(env: dict) -> None:
@@ -270,7 +270,7 @@ def test_bypass_cache_skips_both_caches(env: dict) -> None:
     assert env["persistent"].get_calls == []
     assert env["parse_cache"].get_calls == []
     # /jxjx 重置：执行时删持久缓存条目 + 失效内存解析缓存（A1）
-    assert env["persistent"].remove_calls == ["https://raw.example/1"]
+    assert env["persistent"].remove_calls == ["https://raw.example/1#video_cover=0"]
     assert env["parse_cache"].remove_calls == ["https://raw.example/1"]
 
 
