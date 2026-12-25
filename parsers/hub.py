@@ -28,6 +28,7 @@ host 表）一律不选——先补表再放行，不默认信任。
 from __future__ import annotations
 
 from typing import cast
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from parsehub import ParseHub
 from parsehub.errors import ParseError, UnknownPlatform
@@ -63,6 +64,38 @@ def _parser_host_allowed(parser: type[BaseParser], url: str) -> bool:
     return platform is not None and host_allowed(platform.id, url)
 
 
+def _normalize_url(url: str) -> str:
+    """threads.net 上游只认 threads.com（A7）：入口改写。"""
+    parts = urlsplit(url)
+    if (parts.hostname or "").lower() in ("threads.net", "www.threads.net"):
+        return urlunsplit(parts._replace(netloc="www.threads.com"))
+    return url
+
+
+_SHORT_HOSTS = {"b23.tv", "xhslink.com", "xhslink.cn", "douc.cc", "v.douyin.com"}
+
+
+async def _resolve_short_link(parser_cls: type[BaseParser], url: str, proxy: str | None) -> str | None:
+    """短链逐跳校验（A8）：手工跟重定向，每跳先验 host 再请求下一跳，
+    中间跳不落到内网/任意主机。非短链返回 None 走上游 get_raw_url。"""
+    host = (urlsplit(url).hostname or "").lower()
+    if host not in _SHORT_HOSTS:
+        return None
+    import httpx
+
+    current = url
+    async with httpx.AsyncClient(proxy=proxy, follow_redirects=False, timeout=20) as client:
+        for _ in range(6):
+            if not _parser_host_allowed(parser_cls, current):
+                raise ParseError("链接无效: 重定向到不支持的主机")
+            resp = await client.get(current, headers={"User-Agent": "Mozilla/5.0"})
+            location = resp.headers.get("location")
+            if resp.status_code not in (301, 302, 303, 307, 308) or not location:
+                return current
+            current = urljoin(current, location)
+    raise ParseError("链接无效: 重定向次数过多")
+
+
 class ForkParseHub(ParseHub):
     """优先选用项目自有解析器的 ParseHub，其他平台与上游行为一致。
 
@@ -74,6 +107,7 @@ class ForkParseHub(ParseHub):
     """
 
     def _select_parser(self, url: str) -> type[BaseParser] | None:
+        url = _normalize_url(url)
         for parser in (*_FORK_PARSERS, *self.parsers):
             if parser.match(url) and _parser_host_allowed(parser, url):
                 return cast(type[BaseParser], parser)
@@ -87,9 +121,12 @@ class ForkParseHub(ParseHub):
             raise UnknownPlatform(redact_text(url))
         # 先不带 cookie 解析短链重定向，校验最终 host 后才注入 cookie：
         # 短链若被劫持/开放重定向到任意主机，平台 cookie 不会跟过去。
+        url = _normalize_url(url)
         parser = parser_cls(proxy=proxy)
         try:
-            raw_url = await parser.get_raw_url(url, clean_all=False)
+            raw_url = await _resolve_short_link(parser_cls, url, proxy)
+            if raw_url is None:
+                raw_url = await parser.get_raw_url(url, clean_all=False)
             if not _parser_host_allowed(parser_cls, raw_url):
                 raise ParseError("链接无效: 重定向到不支持的主机")
             parser.cookie = SecretCookie(cookie)
@@ -103,8 +140,11 @@ class ForkParseHub(ParseHub):
         parser_cls = self.get_parser(url)
         if not parser_cls:
             raise UnknownPlatform(redact_text(url))
+        url = _normalize_url(url)
         try:
-            raw_url = await parser_cls(proxy=proxy).get_raw_url(url, clean_all=clean_all)
+            raw_url = await _resolve_short_link(parser_cls, url, proxy)
+            if raw_url is None:
+                raw_url = await parser_cls(proxy=proxy).get_raw_url(url, clean_all=clean_all)
         except ParseError:
             raise
         except Exception as e:

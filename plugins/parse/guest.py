@@ -38,6 +38,7 @@ from services import ParseService, SettingsService, UserService
 from services.cache import CacheEntry, parse_cache, persistent_cache
 from services.pipeline import ParsePipeline, PipelineResult, StatusReporter
 from utils.helpers import to_list, with_request_id
+from utils.rate_limit import ParseRateLimitExceeded, parse_rate_limiter
 
 logger = logger.bind(name="GuestParse")
 
@@ -96,6 +97,16 @@ async def call_guest_parse(cli: Client, message: Message) -> None:
             logger.debug("guest 查询无有效链接且未 @")
         return
 
+    # A10: guest 与主入口一致限速 + 查禁用平台
+    platform = ParseService().get_platform_or_none(query)
+    if platform is not None and platform.id in config.disabled_platforms:
+        await responder.answer(_text_result(_t("该平台已在设置中禁用")))
+        return
+    try:
+        await parse_rate_limiter.check(from_user)
+    except ParseRateLimitExceeded as e:
+        await responder.answer(_text_result(_t(f"解析过于频繁, 请在 {e.retry_after:.1f}s 后重试")))
+        return
     try:
         await _guest_parse(cli, responder, query, lang, config, _t)
     except Exception as e:

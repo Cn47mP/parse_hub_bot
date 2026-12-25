@@ -34,7 +34,7 @@ PLATFORM_HOSTS: dict[str, tuple[str, ...]] = {
     "pipix": ("pipix.com",),
     "threads": ("threads.com", "threads.net"),
     "tieba": ("tieba.baidu.com",),
-    "twitter": ("twitter.com", "x.com", "fixupx.com"),
+    "twitter": ("twitter.com", "x.com", "fixupx.com", "fxtwitter.com", "vxtwitter.com"),
     "weibo": ("weibo.com", "weibo.cn"),
     "weixin": ("weixin.qq.com",),
     "weixin_channels": ("weixin.qq.com",),

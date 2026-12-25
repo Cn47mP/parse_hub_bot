@@ -95,28 +95,32 @@ LINK_ICON_HEIGHT = 72
 
 @Client.on_inline_query(~platform_filter(False) & allowed_users_filter)
 async def inline_parse_tip(_: Client, inline_query: InlineQuery) -> None:
-    async with get_session() as session:
-        lang = await UserService(session).get_lang(inline_query.from_user.id)
-    _t = t_[lang]
-    results: list[InlineQueryResult] = [
-        InlineQueryResultArticle(
-            title=_t("聚合解析"),
-            description=_t("请在聊天框输入链接"),
-            input_message_content=InputTextMessageContent(
-                build_start_text()[lang], link_preview_options=LinkPreviewOptions(is_disabled=True)
-            ),
-            thumb_url=SEARCH_ICON,
-        )
-    ]
-    await flood_retry(lambda: inline_query.answer(results=results, cache_time=1, is_personal=True))
+  try:
+      async with get_session() as session:
+          lang = await UserService(session).get_lang(inline_query.from_user.id)
+      _t = t_[lang]
+      results: list[InlineQueryResult] = [
+          InlineQueryResultArticle(
+              title=_t("聚合解析"),
+              description=_t("请在聊天框输入链接"),
+              input_message_content=InputTextMessageContent(
+                  build_start_text()[lang], link_preview_options=LinkPreviewOptions(is_disabled=True)
+              ),
+              thumb_url=SEARCH_ICON,
+          )
+      ]
+      await flood_retry(lambda: inline_query.answer(results=results, cache_time=1, is_personal=True))
+  except Exception as e:
+    logger.warning(f"inline tip 失败: {type(e).__name__}: {redact_text(str(e))}")
 
 
-@Client.on_inline_query(platform_filter(False) & allowed_users_filter)
+@Client.on_inline_query(platform_filter(True) & allowed_users_filter)  # A10 查禁用平台
 @with_request_id
 async def call_inline_parse(cli: Client, inline_query: InlineQuery) -> None:
     logger.info(f"收到内联解析请求: from_user={inline_query.from_user.id}")
     lang = bs.language
     try:
+        await parse_rate_limiter.check(inline_query.from_user.id)  # A10 inline 限速
         raw_url = await ParseService().get_raw_url(inline_query.query, timeout=30)
         async with get_session() as session:
             lang = await UserService(session).get_lang(inline_query.from_user.id)
@@ -234,7 +238,11 @@ async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult)
             await reporter.report(_t(f"解析过于频繁, 请在 {e.retry_after:.1f}s 后重试"))
         return
 
-    raw_url = await ParseService().get_raw_url(query, timeout=30)
+    try:
+        raw_url = await ParseService().get_raw_url(query, timeout=30)
+    except Exception as e:
+        await reporter.report_error(_t("获取原始链接"), e)
+        return
     cached_result = await parse_cache.get(raw_url)
     logger.debug(f"缓存命中: {cached_result is not None}")
     if cached_result:
@@ -351,6 +359,8 @@ async def _send_chosen_media(
         )
         return
     processed, media_ref, file_path_str = picked
+    if len(processed.output_paths or []) > 1:
+        caption = caption + "\n\n⚠️ 视频已分割，inline 仅发送第一段，完整版请在聊天里解析。"
 
     try:
         logger.debug(f"inline 上传文件: {file_path_str}")
