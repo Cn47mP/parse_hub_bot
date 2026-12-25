@@ -89,6 +89,8 @@ def _needs_forced_transcode(probe: ProbeResult) -> bool:
     """
     if "high 10" in probe.video_profile.lower() or "hi10" in probe.video_profile.lower():
         return True
+    if probe.video_codec == "h264" and not probe.video_pix_fmt:
+        return True  # pix_fmt 探不到保守转码，不赌自动播放（C14）
     return bool(probe.video_pix_fmt) and probe.video_pix_fmt not in _AUTOPLAY_PIX_FMTS
 
 
@@ -188,7 +190,11 @@ class VideoProcessor:
             if vcodec != "h264" or _needs_forced_transcode(probe):
                 # 视频编码不是 H.264（或 Hi10P/444/10bit 等不可自动播放）→ 转码
                 # 兜底：无硬件编码且超阈值的长/大视频，跳过转码直发原文件
-                if not await self.has_hw_encoder() and await self._exceeds_skip_threshold(file_path):
+                if (
+                    not _needs_forced_transcode(probe)
+                    and not await self.has_hw_encoder()
+                    and await self._exceeds_skip_threshold(file_path)
+                ):
                     self.logger(
                         "无硬件编码且视频超阈值（长/大），跳过转码直发原文件，"
                         "该视频可能无法自动播放（性能与体验取舍）"
@@ -262,6 +268,16 @@ class VideoProcessor:
                 return False
         except OSError:
             return False
+        out_probe = await probe_file(out)
+        if out_probe.video_codec and out_probe.video_codec != "h264":
+            self.logger(f"转码产物编码不合格: {out_probe.video_codec}")
+            return False
+        if out_probe.video_pix_fmt and out_probe.video_pix_fmt not in _AUTOPLAY_PIX_FMTS:
+            self.logger(f"转码产物 pix_fmt 不合格: {out_probe.video_pix_fmt}")
+            return False
+        if not is_faststart(out):
+            self.logger(f"转码产物非 faststart: {out}")
+            return False
         if source_duration > 0:
             out_duration = await get_duration(out)
             threshold = max(source_duration * 0.5, source_duration - max(1.0, source_duration * 0.1))
@@ -314,10 +330,8 @@ class VideoProcessor:
         total_frames = probe.video_nb_frames
         if total_frames <= 0 and probe.duration and probe.video_fps > 0:
             total_frames = int(probe.duration * probe.video_fps)
-        if total_frames > MAX_SLIDESHOW_FRAMES:
-            self.logger(
-                f"轮播帧数 {total_frames} > {MAX_SLIDESHOW_FRAMES}，不是图集，回退正常视频: {file_path.name}"
-            )
+        if total_frames > 2000:
+            self.logger(f"轮播帧数 {total_frames} 过多，回退正常视频: {file_path.name}")
             return []
 
         frames_dir = self.output_dir / f"{file_path.stem}_frames_{uuid.uuid4().hex[:8]}"
@@ -325,7 +339,7 @@ class VideoProcessor:
         cmd = [
             FFMPEG, "-nostdin", "-nostats", "-i", str(file_path),
             "-map", "0:V:0",
-            "-frames:v", str(MAX_SLIDESHOW_FRAMES),
+            "-frames:v", "2000",
             "-q:v", "1", "-y", str(frames_dir / "%04d.jpg"),
         ]
         try:
@@ -345,6 +359,10 @@ class VideoProcessor:
             shutil.rmtree(frames_dir, ignore_errors=True)
             return []
         self.logger(f"轮播拆图: {len(frames)} 帧 -> 去重后 {len(deduped)} 张")
+        if len(deduped) > MAX_SLIDESHOW_FRAMES:
+            # 去重后仍超上限：回退视频，不截断当完整图集（C12）
+            shutil.rmtree(frames_dir, ignore_errors=True)
+            return []
         return deduped
 
     @staticmethod

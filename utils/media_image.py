@@ -151,6 +151,24 @@ class ImageProcessor:
                 intermediates.append(downscaled)
                 source = downscaled
 
+            # 普通大图超 TG 照片 10MB 上限也走 _save_photo 转 JPG/缩放，
+            # 不降级 document（C11）
+            try:
+                if source.stat().st_size > TG_PHOTO_MAX_BYTES:
+                    def _load_copy() -> Image.Image:
+                        with _open_transposed(source) as img:
+                            return img.copy()
+
+                    loaded = await asyncio.to_thread(_load_copy)
+                    saved = await asyncio.to_thread(
+                        self._save_photo,
+                        loaded,
+                        self.output_dir / f"photo_{uuid.uuid4().hex[:8]}.png",
+                    )
+                    intermediates = [p for p in intermediates if p != saved]
+                    return MediaProcessResult(output_paths=[saved])
+            except OSError:
+                pass
             intermediates = [p for p in intermediates if p != source]
             return MediaProcessResult(output_paths=[source])
         finally:
@@ -222,10 +240,17 @@ class ImageProcessor:
         durations: list[int] = []
         with Image.open(file_path) as img:
             loop = int(img.info.get("loop", 0) or 0)
-            for frame in ImageSequence.Iterator(img):
+            # 动图帧数/尺寸上限防爆内存（C11）：>300 帧截断采样，长边>1280 缩放
+            total_frames = getattr(img, "n_frames", 1) or 1
+            step = max(1, total_frames // 300)
+            for idx, frame in enumerate(ImageSequence.Iterator(img)):
+                if idx % step:
+                    continue
                 # 每帧独立拷贝 + EXIF 转置 + 转 RGBA（GIF 透明靠 palette，
                 # RGBA 交 PIL 量化处理）。
                 copied = ImageOps.exif_transpose(frame.copy())
+                if max(copied.size) > 1280:
+                    copied.thumbnail((1280, 1280), Resampling.LANCZOS)
                 frames.append(copied.convert("RGBA"))
                 durations.append(int(frame.info.get("duration", img.info.get("duration", 100)) or 100))
         if not frames:
