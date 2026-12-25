@@ -127,6 +127,8 @@ class BotSettings(BaseSettings):
         IGNORE、partial index、sqlite insert 方言），且无 PG 驱动。
         非 SQLite URL 启动即明确报错，不留半成品支持（批次 F）。"""
         url = make_url(v)
+        if url.get_backend_name() == "sqlite" and url.get_driver_name() not in ("aiosqlite",):
+            raise ValueError("DATABASE_URL 必须用 sqlite+aiosqlite 驱动（同步 sqlite:// 不支持）")
         if url.get_backend_name() != "sqlite":
             raise ValueError("DATABASE_URL 仅支持 SQLite（sqlite+aiosqlite:///...）")
         # 相对文件路径锚定项目根（:memory: 与绝对路径不动）

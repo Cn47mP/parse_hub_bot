@@ -67,7 +67,7 @@ PENDING: dict[tuple[int, int], PendingInput] = {}
 SELECTIONS: dict[tuple[int, int], tuple[str, Selection, float]] = {}
 """(chat_id, 面板消息 id) -> (页面, 多选状态, 过期时刻); 离开页面即清空"""
 
-PENDING_TTL = 15 * 60
+PENDING_TTL = 30 * 60  # E8 给复制 cookie 留足时间
 SELECTION_TTL = 30 * 60
 
 
@@ -457,7 +457,7 @@ async def _handle_input(cli: Client, msg: Message) -> None:
                 await cli.delete_messages(chat_id, message_id)
             except RPCError:
                 pass
-        await cli.send_message(chat_id, _t("列表已变化，请刷新后重试"))
+        await cli.send_message(chat_id, _t("输入已过期（30 分钟），请重新打开面板操作；刚才的输入未保存"))
         return
 
     notice = error = test_url = None

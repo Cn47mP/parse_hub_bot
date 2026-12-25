@@ -105,10 +105,10 @@ class SettingsRepo:
                 try:
                     config = _hydrate_config_patch(next_patch)
                 except ValidationError:
-                    # 存量 patch 已损坏：只保留本次写入的合法字段，
-                    # 不让坏数据把每次 patch 都打崩。
-                    logger.warning(f"settings 存量 config 损坏，patch 时丢弃坏字段: {target.scope.value}")
-                    next_patch = dict(kwargs)
+                    # 存量 patch 逐字段 salvage（E12），不整份丢弃
+                    logger.warning(f"settings 存量 config 损坏，patch 时逐字段 salvage: {target.scope.value}")
+                    salvaged = _hydrate_config_patch_safe(current_patch)
+                    next_patch = _config_to_patch(salvaged) | kwargs
                     config = _hydrate_config_patch(next_patch)
                 await self._save_config_patch(
                     target, config.model_dump(mode="json", include=set(next_patch))
@@ -170,9 +170,16 @@ def _config_to_patch(config: SettingsConfig, base: SettingsConfig = DEFAULT_SETT
 
 
 def _hydrate_config_patch_safe(config_patch: dict[str, Any]) -> SettingsConfig:
-    """hydrate 失败（DB 里字段类型损坏）回退默认并告警，不让每次解析都崩。"""
+    """逐字段 salvage（E12）：一字段损坏只丢该字段，其余设置保留。"""
     try:
         return _hydrate_config_patch(config_patch)
     except ValidationError:
-        logger.warning("settings config 损坏，回退默认配置")
-        return DEFAULT_SETTINGS_CONFIG
+        kept: dict[str, Any] = {}
+        for key, value in config_patch.items():
+            try:
+                _hydrate_config_patch({key: value})
+            except ValidationError:
+                logger.warning(f"settings 字段损坏已丢弃: {key}")
+                continue
+            kept[key] = value
+        return _hydrate_config_patch(kept)
