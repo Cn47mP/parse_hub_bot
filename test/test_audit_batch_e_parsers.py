@@ -390,3 +390,20 @@ def test_image_ref_backup_field() -> None:
 
 def test_json_fixture_sanity() -> None:
     assert json.loads('{"a": 1}') == {"a": 1}
+
+
+def test_douyin_select_prefers_h264_same_resolution():
+    from parsers.fork_douyin import select_video_entry
+
+    def entry(url, w, h, size, **kw):
+        return {"play_addr": {"url_list": [url], "width": w, "height": h, "data_size": size}, **kw}
+
+    vd = {"bit_rate": [
+        entry("https://x/hevc", 2160, 3840, 50_000_000, is_h265=1),
+        entry("https://x/h264", 2160, 3840, 30_000_000, is_h265=0),
+        entry("https://x/low", 1080, 1920, 90_000_000, is_h265=0),
+    ]}
+    assert select_video_entry(vd)["play_addr"]["url_list"] == ["https://x/h264"]
+    vd2 = {"bit_rate": [entry("https://x/hevc", 2160, 3840, 1, is_bytevc1=1),
+                        entry("https://x/low", 1080, 1920, 9, is_h265=0)]}
+    assert select_video_entry(vd2)["play_addr"]["url_list"] == ["https://x/hevc"]  # 最高档只有HEVC仍取最高

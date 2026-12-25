@@ -133,6 +133,39 @@ def _extract_article(detail: dict) -> tuple[str, str] | None:
     return title, markdown
 
 
+def _is_hevc_entry(entry: dict) -> bool:
+    return bool(entry.get("is_h265") or entry.get("is_bytevc1"))
+
+
+def select_video_entry(video_data: dict) -> dict | None:
+    """最高分辨率优先；同分辨率优先 H.264（免转码），再比体积/码率。
+
+    上游只按像素×体积×码率排序、不看编码，同档常选到 HEVC，
+    下游只能整段转码（2026-12-25 生产实测一批 HEVC 排队转码）。
+    最高档只有 HEVC 时仍取最高档（全分辨率优先），照常转码。
+    """
+    entries = [e for e in (video_data.get("bit_rate") or []) if isinstance(e, dict)]
+    entries = [e for e in entries if _url_list((e.get("play_addr") or {}).get("url_list"))]
+    if not entries:
+        return None
+
+    def pixels(e: dict) -> int:
+        pa = e.get("play_addr") or {}
+        return _safe_int(pa.get("width")) * _safe_int(pa.get("height"))
+
+    top = max(pixels(e) for e in entries)
+    same = [e for e in entries if pixels(e) == top]
+    same.sort(
+        key=lambda e: (
+            0 if _is_hevc_entry(e) else 1,
+            _safe_int((e.get("play_addr") or {}).get("data_size")),
+            _safe_int(e.get("bit_rate")),
+        ),
+        reverse=True,
+    )
+    return same[0]
+
+
 @dataclass
 class ForkDouyinApiResult(DouyinApiResult):
     """项目自有的抖音 API 解析结果：实况照片用原图 url_list，长文章带 markdown。"""
@@ -183,6 +216,24 @@ class ForkDouyinApiResult(DouyinApiResult):
                     ),
                 )
             raise ContentUnavailableError("未获取到视频数据")
+        entry = select_video_entry(video_data) if isinstance(video_data, dict) else None
+        if entry is not None:
+            pa = entry.get("play_addr") or {}
+            urls = reorder_download_urls(_url_list(pa.get("url_list")))
+            cover = video_data.get("cover")
+            thumb_list = _url_list(cover.get("url_list")) if isinstance(cover, dict) else []
+            return cls(
+                type=DouyinMediaType.VIDEO,
+                desc=desc,
+                video=VideoRef(
+                    url=urls[0],
+                    backup_urls=urls[1:],
+                    thumb_url=thumb_list[-1] if thumb_list else None,
+                    width=_safe_int(pa.get("width")),
+                    height=_safe_int(pa.get("height")),
+                    duration=_safe_int(video_data.get("duration")),
+                ),
+            )
         result = super()._parse_video(data, desc)
         if result.video is not None:
             urls = reorder_download_urls([result.video.url, *result.video.backup_urls])
