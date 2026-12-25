@@ -163,6 +163,20 @@ def select_video_entry(video_data: dict) -> dict | None:
         ),
         reverse=True,
     )
+    logger.info(
+        "[ForkDouyin] 选流档位: {}",
+        [
+            (
+                _safe_int((e.get("play_addr") or {}).get("width")),
+                _safe_int((e.get("play_addr") or {}).get("height")),
+                e.get("gear_name"),
+                e.get("is_h265"),
+                e.get("is_bytevc1"),
+                e.get("quality_type"),
+            )
+            for e in entries
+        ],
+    )
     return same[0]
 
 
