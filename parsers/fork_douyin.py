@@ -523,6 +523,9 @@ _ARTICLE_IMAGE_HOST_SUFFIXES = (
     ".iesdouyin.com",
     ".snssdk.com",
     ".pstatp.com",
+    ".bytecdn.com",
+    ".douyinstatic.com",
+    ".ibytedtos.com",
 )
 
 
@@ -542,6 +545,7 @@ def _article_image_refs(markdown: str) -> list[ImageRef]:
         if not is_public_http_url(url) or not host_matches_suffixes(
             url, _ARTICLE_IMAGE_HOST_SUFFIXES
         ):
+            logger.warning(f"抖音文章配图 host 不在白名单，丢弃: {(urlparse(url).hostname or '')}")
             continue
         seen.add(url)
         width = re.search(r"width=(\d+)", tail)

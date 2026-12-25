@@ -249,6 +249,11 @@ async def _fetch_range(
                     # 恰好就是这一片」（total==expected，或未知 total 时
                     # 流式读到恰好 expected 字节，超长会断开判失败）才
                     # 接受；否则绝不把整文件当分片拼，判可重试失败换节点。
+                    if total is not None and total > start:
+                        # 200 整文件降级单流切片（C18）：读整文件取区间，
+                        # 不再同节点重试必死；总量封顶由下载层 probe 保证
+                        body = await _read_range_body(response, total)
+                        return body[start : end + 1]
                     if start != 0 or (total is not None and total != expected):
                         raise _RetryableFetch(
                             f"分片下载失败: HTTP 200 整文件响应与请求区间 {start}-{end} 不符"
@@ -284,7 +289,7 @@ async def _fetch_range(
         ) as e:
             last_error = e
         if attempt < max_retries:
-            await asyncio.sleep(2**attempt)
+            await asyncio.sleep(2**attempt + __import__("random").uniform(0, 1))
     # 自家 _RetryableFetch 的文案不含 URL 可带上；httpx 异常文案可能带
     # 带签名的完整 URL，只报类型名。
     detail = str(last_error) if isinstance(last_error, _RetryableFetch) else type(last_error).__name__
@@ -498,17 +503,17 @@ def select_dash_pair(
             continue
         if not str(s.get("mimeType") or "").startswith("video/"):
             continue
-        if not str(s.get("codecs") or "").startswith(_DASH_VIDEO_CODEC_PREFIX):
-            continue
-        if not 64 <= _stream_id(s) <= DASH_MAX_QN or not s.get("baseUrl"):
+        if not s.get("baseUrl") or _stream_id(s) > DASH_MAX_QN:
             continue
         if promoted := _promote_reachable(s, sizes):
             videos.append(promoted)
+    # AVC 优先、低画质兜底（E6）：源最高 480p 或只有 HEVC/AV1 也选，
+    # 下游转码 H.264，不整对放弃回退匿名
     videos.sort(
         key=lambda s: (
+            str(s.get("codecs") or "").startswith(_DASH_VIDEO_CODEC_PREFIX),
             _stream_id(s),
             _stream_num(s, "bandwidth"),
-            _stream_num(s, "width") * _stream_num(s, "height"),
         ),
         reverse=True,
     )

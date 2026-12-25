@@ -640,7 +640,8 @@ class ParseService:
                             for value in cookie_values:
                                 if _cookie_dict(value) == d:
                                     cookie_failures[value] = a.error
-                if cookie_value and cookie_value not in cookie_failures:
+                if cookie_value and cookie_value not in cookie_failures and not pr.fallback_errors:
+                    # 回退成功可能没用 cookie，不记成功清 streak（E7）
                     cookie_health.record_success(cookie_value, p.id)
                     cookie_failures.pop(cookie_value, None)
                 for value, error in cookie_failures.items():
