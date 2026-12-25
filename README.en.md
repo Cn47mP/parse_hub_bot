@@ -39,6 +39,7 @@
 - 👥 **Guest mode** — Mention `@BotUsername` in any chat to parse, no need to add the bot first
 - 🖼️ **Telegram-ready media** — Automatic transcoding, long-image splitting, and large-video segmentation
 - 📦 **Multiple delivery modes** — Online preview, original file, or packaged download
+- ⚙️ **User settings** — `/cfg` for video quality (ultra/high/normal), HDR video support, article rich-text mode, carousel music, and more
 - 🐳 **Docker deployment** — Ready to use out of the box
 
 ## 📦 Supported Platforms
