@@ -756,3 +756,34 @@ def test_raw_oversize_precheck(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
                               _t=cast(Any, lambda s: s))
     )
     assert ok is False and sent == [] and marked == [True] and len(errors) == 1
+
+
+def test_overflow_text_retries_then_partial_error(monkeypatch) -> None:
+    # C3: 分离文本失败只补发文本，重试耗尽抛 PartialSendError 不记成功
+    import plugins.parse.sender_core as sender_core
+    from utils.helpers import PartialSendError
+
+    calls = {"n": 0}
+
+    async def fake_text(self, text: str) -> None:
+        calls["n"] += 1
+        raise RuntimeError("boom")
+
+    async def no_sleep(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(sender_core.MessageSender, "text_no_preview", fake_text)
+    monkeypatch.setattr(sender_core.asyncio, "sleep", no_sleep)
+    sender = sender_core.MessageSender.__new__(sender_core.MessageSender)
+    with pytest.raises(PartialSendError):
+        asyncio.run(sender.overflow_text("caption 全文"))
+    assert calls["n"] == 3
+
+
+def test_split_text_chunks_does_not_cut_html_tag() -> None:
+    from plugins.helpers import split_text_chunks
+
+    text = "x" * 3990 + "<a href='https://example.com/very/long/path'>link</a>" + "y" * 500
+    chunks = split_text_chunks(text)
+    assert all("<a href" not in c or "</a>" in c for c in chunks)
+    assert "".join(chunks).replace("\n", "") == text

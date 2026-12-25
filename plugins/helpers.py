@@ -269,9 +269,19 @@ def split_text_chunks(text: str, *, limit: int = 4000) -> list[str]:
             if current:
                 chunks.append(current)
                 current = ""
-            # 硬切：按原始长度切，解析后只会更短
-            chunks.append(para[:limit])
-            para = para[limit:]
+            # 硬切：按原始长度切，解析后只会更短；切点回退到未闭合
+            # HTML 标签/markdown 链接/实体之前，不切断标记（C3）。
+            cut = limit
+            head = para[:cut]
+            for opener, closer in (("<", ">"), ("[", "]("), ("&", ";")):
+                idx = head.rfind(opener)
+                if idx > cut - 200 and closer not in head[idx:]:
+                    cut = idx
+                    break
+            if cut <= 0:
+                cut = limit
+            chunks.append(para[:cut])
+            para = para[cut:]
         if current and parsed_text_len(current + para) > limit:
             chunks.append(current)
             current = para.lstrip("\n")

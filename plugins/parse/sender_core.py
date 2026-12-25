@@ -36,7 +36,7 @@ from pyrogram.types import (
 
 from log import logger
 from repo.settings import SettingsConfig
-from utils.helpers import to_list
+from utils.helpers import PartialSendError, to_list
 
 logger = logger.bind(name="ParseSender")
 MAX_RETRIES = 5
@@ -235,21 +235,31 @@ class MessageSender:
         )
 
     async def overflow_text(self, text: str | None) -> None:
-        """媒体已送达后的分离 caption/收尾文本：分段发送，失败只记日志。
+        """媒体已送达后的分离 caption/收尾文本：分段发送，只补发文本。
 
-        收尾文本失败不得翻转已成功的媒体发送（否则队列整任务重试
-        重复媒体，批次 C #4/#5）。
+        每块重试 3 次；仍失败抛 PartialSendError——不记成功写 done
+        让用户重发被跳过挡住（审查复核 C3），队列不整任务重试防
+        媒体重复，用户手动重发宁可重复不可缺失。
         """
         if not text:
             return
         from plugins.helpers import split_text_chunks
 
         for chunk in split_text_chunks(text):
-            try:
-                await self.text_no_preview(chunk)
-            except Exception as e:
-                logger.warning(f"分离 caption 文本发送失败（媒体已送达，忽略）: {e}")
-                return
+            last_error: Exception | None = None
+            for attempt in range(3):
+                try:
+                    await self.text_no_preview(chunk)
+                    last_error = None
+                    break
+                except Exception as e:
+                    last_error = e
+                    if attempt < 2:
+                        await asyncio.sleep(5 * (attempt + 1))
+            if last_error is not None:
+                raise PartialSendError(
+                    f"媒体已发送，分离 caption 文本发送失败: {last_error}", sent_count=1
+                ) from last_error
 
     async def document(
         self,
