@@ -150,6 +150,11 @@ def test_redirect_to_foreign_host_rejected_before_cookie(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(ForkXhsParser, "get_raw_url", fake_raw)
     monkeypatch.setattr(ForkXhsParser, "parse", fake_parse)
+
+    async def no_short(parser_cls: Any, url: str, proxy: Any) -> None:
+        return None
+
+    monkeypatch.setattr("parsers.hub._resolve_short_link", no_short)
     with pytest.raises(Exception, match="重定向到不支持的主机"):
         asyncio.run(ForkParseHub().parse("https://xhslink.com/o/abc", cookie="a=b"))
     with pytest.raises(Exception, match="重定向到不支持的主机"):
