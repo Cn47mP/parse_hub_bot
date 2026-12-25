@@ -364,7 +364,7 @@ def _has_deterministic_marker(message: str) -> bool:
         break
     return any(
         text == marker or text.startswith(marker + ":") or text.startswith(marker + "：")
-        or text.startswith(marker + " ")
+        or text.startswith(marker + " ") or text.startswith(marker + "\n")
         for marker in _DETERMINISTIC_MARKERS
     )
 

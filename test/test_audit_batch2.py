@@ -188,3 +188,16 @@ def test_transcode_cmd_audio_copy() -> None:
     assert hw[hw.index("-c:a") + 1] == "copy"
     no_audio = build_sw_transcode_cmd(Path("in.mp4"), Path("out.mp4"), 10, 720, False, audio_copy=True)
     assert "-c:a" not in no_audio
+
+
+def test_permanent_fallback_cookie_suffix():
+    from parsehub.errors import FallbackError, ParseError
+    from parsehub.utils.fallback import FallbackAttempt
+
+    from services.parser import is_permanent_failure
+
+    e = FallbackError([
+        FallbackAttempt("cookie", ParseError("被风控拦截\n\n使用的 Cookie: web_session=x")),
+        FallbackAttempt("游客 session", ParseError("被风控拦截")),
+    ])
+    assert is_permanent_failure(e)
