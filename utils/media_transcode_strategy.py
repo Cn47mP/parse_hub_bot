@@ -31,13 +31,17 @@ from utils.media_probe import FFMPEG, hw_encoder_quality_args
 AUDIO_REENCODE_ARGS = ["-c:a", "aac", "-ac", "2", "-b:a", "192k"]
 
 
-def audio_args(has_audio: bool, audio_copy: bool) -> list[str]:
-    """按判定生成音频参数：无音轨不加；可 copy 直接 copy；否则统一重编码。"""
+def audio_args(
+    has_audio: bool, audio_copy: bool, reencode_args: list[str] | None = None
+) -> list[str]:
+    """按判定生成音频参数：无音轨不加；可 copy 直接 copy；否则自适应重编码。"""
     if not has_audio:
         return []
-    # AAC-LC 立体声直接 copy 不重编码（判定见 media_probe.audio_can_copy，
-    # HE-AAC/多声道/Opus 等回退重编码）；省 CPU 且避免音质二次损失
-    return ["-c:a", "copy"] if audio_copy else list(AUDIO_REENCODE_ARGS)
+    # AAC-LC/MP3 ≤2 声道直接 copy（判定见 media_probe.audio_can_copy），
+    # 其余按源码率/声道自适应重编码（media_probe.audio_reencode_args）
+    if audio_copy:
+        return ["-c:a", "copy"]
+    return list(reencode_args) if reencode_args else list(AUDIO_REENCODE_ARGS)
 
 
 def build_sw_transcode_cmd(
@@ -47,6 +51,7 @@ def build_sw_transcode_cmd(
     height: int,
     has_audio: bool,
     audio_copy: bool = False,
+    reencode_args: list[str] | None = None,
 ) -> list[str]:
     if duration <= 30:
         preset, crf = "slow", "18"
@@ -87,7 +92,7 @@ def build_sw_transcode_cmd(
         "yuv420p",
         "-movflags",
         "+faststart",
-        *audio_args(has_audio, audio_copy),
+        *audio_args(has_audio, audio_copy, reencode_args),
         "-y",
         str(out),
     ]
@@ -102,6 +107,7 @@ def build_hw_transcode_cmd(
     encoder: str,
     has_audio: bool,
     audio_copy: bool = False,
+    reencode_args: list[str] | None = None,
 ) -> list[str]:
     """硬件编码命令（按编码器分 preset/质量参数）；失败回退 libx264 由调用方处理。
 
@@ -126,7 +132,7 @@ def build_hw_transcode_cmd(
         "yuv420p",
         "-movflags",
         "+faststart",
-        *audio_args(has_audio, audio_copy),
+        *audio_args(has_audio, audio_copy, reencode_args),
         "-y",
         str(out),
     ]

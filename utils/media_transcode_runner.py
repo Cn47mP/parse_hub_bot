@@ -31,8 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from utils.helpers import run_subprocess
-from utils.media_probe import FFMPEG, audio_can_copy, probe_file
-from utils.media_transcode_strategy import AUDIO_REENCODE_ARGS
+from utils.media_probe import FFMPEG, audio_can_copy, audio_reencode_args, probe_file
 
 # 默认转码槽位数：与生产一致（services/media.py 固定 1 槽）。
 DEFAULT_TRANSCODE_SLOTS = 1
@@ -257,7 +256,7 @@ async def remux_to_mp4(
     elif has_audio:
         logger(f"音频 {probe.audio_codec}/{probe.audio_profile}/{probe.audio_channels}ch "
                "不可 copy，音频转 aac 立体声（视频仍 copy）")
-        audio_args = list(AUDIO_REENCODE_ARGS)
+        audio_args = audio_reencode_args(probe)
     else:
         audio_args = []
     cmd = [
@@ -317,7 +316,7 @@ async def merge_av_tracks(
     else:
         logger(f"合并音频 {audio_probe.audio_codec}/{audio_probe.audio_profile}/"
                f"{audio_probe.audio_channels}ch 不可 copy，转 aac 立体声")
-        audio_args = list(AUDIO_REENCODE_ARGS)
+        audio_args = audio_reencode_args(audio_probe)
     cmd = [
         FFMPEG,
         "-nostdin",

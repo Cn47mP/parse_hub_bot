@@ -100,8 +100,8 @@ def test_probe_parse_video_fields_and_fps_fallback() -> None:
     "codec,profile,channels,expected",
     [
         ("aac", "LC", 2, True),
-        ("mp3", "", 2, False),
-        ("mp3", "", 1, False),
+        ("mp3", "", 2, True),  # 2026-12-25 用户改定：只按自己客户端
+        ("mp3", "", 1, True),
         ("mp3", "", 6, False),
         ("aac", "HE-AAC", 2, False),
         ("opus", "", 2, False),
@@ -110,6 +110,25 @@ def test_probe_parse_video_fields_and_fps_fallback() -> None:
 def test_audio_can_copy_whitelist(codec, profile, channels, expected) -> None:
     assert audio_can_copy(ProbeResult(audio_codec=codec, audio_profile=profile,
                                       audio_channels=channels)) is expected
+
+
+@pytest.mark.parametrize(
+    "channels,bit_rate,expected",
+    [
+        (2, 320_000, ["-c:a", "aac", "-ac", "2", "-b:a", "256k"]),
+        (2, 128_000, ["-c:a", "aac", "-ac", "2", "-b:a", "128k"]),
+        (2, 32_000, ["-c:a", "aac", "-ac", "2", "-b:a", "64k"]),
+        (2, 0, ["-c:a", "aac", "-ac", "2", "-b:a", "192k"]),
+        (1, 64_000, ["-c:a", "aac", "-ac", "1", "-b:a", "64k"]),
+        (1, 0, ["-c:a", "aac", "-ac", "1", "-b:a", "96k"]),
+        (6, 640_000, ["-c:a", "aac", "-ac", "2", "-b:a", "256k"]),
+    ],
+)
+def test_audio_reencode_args_adaptive(channels, bit_rate, expected) -> None:
+    from utils.media_probe import audio_reencode_args
+
+    probe_result = ProbeResult(audio_codec="opus", audio_channels=channels, audio_bit_rate=bit_rate)
+    assert audio_reencode_args(probe_result) == expected
 
 
 # --- #7/#9/#10 命令构造 ------------------------------------------------------
@@ -477,7 +496,7 @@ def test_process_video_hi10p_forces_transcode(tmp_path: Path) -> None:
     assert asyncio.run(probe.probe_file(out)).video_pix_fmt == "yuv420p"
 
 
-def test_remux_opus_audio_reencoded_stereo(tmp_path: Path) -> None:
+def test_remux_opus_audio_reencoded_adaptive(tmp_path: Path) -> None:
     src = tmp_path / "v.mkv"
     _ffmpeg("-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=30",
             "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
@@ -485,7 +504,7 @@ def test_remux_opus_audio_reencoded_stereo(tmp_path: Path) -> None:
     mpu = MediaProcessingUnit(tmp_path / "out", logger=lambda *a, **k: None)
     out = asyncio.run(mpu.remux_to_mp4(src))
     result = asyncio.run(probe.probe_file(out))
-    assert result.audio_codec == "aac" and result.audio_channels == 2
+    assert result.audio_codec == "aac" and result.audio_channels == 1  # 单声道源不 upmix
 
 
 # --- 轻量名额占用（remux/merge/split/frames 不占转码槽） ------------------------

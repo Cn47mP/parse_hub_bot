@@ -113,6 +113,7 @@ class ProbeResult:
     audio_codec: str = ""
     audio_profile: str = ""
     audio_channels: int = 0
+    audio_bit_rate: int = 0
     has_video: bool = False
     raw: str = ""
 
@@ -216,6 +217,7 @@ def _parse_probe_json(raw: str) -> ProbeResult:
             result.audio_codec = str(stream.get("codec_name") or "").lower()
             result.audio_profile = str(stream.get("profile") or "")
             result.audio_channels = _safe_int(stream.get("channels"))
+            result.audio_bit_rate = _safe_int(stream.get("bit_rate"))
             audio_duration = _safe_float(stream.get("duration"))
     if result.duration is None:
         # 回退链：视频流 → 音频流（纯音频文件容器时长缺失时靠音频流）。
@@ -566,11 +568,32 @@ async def _detect_hw_encoder_uncached() -> str | None:
 def audio_can_copy(result: ProbeResult) -> bool:
     """音轨能否 -c:a copy 进自动播放 mp4（不重编码）。
 
-    白名单仅 AAC-LC ≤2 声道（自动播放规定 H.264+AAC+faststart，
-    用户 2026-12-23 确认严格执行）。MP3/HE-AAC/多声道/杜比等一律
-    重编码成 AAC-LC 双声道，不赌部分客户端的兼容性。
-    AAC profile 探不到（空）时保守重编码，不赌。
+    白名单：AAC-LC ≤2 声道、MP3 ≤2 声道（用户 2026-12-25 改定：
+    只按自己客户端为准，MP3 样本实测自动播放有声，不管其他客户端）。
+    HE-AAC/多声道/杜比/Opus 等重编码；AAC profile 探不到保守重编码。
     """
     if not (0 < result.audio_channels <= 2):
         return False
+    if result.audio_codec == "mp3":
+        return True
     return result.audio_codec == "aac" and result.audio_profile == "LC"
+
+
+def audio_reencode_args(result: ProbeResult) -> list[str]:
+    """重编码目标按源码率/声道自适应（审查复核音频专项）。
+
+    此前统一 AAC 双声道 192k：高码率源降质、低码率源体积变大音质
+    不升、单声道上混浪费、5.1 降混丢环绕。现在：声道 min(2, 源)
+    （单声道不 upmix，多声道降混立体声）；码率按源 clamp——立体声
+    64–256k、单声道 48–128k，源码率探不到用 192k/96k；多声道源
+    降混给 256k 保留更多信息。
+    """
+    channels = 1 if result.audio_channels == 1 else 2
+    src_kbps = result.audio_bit_rate // 1000 if result.audio_bit_rate > 0 else 0
+    if channels == 1:
+        kbps = min(max(src_kbps, 48), 128) if src_kbps else 96
+    elif result.audio_channels > 2:
+        kbps = 256
+    else:
+        kbps = min(max(src_kbps, 64), 256) if src_kbps else 192
+    return ["-c:a", "aac", "-ac", str(channels), "-b:a", f"{kbps}k"]

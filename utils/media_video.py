@@ -26,6 +26,7 @@ from utils.media_probe import (
     FFPROBE,
     ProbeResult,
     audio_can_copy,
+    audio_reencode_args,
     detect_hw_encoder,
     get_duration,
     is_faststart,
@@ -41,7 +42,6 @@ from utils.media_transcode_runner import (
 )
 from utils.media_transcode_runner import remux_to_mp4 as _runner_remux_to_mp4
 from utils.media_transcode_strategy import (
-    AUDIO_REENCODE_ARGS,
     build_hw_transcode_cmd,
     build_sw_transcode_cmd,
 )
@@ -287,7 +287,7 @@ class VideoProcessor:
             "-c:v", "libx264", "-preset", "fast", "-crf", "18",
             "-pix_fmt", "yuv420p",
             *(["-c:a", "copy"] if has_audio and audio_can_copy(probe)
-              else list(AUDIO_REENCODE_ARGS) if has_audio else []),
+              else audio_reencode_args(probe) if has_audio else []),
             "-movflags", "+faststart",
             "-y", str(out),
         ]
@@ -448,7 +448,10 @@ class VideoProcessor:
         hw = await self.get_hw_encoder()
         if hw:
             self.logger(f"h264 转码: {file_path.name} -> {out.name}, duration={duration:.0f}s, encoder=HW:{hw}")
-            cmd = build_hw_transcode_cmd(file_path, out, duration, height, hw, has_audio, audio_copy=audio_copy)
+            cmd = build_hw_transcode_cmd(
+                file_path, out, duration, height, hw, has_audio,
+                audio_copy=audio_copy, reencode_args=audio_reencode_args(probe),
+            )
             ok = await run_transcode(
                 cmd, duration, logger=self.logger,
                 limiter=self.transcode_limiter, job_name=file_path.name,
@@ -465,7 +468,10 @@ class VideoProcessor:
             f"h264 转码: {file_path.name} -> {out.name}, duration={duration:.0f}s, "
             f"src={probe.video_width}x{probe.video_height}@{probe.video_fps:g}fps, encoder=SW:libx264"
         )
-        cmd = build_sw_transcode_cmd(file_path, out, duration, height, has_audio, audio_copy=audio_copy)
+        cmd = build_sw_transcode_cmd(
+            file_path, out, duration, height, has_audio,
+            audio_copy=audio_copy, reencode_args=audio_reencode_args(probe),
+        )
         self.logger(
             f"SW 转码策略: preset={cmd[cmd.index('-preset') + 1]}, "
             f"crf={cmd[cmd.index('-crf') + 1]}, "
