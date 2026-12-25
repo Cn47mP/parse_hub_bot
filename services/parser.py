@@ -650,8 +650,9 @@ class ParseService:
                     # 回退成功可能没用 cookie，不记成功清 streak（E7）
                     cookie_health.record_success(cookie_value, p.id)
                     cookie_failures.pop(cookie_value, None)
-                for value, error in cookie_failures.items():
-                    cookie_health.record_failure(p.id, value, error, url)
+                # 整体解析成功（回退层救回）不记 cookie 失败：
+                # 裸链接风控时 cookie 层必失败、游客层成功，记了
+                # 会攒满 streak 误报失效（2026-12-26 实测）。
                 return normalize_parse_result(pr)
             except Exception as e:
                 last_error = e
