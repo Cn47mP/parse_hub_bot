@@ -1051,6 +1051,7 @@ class ParseQueue:
         from plugins.parse.handlers import _handle_parse_request  # 延迟导入避免循环依赖
         from services.parser import (
             auto_retry_blocked,
+            partial_failure_seen,
             permanent_failure_seen,
             reset_permanent_failure,
         )
@@ -1088,6 +1089,16 @@ class ParseQueue:
             self._pending_urls.discard(dedupe_key(req))
             logger.info(f"停机打断未完成任务, 保留待处理记录待重启恢复: url={req.url}, mode={req.mode}")
             return
+        flood_wait = 0.0
+        if not succeeded and not partial_failure_seen() and not permanent_failure_seen():
+            from plugins.parse.sender_core import flood_cooldown_remaining
+
+            flood_wait = flood_cooldown_remaining()
+        if not succeeded and flood_wait > 30 and req.attempt < MAX_AUTO_RETRIES:
+            # FloodWait 长限流转队列延迟重试（C8/C16）：按冷却剩余
+            # 等待（封顶 1 小时），不占发送锁；部分发送除外（防重复）。
+            await self._schedule_retry(req, delay=min(flood_wait, 3600.0))
+            return
         if not succeeded and auto_retry_blocked():
             reason = "永久性解析失败" if permanent_failure_seen() else "限速拒绝"
             logger.info(f"{reason}, 不自动重试: url={req.url}, mode={req.mode}")
@@ -1099,8 +1110,9 @@ class ParseQueue:
         await self._record_result(req, succeeded=succeeded)
         await self._settle_message(req, succeeded=succeeded)
 
-    async def _schedule_retry(self, req: ParseRequest) -> None:
-        delay = RETRY_DELAYS[min(req.attempt, len(RETRY_DELAYS) - 1)]
+    async def _schedule_retry(self, req: ParseRequest, delay: float | None = None) -> None:
+        if delay is None:
+            delay = RETRY_DELAYS[min(req.attempt, len(RETRY_DELAYS) - 1)]
         retry_req = replace(req, attempt=req.attempt + 1)
         key = dedupe_key(req)
         row_key = _row_key(req)

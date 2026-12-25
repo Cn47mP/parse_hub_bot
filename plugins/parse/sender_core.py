@@ -40,8 +40,10 @@ from utils.helpers import to_list
 
 logger = logger.bind(name="ParseSender")
 MAX_RETRIES = 5
-# FloodWait 等待上限（秒）：超过就直接失败，不占着发送锁睡几小时。
-MAX_FLOOD_WAIT = 120.0
+# FloodWait 原地等待上限（秒）：超过就上抛转队列延迟重试（上限
+# 1 小时，见 queue），不占发送锁堵同聊天（审查复核 C16）。
+MAX_FLOOD_WAIT = 30.0
+MAX_FLOOD_QUEUE_WAIT = 3600.0
 
 # 全局冷却：FloodWait 是 bot 全局限制，一个聊天撞上后其他聊天/
 # inline/guest 继续撞只会延长限制。记录冷却截止时刻（monotonic），
@@ -65,6 +67,11 @@ async def _wait_flood_cooldown() -> None:
             raise FloodWait(math.ceil(remaining))
         # 睡醒复查（冷却可能被其他任务延长）+ 抖动防同刻齐发
         await asyncio.sleep(remaining + random.uniform(0, min(1.0, remaining * 0.1)))
+
+
+def flood_cooldown_remaining() -> float:
+    """全局 FloodWait 冷却剩余秒数（队列延迟重试用）。"""
+    return max(0.0, _flood_cooldown_until - time.monotonic())
 
 
 def is_flood_or_forbidden(e: BaseException) -> bool:

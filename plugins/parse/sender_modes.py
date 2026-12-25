@@ -32,7 +32,7 @@ from plugins.parse.rich import RICH_MEDIA_LIMIT, rich_media_input_order, rich_me
 from plugins.parse.sender_core import MessageSender
 from plugins.parse.sender_media import build_gif_button, media_input
 from services import CacheMedia, CacheMediaType, PipelineResult, StatusReporter
-from services.parser import mark_no_auto_retry
+from services.parser import mark_no_auto_retry, mark_partial_failure
 from utils.helpers import PartialSendError, pack_dir_to_zip, to_list
 
 logger = logger.bind(name="ParseSender")
@@ -154,7 +154,7 @@ async def send_raw(
     except Exception as e:
         logger.opt(exception=e).debug("详细堆栈")
         if sent_count:
-            mark_no_auto_retry()
+            mark_partial_failure()
             logger.error(f"Raw 模式部分发送后失败（已发 {sent_count} 个）: {e}")
             await reporter.report_error(
                 _t("上传"),

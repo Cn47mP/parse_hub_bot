@@ -449,6 +449,17 @@ def mark_no_auto_retry() -> None:
     _flags().add("no_retry")
 
 
+def mark_partial_failure() -> None:
+    """已部分发送：整任务重试会重复已发部分，FloodWait 延迟重试也禁止。"""
+    _flags().add("partial")
+    _flags().add("no_retry")
+
+
+def partial_failure_seen() -> bool:
+    flags = _failure_flags.get()
+    return flags is not None and "partial" in flags
+
+
 def auto_retry_blocked() -> bool:
     flags = _failure_flags.get()
     return flags is not None and bool(flags & {"permanent", "no_retry"})

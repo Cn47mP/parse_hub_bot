@@ -14,7 +14,6 @@ from urllib.parse import urlparse
 
 from parsehub.types import AniRef, RichTextParseResult
 from pyrogram.errors import (
-    DocumentInvalid,
     ExtendedMediaInvalid,
     FileIdInvalid,
     FileReferenceEmpty,
@@ -22,7 +21,6 @@ from pyrogram.errors import (
     FileReferenceInvalid,
     GroupedMediaInvalid,
     MediaEmpty,
-    MediaInvalid,
     PhotoInvalid,
     SendMediaInvalid,
     TtlMediaInvalid,
@@ -57,7 +55,7 @@ from repo.settings import ParseMode
 from services import CacheEntry, CacheParseResult, ParsePipeline, ParseService
 from services.cache import parse_cache, persistent_cache
 from services.lanes import Lane, classify_lane, send_lock
-from services.parser import mark_no_auto_retry
+from services.parser import mark_no_auto_retry, mark_partial_failure
 from utils.helpers import PartialSendError, to_list
 from utils.rate_limit import ParseRateLimitExceeded
 
@@ -101,10 +99,8 @@ _CACHE_INVALID_ERRORS = (
     FileReferenceEmpty,
     FileReferenceExpired,
     FileReferenceInvalid,
-    MediaInvalid,
     MediaEmpty,
     PhotoInvalid,
-    DocumentInvalid,
     GroupedMediaInvalid,
     ExtendedMediaInvalid,
     TtlMediaInvalid,
@@ -117,7 +113,7 @@ async def _report_partial(
 ) -> bool:
     """部分成功终局语义：不自动重试（防重复）、记失败保留原
     消息（用户可手动决定是否重发）、通知缺失部分。返回 False。"""
-    mark_no_auto_retry()
+    mark_partial_failure()
     logger.warning(f"部分发送后失败（已发 {e.sent_count} 条）, 不整任务重试: {e}")
     await reporter.report_error(req.t_("上传"), e)
     return False
@@ -207,7 +203,7 @@ async def try_cached_send(
     except PartialSendError as e:
         if reporter is not None:
             return await _report_partial(reporter, req, e)
-        mark_no_auto_retry()
+        mark_partial_failure()
         logger.warning(f"缓存部分发送后失败（已发 {e.sent_count} 条）, 不回退: {e}")
         return False
     except _CACHE_INVALID_ERRORS as e:
@@ -221,11 +217,23 @@ async def try_cached_send(
         from plugins.parse.sender_core import is_flood_or_forbidden
 
         if is_flood_or_forbidden(e):
-            mark_no_auto_retry()
-            logger.warning(f"缓存发送遇限流/权限, 保留缓存直接失败: {e}")
+            # FloodWait 转队列延迟重试（不标 no_retry）；Forbidden
+            # 重试同结果才标。缓存都保留不删（C8）。
+            if type(e).__name__ == "Forbidden":
+                mark_no_auto_retry()
+            logger.warning(f"缓存发送遇限流/权限, 保留缓存失败: {e}")
             if reporter is not None:
                 await reporter.report_error(req.t_("上传"), e)
             return False
+        if req.attempt >= 2:
+            # 确定性坏缓存每轮重试都命中同一条目走不到自愈：重试
+            # 两轮仍失败就删条目，下一轮回退解析（C8）。
+            logger.warning(f"缓存发送重试仍失败, 删除条目回退解析: {e}")
+            try:
+                await persistent_cache.remove(key)
+            except Exception as remove_error:
+                logger.warning(f"删除坏缓存条目失败: {remove_error}")
+            return None
         logger.exception(e)
         logger.error("从缓存发送失败, 保留缓存条目")
         if reporter is not None:
