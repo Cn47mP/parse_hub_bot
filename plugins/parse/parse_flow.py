@@ -139,6 +139,9 @@ def cache_key_url(raw_url: str, req_or_config: object) -> str:
     # HDR 直通与转码产物形态不同（原文件 vs H.264），分开缓存
     if getattr(config, "hdr_passthrough", False):
         suffix += "#hdr_passthrough=1"
+    quality = str(getattr(config, "video_quality", "ultra"))
+    if quality != "ultra":
+        suffix += f"#quality={quality}"
     if getattr(config, "rich_media_mode", False):
         suffix += "#rich_media=1"
     if not getattr(config, "video_cover", True):
@@ -273,6 +276,7 @@ async def run_pipeline(
         save_metadata=options.save_metadata,
         slideshow_keep_music=getattr(getattr(req, "config", None), "slideshow_keep_music", False),
         hdr_passthrough=getattr(getattr(req, "config", None), "hdr_passthrough", False),
+        video_quality=str(getattr(getattr(req, "config", None), "video_quality", "ultra")),
         twitter_live_photo=getattr(getattr(req, "config", None), "twitter_live_photo", True),
         # 文章富文本模式跳过下载；关则下载配图走配图+文本发送
         richtext_skip_download=getattr(getattr(req, "config", None), "article_rich_text", True),

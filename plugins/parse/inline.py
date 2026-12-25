@@ -141,7 +141,10 @@ async def call_inline_parse(cli: Client, inline_query: InlineQuery) -> None:
         parse_result = await parse_cache.get(raw_url)
         if parse_result is None:
             parse_result = await ParseService().parse(
-                inline_query.query, timeout=60, hdr_passthrough=config.hdr_passthrough
+                inline_query.query,
+                timeout=60,
+                hdr_passthrough=config.hdr_passthrough,
+                video_quality=str(config.video_quality),
             )
             await parse_cache.set(raw_url, parse_result)
 
@@ -267,6 +270,7 @@ async def inline_result_download(cli: Client, chosen_result: ChosenInlineResult)
             singleflight=singleflight,
             slideshow_keep_music=config.slideshow_keep_music,
             hdr_passthrough=config.hdr_passthrough,
+            video_quality=str(config.video_quality),
             twitter_live_photo=config.twitter_live_photo,
             richtext_skip_download=config.article_rich_text,
             t=_t,

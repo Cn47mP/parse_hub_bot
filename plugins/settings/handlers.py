@@ -137,6 +137,20 @@ async def cfg_callback(cli: Client, cq: CallbackQuery) -> None:
                     await cq.answer()
                     return
                 await settings.patch_config(target, default_mode=selected)
+            case CfgAction.SET_QUALITY:
+                from repo.settings import VideoQuality
+
+                try:
+                    selected_q = VideoQuality(data.value)
+                except ValueError:
+                    await cq.answer(_t("未知配置项"), show_alert=True)
+                    return
+                if not await ensure_cfg_field(cq, _t, target, "video_quality"):
+                    return
+                if (await settings.get_config(target)).video_quality == selected_q:
+                    await cq.answer()
+                    return
+                await settings.patch_config(target, video_quality=selected_q)
             case CfgAction.TOGGLE_BOOL:
                 switch = BOOL_SWITCH_MAP.get(data.value)
                 if not switch:

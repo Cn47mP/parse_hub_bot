@@ -5,6 +5,7 @@ from repo.settings.schema import (
     ConfigPatch,
     ParseMode,
     SettingsConfig,
+    VideoQuality,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "ConfigPatch",
     "ParseMode",
     "SettingsConfig",
+    "VideoQuality",
 ]

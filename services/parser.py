@@ -45,6 +45,7 @@ from urlextract import URLExtract
 from core import pl_cfg
 from log import logger, redact_text, redact_url
 from parsers.fork_bilibili import hdr_passthrough_context
+from parsers.fork_douyin import video_quality_context
 from parsers.hub import ForkParseHub
 from utils.helpers import to_list
 
@@ -591,11 +592,16 @@ class ParseService:
         return cookie.get_secret_value() if cookie else None
 
     async def parse(
-        self, url: str, *, timeout: float | None = None, hdr_passthrough: bool = False
+        self,
+        url: str,
+        *,
+        timeout: float | None = None,
+        hdr_passthrough: bool = False,
+        video_quality: str = "ultra",
     ) -> AnyParseResult:
         # HDR 支持开关注入解析器上下文（B 站选流据此优先 HDR 档；
         # YouTube 下载段由 pipeline 再次注入，见 _download_step）
-        with hdr_passthrough_context(hdr_passthrough):
+        with hdr_passthrough_context(hdr_passthrough), video_quality_context(video_quality):
             return await self._parse(url, timeout=timeout)
 
     async def _parse(self, url: str, *, timeout: float | None = None) -> AnyParseResult:

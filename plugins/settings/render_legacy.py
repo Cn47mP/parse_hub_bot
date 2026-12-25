@@ -6,7 +6,14 @@ from pyrogram.enums import ButtonStyle
 from pyrogram.types import InlineKeyboardButton as Ikb
 from pyrogram.types import InlineKeyboardMarkup as Ikm
 
-from plugins.settings.models import BOOL_SWITCHES, PARSE_MODE_COMMANDS, CfgAction, CfgPage, SettingsViewModel
+from plugins.settings.models import (
+    BOOL_SWITCHES,
+    PARSE_MODE_COMMANDS,
+    QUALITY_LABELS,
+    CfgAction,
+    CfgPage,
+    SettingsViewModel,
+)
 from plugins.settings.render import cfg_page_label, reply_bool_style
 from plugins.settings.target import cfg_callback_data
 from repo.settings import ParseMode
@@ -56,6 +63,20 @@ def build_cfg_main_markup(_t: PreLocaleSelector, vm: SettingsViewModel) -> Ikm:
             ]
         )
 
+    if "video_quality" in vm.allowed_fields:
+        rows.append([Ikb(_t("视频画质"), callback_data="placeholder", style=ButtonStyle.PRIMARY)])
+        rows.append(
+            [
+                Ikb(
+                    _t(label),
+                    callback_data=cfg_callback_data(CfgAction.SET_QUALITY, value, vm.target),
+                    style=ButtonStyle.PRIMARY
+                    if str(vm.config.video_quality) == value
+                    else ButtonStyle.DEFAULT,
+                )
+                for value, label in QUALITY_LABELS.items()
+            ]
+        )
     if "disabled_platforms" in vm.allowed_fields:
         rows.append(
             [

@@ -483,6 +483,7 @@ class ParsePipeline:
         save_metadata: bool = False,
         slideshow_keep_music: bool = False,
         hdr_passthrough: bool = False,
+        video_quality: str = "ultra",
         slideshow_to_images: bool = True,
         twitter_live_photo: bool = False,
         prefetch_covers_enabled: bool = False,
@@ -507,6 +508,7 @@ class ParsePipeline:
         self._save_metadata = save_metadata
         self._slideshow_keep_music = slideshow_keep_music
         self._hdr_passthrough = hdr_passthrough
+        self._video_quality = video_quality
         self._slideshow_to_images = slideshow_to_images
         self._twitter_live_photo = twitter_live_photo
         self._prefetch_covers_enabled = prefetch_covers_enabled
@@ -831,7 +833,7 @@ class ParsePipeline:
         try:
             return await self._step(
                 "解析",
-                lambda: ps.parse(self._url, hdr_passthrough=self._hdr_passthrough),
+                lambda: ps.parse(self._url, hdr_passthrough=self._hdr_passthrough, video_quality=self._video_quality),
                 timeout=PARSE_STEP_TIMEOUT,
             )
         finally:

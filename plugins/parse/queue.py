@@ -90,7 +90,8 @@ def form_signature(config: object) -> str:
         "slideshow_keep_music", "hdr_passthrough", "article_rich_text",
         "rich_mode", "rich_media_mode", "twitter_live_photo", "video_cover",
     )
-    return ",".join(f"{f}={int(bool(getattr(config, f, False)))}" for f in fields)
+    base = ",".join(f"{f}={int(bool(getattr(config, f, False)))}" for f in fields)
+    return f"{base},video_quality={getattr(config, 'video_quality', 'ultra')}"
 
 
 def done_key(req: ParseRequest) -> DoneKey:

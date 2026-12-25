@@ -407,3 +407,22 @@ def test_douyin_select_prefers_h264_same_resolution():
     vd2 = {"bit_rate": [entry("https://x/hevc", 2160, 3840, 1, is_bytevc1=1),
                         entry("https://x/low", 1080, 1920, 9, is_h265=0)]}
     assert select_video_entry(vd2)["play_addr"]["url_list"] == ["https://x/hevc"]  # 最高档只有HEVC仍取最高
+
+
+def test_douyin_quality_caps():
+    from parsers.fork_douyin import select_video_entry, video_quality_context
+
+    def entry(url, w, h, **kw):
+        return {"play_addr": {"url_list": [url], "width": w, "height": h, "data_size": 1}, **kw}
+
+    vd = {"bit_rate": [
+        entry("https://x/4k-hevc", 3840, 2160, is_h265=1),
+        entry("https://x/1080-hevc", 1920, 1080, is_h265=1),
+        entry("https://x/1080-h264", 1920, 1080, is_h265=0),
+        entry("https://x/720-h264", 1280, 720, is_h265=0),
+    ]}
+    assert select_video_entry(vd)["play_addr"]["url_list"] == ["https://x/4k-hevc"]
+    with video_quality_context("high"):
+        assert select_video_entry(vd)["play_addr"]["url_list"] == ["https://x/1080-h264"]
+    with video_quality_context("normal"):
+        assert select_video_entry(vd)["play_addr"]["url_list"] == ["https://x/720-h264"]

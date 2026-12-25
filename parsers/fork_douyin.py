@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
@@ -133,6 +135,18 @@ def _extract_article(detail: dict) -> tuple[str, str] | None:
     return title, markdown
 
 
+_video_quality_ctx: ContextVar[str] = ContextVar("video_quality", default="ultra")
+
+
+@contextmanager
+def video_quality_context(quality: str):
+    token = _video_quality_ctx.set(str(quality or "ultra"))
+    try:
+        yield
+    finally:
+        _video_quality_ctx.reset(token)
+
+
 def _is_hevc_entry(entry: dict) -> bool:
     return bool(entry.get("is_h265") or entry.get("is_bytevc1"))
 
@@ -153,6 +167,14 @@ def select_video_entry(video_data: dict) -> dict | None:
         pa = e.get("play_addr") or {}
         return _safe_int(pa.get("width")) * _safe_int(pa.get("height"))
 
+    cap = {"high": 1080, "normal": 720}.get(_video_quality_ctx.get())
+    if cap:
+        def short_side(e: dict) -> int:
+            pa = e.get("play_addr") or {}
+            return min(_safe_int(pa.get("width")), _safe_int(pa.get("height"))) or 10**9
+
+        under = [e for e in entries if short_side(e) <= cap]
+        entries = under or [min(entries, key=short_side)]
     top = max(pixels(e) for e in entries)
     same = [e for e in entries if pixels(e) == top]
     same.sort(

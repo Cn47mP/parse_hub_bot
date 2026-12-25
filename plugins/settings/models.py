@@ -24,6 +24,7 @@ PARSE_MODE_COMMANDS: dict[ParseMode, str] = {
 class CfgAction(StrEnum):
     SELECT_TARGET = "t"
     SET_MODE = "m"
+    SET_QUALITY = "q"
     TOGGLE_BOOL = "b"
     TOGGLE_PLATFORM = "p"
     OPEN_PAGE = "o"
@@ -287,6 +288,12 @@ SWITCH_GROUPS = (
     SwitchGroupDTO(t_("错误日志"), ("el", "he")),
 )
 EXPAND_MODE = "mode"
+EXPAND_QUALITY = "quality"
+QUALITY_LABELS = {"ultra": "超高画质", "high": "高画质", "normal": "普通画质"}
+QUALITY_DESC = t_(
+    "超高画质取最高分辨率（2K/4K 档多为 HEVC，需转码较慢）；"
+    "高画质封顶 1080p、优先 H.264 直发；普通画质封顶 720p。"
+)
 EXPAND_PLATFORM = "plat"
 MODE_DESC = t_("直接发送链接时使用的解析方式，使用命令时以命令为准。")
 PLATFORM_DESC = t_("关闭后，发送该平台的链接不会被自动解析。")

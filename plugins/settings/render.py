@@ -31,9 +31,12 @@ from plugins.settings.models import (
     BOOL_SWITCH_MAP,
     EXPAND_MODE,
     EXPAND_PLATFORM,
+    EXPAND_QUALITY,
     MODE_DESC,
     PARSE_MODE_COMMANDS,
     PLATFORM_DESC,
+    QUALITY_DESC,
+    QUALITY_LABELS,
     SWITCH_GROUPS,
     CfgAction,
     CfgPage,
@@ -138,6 +141,8 @@ def build_cfg_rich_message(
     basic_items = []
     if "default_mode" in vm.allowed_fields:
         basic_items.append((EXPAND_MODE, _t("默认解析模式")))
+    if "video_quality" in vm.allowed_fields:
+        basic_items.append((EXPAND_QUALITY, _t("视频画质")))
     if "disabled_platforms" in vm.allowed_fields:
         basic_items.append((EXPAND_PLATFORM, _t("平台管理")))
     if basic_items:
@@ -233,6 +238,23 @@ def _right_cell(_t: PreLocaleSelector, vm: SettingsViewModel, code: str, expande
                 )
             )
         return _r(content)
+    if code == EXPAND_QUALITY:
+        content = []
+        for value, label in QUALITY_LABELS.items():
+            if content:
+                content.append(_r(" "))
+            content.append(
+                RichTextButton(
+                    _button(
+                        _t(label),
+                        cfg_callback_data(CfgAction.SET_QUALITY, value, vm.target, expanded=expanded),
+                        ButtonStyle.PRIMARY
+                        if str(vm.config.video_quality) == value
+                        else ButtonStyle.DEFAULT,
+                    )
+                )
+            )
+        return _r(content)
     if code == EXPAND_PLATFORM:
         platforms = list(Platform)
         disabled_platforms = set(vm.config.disabled_platforms)
@@ -277,6 +299,8 @@ def _expanded_blocks(_t: PreLocaleSelector, code: str) -> list[InputRichBlock]:
                 ]
             ),
         ]
+    if code == EXPAND_QUALITY:
+        return [InputRichBlockParagraph(text=_r(QUALITY_DESC[_t.locale]))]
     if code == EXPAND_PLATFORM:
         return [InputRichBlockParagraph(text=_r(PLATFORM_DESC[_t.locale]))]
     switch = BOOL_SWITCH_MAP[code]

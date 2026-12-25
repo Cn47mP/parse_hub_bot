@@ -254,7 +254,9 @@ async def _guest_parse(
 
     parse_result = await parse_cache.get(raw_url)
     if parse_result is None:
-        parse_result = await ParseService().parse(query, timeout=60, hdr_passthrough=config.hdr_passthrough)
+        parse_result = await ParseService().parse(query, timeout=60, hdr_passthrough=config.hdr_passthrough,
+            video_quality=str(config.video_quality),
+        )
         await parse_cache.set(raw_url, parse_result)
 
     if isinstance(parse_result, RichTextParseResult) or not to_list(parse_result.media):
@@ -277,6 +279,7 @@ async def _guest_parse(
             singleflight=singleflight,
             slideshow_keep_music=config.slideshow_keep_music,
             hdr_passthrough=config.hdr_passthrough,
+            video_quality=str(config.video_quality),
             twitter_live_photo=config.twitter_live_photo,
             richtext_skip_download=config.article_rich_text,
             t=_t,

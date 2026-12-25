@@ -8,6 +8,12 @@ from db.models.settings import SettingsScope
 CURRENT_SCHEMA_VERSION = 1
 
 
+class VideoQuality(StrEnum):
+    ULTRA = "ultra"  # 超高画质：最高分辨率（2K/4K 档多为 HEVC，需转码）
+    HIGH = "high"  # 高画质：封顶 1080p，优先 H.264 直发
+    NORMAL = "normal"  # 普通画质：封顶 720p，优先 H.264 直发
+
+
 class ParseMode(StrEnum):
     PREVIEW = "preview"
     RAW = "raw"
@@ -159,6 +165,12 @@ class SettingsConfig(BaseModel):
         ConfigMetadata(ALL_SCOPES, MergeStrategy.PREFERENCE),
     ] = False
 
+    video_quality: Annotated[
+        VideoQuality,
+        Field(description="视频画质：超高=最高分辨率，高=1080p，普通=720p"),
+        ConfigMetadata(ALL_SCOPES, MergeStrategy.PREFERENCE),
+    ] = VideoQuality.ULTRA
+
     hide_error: Annotated[
         bool,
         Field(description="解析错误时不发送错误日志消息"),
@@ -199,6 +211,7 @@ class ConfigPatch(TypedDict, total=False):
     slideshow_keep_music: bool
     twitter_live_photo: bool
     hdr_passthrough: bool
+    video_quality: VideoQuality
 
 
 def get_config_metadata(field_name: str) -> ConfigMetadata:
