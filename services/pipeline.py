@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import inspect
 import shutil
 import stat
@@ -313,6 +314,9 @@ class PipelineResult:
     # None 表示未预下载，发送层按旧路径现下。cover_dir 随 cleanup 清理。
     prepared_covers: dict[int, str] | None = None
     cover_dir: tempfile.TemporaryDirectory | None = None
+    # 缺图发送（C2/C10）：原图集缺失下标与 processed 对应原下标
+    missing_indices: list[int] = field(default_factory=list)
+    media_indices: list[int] = field(default_factory=list)
 
     def cleanup(self) -> None:
         """同步清理（发送层同步调用，保持接口不变）。
@@ -482,6 +486,8 @@ class ParsePipeline:
         slideshow_to_images: bool = True,
         twitter_live_photo: bool = False,
         prefetch_covers_enabled: bool = False,
+        allow_missing_media: bool = False,
+        only_media_indices: list[int] | None = None,
         t: PreLocaleSelector,
     ):
         """
@@ -504,6 +510,9 @@ class ParsePipeline:
         self._slideshow_to_images = slideshow_to_images
         self._twitter_live_photo = twitter_live_photo
         self._prefetch_covers_enabled = prefetch_covers_enabled
+        self._allow_missing_media = allow_missing_media
+        self._only_media_indices = only_media_indices
+        self._media_index_map: list[int] | None = None
         self._cover_task: asyncio.Task[dict[int, str]] | None = None
         self._cover_dir: tempfile.TemporaryDirectory | None = None
         self._t = t
@@ -741,6 +750,12 @@ class ParsePipeline:
         parse_result = self._maybe_convert_twitter_live_photos(parse_result)
         # 解析器已知源视频只有 HDR（如 YouTube 格式全是 HDR 档）：
         # 下载开始前就把提示挂上，「下载中」消息里能看到。
+        if self._only_media_indices is not None:
+            # 补图重试：只下载缺失下标（重新解析拿新签名）
+            refs = to_list(parse_result.media)
+            self._media_index_map = [i for i in self._only_media_indices if 0 <= i < len(refs)]
+            parse_result = copy.copy(parse_result)
+            parse_result.media = [refs[i] for i in self._media_index_map]
         if getattr(parse_result, "hdr_only", False):
             self._set_hdr_notice(HDR_ONLY_NOTICE)
 
@@ -967,6 +982,7 @@ class ParsePipeline:
                         parse_result.name,
                         proxy=proxy,
                         progress_cb=progress_cb,
+                        allow_missing=self._allow_missing_media,
                     )
                 # YouTube 的 yt-dlp 选流参数在下载段才求值，HDR 开关
                 # 必须在这里再注入一次；只注入解析段会在下载时读到
@@ -1166,6 +1182,16 @@ class ParsePipeline:
             # 未预下载却留了 cover_dir：直接清掉不泄漏临时目录
             await asyncio.to_thread(cover_dir.cleanup)
             cover_dir = None
+        raw_missing = list(getattr(download_result, "missing_indices", []) or [])
+        if self._media_index_map is not None:
+            missing = [self._media_index_map[i] for i in raw_missing if i < len(self._media_index_map)]
+            media_indices = [
+                idx for pos, idx in enumerate(self._media_index_map) if pos not in set(raw_missing)
+            ]
+        else:
+            missing = raw_missing
+            total_refs = len(to_list(parse_result.media))
+            media_indices = [i for i in range(total_refs) if i not in set(missing)]
         return PipelineResult(
             parse_result=parse_result,
             processed_list=processed_list,
@@ -1173,6 +1199,8 @@ class ParsePipeline:
             source_parse_result=source_parse_result,
             prepared_covers=covers,
             cover_dir=cover_dir if covers is not None else None,
+            missing_indices=missing,
+            media_indices=media_indices,
         )
 
     async def _step[T](

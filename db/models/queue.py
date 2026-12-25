@@ -58,6 +58,8 @@ class ParseQueuePending(Base):
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     """已自动重试次数（失败退避重入队时 +1，成功或超次删行）。"""
     next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    partial_state: Mapped[str | None] = mapped_column(Text, nullable=True)
+    """缺图补全状态 JSON（C2/C10），重启恢复带上。"""
     """下次自动重试时间；重启恢复时据此判断是否仍在退避期。"""
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), index=True

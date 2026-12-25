@@ -150,6 +150,7 @@ async def send_media(
         parse_result=CacheParseResult(title=parse_result.title, content=parse_result.content),
         media=media_list,
         rich_media=is_rich_media_result(parse_result),
+        sent_message_ids=list(sender.sent_message_ids),
     )
 
 

@@ -25,7 +25,7 @@ from pyrogram.errors import (
     SendMediaInvalid,
     TtlMediaInvalid,
 )
-from pyrogram.types import InputRichMessage
+from pyrogram.types import InputMediaPhoto, InputRichMessage
 
 from core import bs
 from log import logger
@@ -36,6 +36,7 @@ from plugins.helpers import (
     filter_rich_markdown_images,
     format_label,
     is_decorative_image_file,
+    plan_caption,
     split_text_chunks,
 )
 from plugins.parse.cache import split_article_text
@@ -55,7 +56,7 @@ from repo.settings import ParseMode
 from services import CacheEntry, CacheParseResult, ParsePipeline, ParseService
 from services.cache import parse_cache, persistent_cache
 from services.lanes import Lane, classify_lane, send_lock
-from services.parser import mark_no_auto_retry, mark_partial_failure
+from services.parser import mark_missing_media, mark_no_auto_retry, mark_partial_failure
 from utils.helpers import PartialSendError, to_list
 from utils.rate_limit import ParseRateLimitExceeded
 
@@ -275,6 +276,12 @@ async def run_pipeline(
         prefetch_covers_enabled=(
             getattr(req, "mode", None) == ParseMode.PREVIEW
             and bool(getattr(getattr(req, "config", None), "video_cover", False))
+        ),
+        allow_missing_media=getattr(req, "mode", None) == ParseMode.PREVIEW,
+        only_media_indices=(
+            list(req.partial_state.get("missing_indices") or [])
+            if getattr(req, "partial_state", None)
+            else None
         ),
         t=req.t_,
     )
@@ -504,6 +511,77 @@ async def handle_article_plain(
     return True
 
 
+async def _send_completed_album(
+    req: ParseRequest,
+    sender: MessageSender,
+    reporter: MessageStatusReporter,
+    result: PipelineResult,
+    parse_result: object,
+    caption: str,
+    raw_url: str,
+) -> bool:
+    """缺图补全（C2/C10）：已发 file_id + 新补图组完整相册，成功后删旧缺图相册。"""
+    from itertools import batched
+
+    state = req.partial_state or {}
+    missing = list(state.get("missing_indices") or [])
+    old_cache = list(state.get("cache_media") or [])
+    # 新补图 processed 与 result.media_indices 对齐
+    new_files = {}
+    for idx, processed in zip(result.media_indices, result.processed_list, strict=False):
+        paths = processed.output_paths or [processed.source.path]
+        new_files[idx] = str(paths[0])
+    total = int(state.get("total") or (len(old_cache) + len(missing)))
+    items: list[InputMediaPhoto] = []
+    cache_media = []
+    from services import CacheMedia, CacheMediaType
+
+    old_iter = iter(old_cache)
+    for idx in range(total):
+        if idx in missing:
+            items.append(InputMediaPhoto(media=new_files[idx]))
+            cache_media.append(None)  # 发送后按消息回填
+        else:
+            entry = next(old_iter)
+            items.append(InputMediaPhoto(media=entry["file_id"]))
+            cache_media.append(
+                CacheMedia(type=CacheMediaType(entry["type"]), file_id=entry["file_id"])
+            )
+    caption, overflow = plan_caption(caption)
+    sent_msgs = []
+    batches = list(batched(items, 10))
+    for batch_idx, batch in enumerate(batches):
+        batch = list(batch)
+        if batch_idx == len(batches) - 1:
+            batch[-1].caption = caption
+        await sender.upload_photo()
+        sent_msgs.extend(await sender.media_group(batch))
+    await sender.overflow_text(overflow)
+    # 回填新补图 file_id 写完整缓存
+    from plugins.parse.cache import cache_media_from_message
+
+    for pos, msg in enumerate(sent_msgs):
+        if pos < len(cache_media) and cache_media[pos] is None:
+            cache_media[pos] = cache_media_from_message(msg)
+    complete_media = [c for c in cache_media if c is not None]
+    await _best_effort_cache_set(
+        cache_key_url(raw_url, req),
+        CacheEntry(
+            parse_result=CacheParseResult(title=parse_result.title, content=parse_result.content),
+            media=complete_media,
+        ),
+    )
+    # 删旧缺图相册（完整版已送达后才删）
+    chat_id = req.chat_id
+    for msg_id in state.get("sent_message_ids") or []:
+        try:
+            await req.cli.delete_messages(chat_id, int(msg_id))
+        except Exception as e:
+            logger.warning(f"删除缺图旧相册失败（忽略）: msg_id={msg_id}, error={e}")
+    await _best_effort_dismiss(reporter)
+    return True
+
+
 async def handle_plain_result(
     req: ParseRequest,
     sender: MessageSender,
@@ -548,7 +626,12 @@ async def handle_plain_result(
     if req.mode == ParseMode.ZIP:
         return await send_zip(sender, result, reporter, _t=req.t_, custom_content=req.custom_content)
 
-    if req.config.rich_media_mode and is_rich_media_result(parse_result):
+    if (
+        req.config.rich_media_mode
+        and is_rich_media_result(parse_result)
+        and not result.missing_indices
+        and not req.partial_state
+    ):
         rich_outcome = await try_rich_media(req, sender, reporter, result, parse_result, raw_url)
         if rich_outcome is True:
             return True
@@ -559,9 +642,52 @@ async def handle_plain_result(
     logger.debug(f"开始上传媒体: media_count={len(result.processed_list)}")
     await reporter.report(req.t_("上 传 中..."))
     try:
+        if req.partial_state:
+            if result.missing_indices:
+                if req.attempt < 3:
+                    state = dict(req.partial_state)
+                    state["missing_indices"] = result.missing_indices
+                    mark_missing_media(state)
+                    logger.info(f"补图仍缺 {len(result.missing_indices)} 张, 继续重试")
+                    return False
+                await sender.text_no_preview(
+                    f"⚠️ 图集仍缺 {len(result.missing_indices)} 张，已保留先前发送的缺图版。"
+                )
+                await _best_effort_dismiss(reporter)
+                return True
+            return await _send_completed_album(
+                req, sender, reporter, result, parse_result, caption, raw_url
+            )
+        if result.missing_indices:
+            note = (
+                f"\n\n⚠️ 图集缺 {len(result.missing_indices)} 张，正在重试补全，"
+                "补齐后将删除本条并发送完整版。"
+                if req.attempt < 3
+                else f"\n\n⚠️ 图集缺 {len(result.missing_indices)} 张。"
+            )
+            caption = caption + note
         media_cache_entry = await send_media(
             sender, parse_result, result.processed_list, caption, _t=req.t_, prepared_covers=prepared_covers
         )
+        if result.missing_indices and req.attempt < 3:
+            # 缺图先发不写缓存/不记完成，队列重试补全（C2/C10）
+            mark_missing_media(
+                {
+                    "missing_indices": result.missing_indices,
+                    "sent_message_ids": (
+                        media_cache_entry.sent_message_ids if media_cache_entry else []
+                    ),
+                    "cache_media": [
+                        {"type": str(m.type), "file_id": m.file_id}
+                        for m in (media_cache_entry.media or [])
+                    ]
+                    if media_cache_entry
+                    else [],
+                    "total": len(result.media_indices) + len(result.missing_indices),
+                }
+            )
+            await _best_effort_dismiss(reporter)
+            return False
         if media_cache_entry:
             await _best_effort_cache_set(cache_key_url(raw_url, req), media_cache_entry)
         await _best_effort_dismiss(reporter)

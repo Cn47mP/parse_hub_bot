@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from easy_ai18n import PreLocaleSelector
 
@@ -28,6 +28,8 @@ class ParseRequest:
     custom_content: str = ""
     attempt: int = 0
     """已自动重试次数（队列失败退避重入队时递增，上限见 queue.MAX_AUTO_RETRIES）。"""
+    partial_state: dict[str, Any] | None = None
+    """缺图补全状态（C2/C10）：missing_indices/sent_message_ids/cache_media。"""
 
     @property
     def chat_id(self) -> int | None:

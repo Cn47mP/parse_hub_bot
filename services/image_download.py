@@ -100,6 +100,7 @@ async def download_images_parallel(
     proxy: str | None = None,
     concurrency: int = 4,
     progress_cb: ProgressCallback | None = None,
+    allow_missing: bool = False,
 ) -> DownloadResult:
     safe_name = _safe_name(name)
     # 目录名带唯一后缀：同名作品并发时旧 exists 检查+mkdir 非原子，
@@ -210,7 +211,7 @@ async def download_images_parallel(
                     status in (404, 410)
                     or getattr(e, "permanent_failure", False)
                 )
-                if permanent:
+                if permanent and not allow_missing:
                     from services.parser import mark_permanent_failure
 
                     mark_permanent_failure()
@@ -223,6 +224,20 @@ async def download_images_parallel(
                     wrapped.permanent_failure = True  # type: ignore[attr-defined]
                 raise wrapped from e
 
+        if allow_missing:
+            # 缺图发送（C2/C10）：单图失败不陪葬整批，收集缺失下标
+            # 交上层先发已有、队列重试补全；全部失败才抛。
+            outcomes = await asyncio.gather(
+                *(one(i, ref) for i, ref in enumerate(refs)), return_exceptions=True
+            )
+            missing = [i for i, r in enumerate(results) if r is None]
+            if len(missing) == len(refs):
+                first_error = next((o for o in outcomes if isinstance(o, BaseException)), None)
+                await asyncio.to_thread(shutil.rmtree, output_dir, ignore_errors=True)
+                raise RuntimeError(f"全部图片下载失败: {first_error}") from first_error
+            result = DownloadResult([r for r in results if r is not None], output_dir)
+            result.missing_indices = missing  # type: ignore[attr-defined]
+            return result
         try:
             await gather_cancel_others(*(one(i, ref) for i, ref in enumerate(refs)))
         except BaseException:

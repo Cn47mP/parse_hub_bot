@@ -9,7 +9,7 @@ import os
 import random
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, BinaryIO, ClassVar, cast
 
@@ -114,6 +114,8 @@ class MessageSender:
     msg: Message
     config: SettingsConfig
     delete_after_seconds: float | None = None
+    # 本轮已发消息 ID（缺图补全删旧相册用，C2/C10）
+    sent_message_ids: list[int] = field(default_factory=list)
 
     def delete_after(self, seconds: float | int | None) -> "MessageSender":
         if not seconds:
@@ -146,6 +148,9 @@ class MessageSender:
     async def _send_and_schedule_delete[T](self, send_coro_fn: Callable[[], Awaitable[T]]) -> T:
         sent = await self._send(send_coro_fn)
         if isinstance(sent, Message) or isinstance(sent, list):
+            for message in to_list(sent):
+                if getattr(message, "id", None):
+                    self.sent_message_ids.append(int(message.id))
             self._delete_later(sent)
         return sent
 

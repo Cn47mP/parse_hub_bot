@@ -401,7 +401,7 @@ def test_send_raw_partial_no_retry_and_trailing_text_best_effort(
             pass
 
     marked: list[bool] = []
-    monkeypatch.setattr(sender_modes, "mark_no_auto_retry", lambda: marked.append(True))
+    monkeypatch.setattr(sender_modes, "mark_partial_failure", lambda: marked.append(True))
     ok = asyncio.run(
         sender_modes.send_raw(cast(Any, _Sender()), cast(Any, result), cast(Any, _Reporter()),
                               _t=cast(Any, lambda s: s))

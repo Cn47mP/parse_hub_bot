@@ -423,6 +423,7 @@ _failure_flags: ContextVar[set[str] | None] = ContextVar("failure_flags", defaul
 
 def reset_permanent_failure() -> None:
     _failure_flags.set(set())
+    _missing_media_state.set(None)
 
 
 def _flags() -> set[str]:
@@ -458,6 +459,19 @@ def mark_partial_failure() -> None:
 def partial_failure_seen() -> bool:
     flags = _failure_flags.get()
     return flags is not None and "partial" in flags
+
+
+_missing_media_state: ContextVar[dict | None] = ContextVar("missing_media_state", default=None)
+
+
+def mark_missing_media(state: dict) -> None:
+    """缺图已先发、待队列重试补全（C2/C10）。"""
+    _missing_media_state.set(state)
+    _flags().add("missing_media")
+
+
+def missing_media_state() -> dict | None:
+    return _missing_media_state.get()
 
 
 def auto_retry_blocked() -> bool:

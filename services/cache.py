@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from core import bs
 from db import get_session
@@ -130,6 +130,8 @@ class CacheEntry(BaseModel):
     # （批次 B #3）。旧条目无此字段 -> False，走旧路径自愈失效。
     article_plain: bool = False
     article_text: str = ""
+    # 本轮发送消息 ID（缺图补全用，不入持久缓存）
+    sent_message_ids: list[int] = Field(default_factory=list, exclude=True)
 
 
 class PersistentCache:

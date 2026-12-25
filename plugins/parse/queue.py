@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -760,6 +761,7 @@ class ParseQueue:
                 "delete_share_url_msg": req.delete_share_url_msg,
                 "custom_content": req.custom_content,
                 "attempts": req.attempt,
+                "partial_state": json.dumps(req.partial_state) if req.partial_state else None,
             }
             for req in requests
             if req.chat_id is not None
@@ -894,6 +896,9 @@ class ParseQueue:
                         delete_share_url_msg=bool(row.delete_share_url_msg),
                         custom_content=row.custom_content or "",
                         attempt=int(row.attempts or 0),
+                        partial_state=(
+                            json.loads(row.partial_state) if row.partial_state else None
+                        ),
                     )
                     next_at = row.next_retry_at
                     if next_at is not None:
@@ -1089,6 +1094,13 @@ class ParseQueue:
             self._pending_urls.discard(dedupe_key(req))
             logger.info(f"停机打断未完成任务, 保留待处理记录待重启恢复: url={req.url}, mode={req.mode}")
             return
+        from services.parser import missing_media_state
+
+        missing_state = missing_media_state() if not succeeded else None
+        if missing_state and req.attempt < MAX_AUTO_RETRIES:
+            # 缺图补全重试（C2/C10）：只下缺图，补齐删旧发完整
+            await self._schedule_retry(req, partial_state=missing_state)
+            return
         flood_wait = 0.0
         if not succeeded and not partial_failure_seen() and not permanent_failure_seen():
             from plugins.parse.sender_core import flood_cooldown_remaining
@@ -1110,10 +1122,16 @@ class ParseQueue:
         await self._record_result(req, succeeded=succeeded)
         await self._settle_message(req, succeeded=succeeded)
 
-    async def _schedule_retry(self, req: ParseRequest, delay: float | None = None) -> None:
+    async def _schedule_retry(
+        self, req: ParseRequest, delay: float | None = None, partial_state: dict | None = None
+    ) -> None:
         if delay is None:
             delay = RETRY_DELAYS[min(req.attempt, len(RETRY_DELAYS) - 1)]
-        retry_req = replace(req, attempt=req.attempt + 1)
+        retry_req = replace(
+            req,
+            attempt=req.attempt + 1,
+            partial_state=partial_state if partial_state is not None else req.partial_state,
+        )
         key = dedupe_key(req)
         row_key = _row_key(req)
         next_at = datetime.now(tz=UTC) + timedelta(seconds=delay)
@@ -1134,7 +1152,15 @@ class ParseQueue:
                             ParseQueuePending.url == row_key[4],
                             ParseQueuePending.custom_content == row_key[5],
                         )
-                        .values(attempts=retry_req.attempt, next_retry_at=next_at)
+                        .values(
+                            attempts=retry_req.attempt,
+                            next_retry_at=next_at,
+                            partial_state=(
+                                json.dumps(retry_req.partial_state)
+                                if retry_req.partial_state
+                                else None
+                            ),
+                        )
                     )
         except Exception as e:
             logger.warning(f"重试计数落库失败(进程内仍重试): url={req.url}, error={e}")

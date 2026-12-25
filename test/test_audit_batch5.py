@@ -323,3 +323,56 @@ def test_slowmode_wait_no_global_cooldown(monkeypatch):
 def test_hw_transcode_even_scale():
     cmd = build_hw_transcode_cmd(Path("/tmp/in.mp4"), Path("/tmp/out.mp4"), 100, 1081, "h264_nvenc", True)
     assert cmd[cmd.index("-vf") + 1] == "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+
+
+def test_image_download_allow_missing_collects_indices(monkeypatch, tmp_path):
+    # C2/C10: 一张坏不陪葬整批，缺失下标交上层补全
+    import io
+
+    from PIL import Image
+
+    class _Resp:
+        def __init__(self, ok: bool):
+            self._ok = ok
+
+        def raise_for_status(self):
+            if not self._ok:
+                err = RuntimeError("404")
+                err.status_code = 404  # type: ignore[attr-defined]
+                raise err
+
+        async def aiter_bytes(self, n):
+            buf = io.BytesIO()
+            Image.new("RGB", (2, 2)).save(buf, "JPEG")
+            yield buf.getvalue()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def stream(self, method, url, **k):
+            return _Resp("bad" not in url)
+
+    monkeypatch.setattr(image_download.httpx, "AsyncClient", _Client)
+    refs = [
+        ImageRef(url="https://x/1.jpg", ext="jpg"),
+        ImageRef(url="https://x/bad.jpg", ext="jpg"),
+        ImageRef(url="https://x/3.jpg", ext="jpg"),
+    ]
+    result = asyncio.run(
+        image_download.download_images_parallel(refs, tmp_path, "album", allow_missing=True)
+    )
+    assert result.missing_indices == [1]
+    assert len(result.media) == 2
