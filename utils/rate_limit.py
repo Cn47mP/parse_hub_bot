@@ -111,10 +111,9 @@ class ParseRateLimiter:
         notify_until: float,
         now: float,
     ) -> ParseRateLimitExceeded:
-        should_notify = now >= state.limited_notify_until
-        if should_notify:
-            state.limited_notify_until = notify_until
-        return ParseRateLimitExceeded(retry_after, should_notify=should_notify)
+        # 逐条提示（A6）：每条被拒都通知，不只第一条
+        state.limited_notify_until = notify_until
+        return ParseRateLimitExceeded(retry_after, should_notify=True)
 
     @staticmethod
     def _reset(state: _UserParseRateLimitState) -> None:

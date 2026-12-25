@@ -139,6 +139,10 @@ def cache_key_url(raw_url: str, req_or_config: object) -> str:
     # HDR 直通与转码产物形态不同（原文件 vs H.264），分开缓存
     if getattr(config, "hdr_passthrough", False):
         suffix += "#hdr_passthrough=1"
+    if getattr(config, "rich_media_mode", False):
+        suffix += "#rich_media=1"
+    if getattr(config, "video_cover", False):
+        suffix += "#video_cover=1"
     if not getattr(config, "article_rich_text", True):
         suffix += "#article_plain=1"
     elif getattr(config, "rich_mode", False):

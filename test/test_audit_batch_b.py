@@ -682,7 +682,7 @@ def test_dedupe_custom_content_and_xsec(monkeypatch: Any) -> None:
     asyncio.run(main())
 
 
-def test_done_custom_content_asymmetric(monkeypatch: Any) -> None:
+def test_done_custom_content_exact(monkeypatch: Any) -> None:
     _install_db(monkeypatch)
     q = _started_queue()
     msg = FakeMsg()
@@ -690,8 +690,8 @@ def test_done_custom_content_asymmetric(monkeypatch: Any) -> None:
     q._add_done(done_key(_req(msg, url, custom_content="文案A")))
 
     async def main() -> None:
-        # 普通重发（无文案）：任意完成记录都跳过
-        assert await q.submit([_req(FakeMsg(msg_id=9010), url)]) == 0
+        # 普通重发（无文案）：与带文案产物不同，入队（A5 精确匹配）
+        assert await q.submit([_req(FakeMsg(msg_id=9010), url)]) == 1
         # 同文案重发：跳过
         assert await q.submit([_req(FakeMsg(msg_id=9011), url, custom_content="文案A")]) == 0
         # 新文案：是新产物，入队

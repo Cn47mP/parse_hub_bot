@@ -229,7 +229,11 @@ async def _handle_parse_request(req: ParseRequest) -> bool:
 
 
 def _get_parse_user_id(req: ParseRequest) -> int | None:
-    return req.chat_id
+    # 限速键 user_id（A6）：群内不共享；自动重试不计限速
+    if getattr(req, "attempt", 0) > 0:
+        return None
+    from_user = getattr(req.msg, "from_user", None)
+    return from_user.id if from_user is not None else req.chat_id
 
 
 @parse_rate_limit(_get_parse_user_id)

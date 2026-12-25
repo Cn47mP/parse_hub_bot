@@ -66,7 +66,7 @@ DedupeKey = tuple[int, int, str, bool, str, str]
 # 发送（批次 B #2）。含 custom_content 但判定不对称（见 _is_done）：
 # 带文案的请求只认同文案的完成记录（新文案是新产物），不带文案的
 # 认任意完成记录（普通重发跳过语义不变）。
-DoneKey = tuple[int, int, str, str, str]
+DoneKey = tuple[int, int, str, str, str, str]
 # (user_id, chat_id, mode, url_归一化, custom_content)
 # pending 行定位键（原 URL）：删行/改重试计数时精确匹配 DB 行。
 _RowKey = tuple[int, int, str, bool, str, str]
@@ -84,6 +84,15 @@ def dedupe_key(req: ParseRequest) -> DedupeKey:
     )
 
 
+def form_signature(config: object) -> str:
+    """形态签名（A5/A9 统一口径）：影响产物形态的开关拼串。"""
+    fields = (
+        "slideshow_keep_music", "hdr_passthrough", "article_rich_text",
+        "rich_mode", "rich_media_mode", "twitter_live_photo", "video_cover",
+    )
+    return ",".join(f"{f}={int(bool(getattr(config, f, False)))}" for f in fields)
+
+
 def done_key(req: ParseRequest) -> DoneKey:
     return (
         parse_user_key(req),
@@ -91,6 +100,7 @@ def done_key(req: ParseRequest) -> DoneKey:
         str(req.mode),
         normalize_done_url(req.url),
         req.custom_content or "",
+        form_signature(getattr(req, "config", None)),
     )
 
 
@@ -123,6 +133,7 @@ def _row_done_key(row: ParseQueuePending) -> DoneKey:
         str(row.mode),
         normalize_done_url(row.url),
         row.custom_content or "",
+        "",
     )
 
 
@@ -268,11 +279,12 @@ class ParseQueue:
         )
 
     def _is_done(self, key: DoneKey) -> bool:
-        """已完成判定（不对称）：带自定义文案只认同文案完成记录；
-        不带文案认任意文案的完成记录，普通重发一律跳过。"""
-        if key[4]:
-            return key in self._done_urls
-        return self._done_any_counts.get(key[:4], 0) > 0
+        """已完成判定（A5）：文案与形态都精确匹配才跳过；旧记录
+        form 为空按同文案匹配（存量兼容）。改 /cfg 形态重发重新解析。"""
+        if key in self._done_urls:
+            return True
+        legacy = (*key[:5], "")
+        return legacy in self._done_urls
 
     def _add_done(self, key: DoneKey) -> None:
         if key in self._done_urls:
@@ -983,6 +995,7 @@ class ParseQueue:
                         ParseQueueDone.mode,
                         ParseQueueDone.url,
                         ParseQueueDone.custom_content,
+                        ParseQueueDone.form_key,
                     )
                     .order_by(ParseQueueDone.finished_at.desc())
                     .limit(DONE_MEMORY_LIMIT)
@@ -991,9 +1004,9 @@ class ParseQueue:
             self._done_urls = {}
             self._done_any_counts = {}
             # 查询是新->旧，倒序灌入使 FIFO 淘汰顺序与完成时间一致
-            for uid, cid, mode, url, custom in reversed(loaded):
+            for uid, cid, mode, url, custom, form in reversed(loaded):
                 self._add_done(
-                    (int(uid), int(cid), str(mode), normalize_done_url(url), custom or "")
+                    (int(uid), int(cid), str(mode), normalize_done_url(url), custom or "", form or "")
                 )
         except Exception as e:
             self._done_urls = {}
@@ -1262,6 +1275,7 @@ class ParseQueue:
                                 mode=mode,
                                 url=url,
                                 custom_content=custom_content,
+                                form_key=done_key(req)[5],
                             )
                             .on_conflict_do_nothing()
                         )

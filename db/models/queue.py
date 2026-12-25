@@ -28,7 +28,9 @@ class ParseQueueDone(Base):
     """用户原始分享链接(req.url), 不是 raw_url"""
 
     custom_content: Mapped[str] = mapped_column(Text, primary_key=True, default="")
-    """自定义文案；判定不对称见 queue._is_done。"""
+    """自定义文案；判定见 queue._is_done。"""
+    form_key: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    """形态签名（A5）：改 /cfg 形态后重发同链接重新解析。"""
 
     finished_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
