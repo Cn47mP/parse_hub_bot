@@ -55,7 +55,7 @@ from plugins.parse.sender import (
 from repo.settings import ParseMode
 from services import CacheEntry, CacheParseResult, ParsePipeline, ParseService
 from services.cache import parse_cache, persistent_cache
-from services.lanes import media_priority, send_lock
+from services.lanes import Lane, classify_lane, send_lock
 from services.parser import mark_missing_media, mark_no_auto_retry, mark_partial_failure
 from utils.helpers import PartialSendError, to_list
 from utils.rate_limit import ParseRateLimitExceeded
@@ -349,7 +349,7 @@ async def dispatch_result(
         prepared_covers, cover_dir = await prepare_covers(sender, parse_result, result.processed_list)
     try:
         async with send_lock(
-            req.chat_id, priority=media_priority(parse_result)
+            req.chat_id, priority=classify_lane(parse_result) is Lane.IMAGE
         ):
             t_send = time.monotonic()
             sent = await handle_plain_result(

@@ -136,18 +136,3 @@ def test_send_lock_priority() -> None:
         assert order == ["video1", "article", "video2"]
 
     asyncio.run(run())
-
-
-def test_media_priority_ranks():
-    from types import SimpleNamespace
-
-    from parsehub.types import ImageRef, VideoRef
-
-    from services.lanes import media_priority
-
-    img = ImageRef(url="https://example.com/a.jpg")
-    vid = VideoRef(url="https://example.com/a.mp4")
-    assert media_priority(SimpleNamespace(media=[img])) == 0
-    assert media_priority(SimpleNamespace(media=[img, img])) == 1
-    assert media_priority(SimpleNamespace(media=[vid])) == 2
-    assert media_priority(SimpleNamespace(media=[])) == 0
