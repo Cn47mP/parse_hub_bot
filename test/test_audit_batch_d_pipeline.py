@@ -187,23 +187,26 @@ def test_near_complete_remaining_too_large_not_exempt(tmp_path):
     asyncio.run(main())
 
 
-def test_near_complete_exemption_expires(tmp_path):
+def test_near_complete_exemption_has_no_time_cap(tmp_path):
+    # C6: 近完成滴速尾段不设豁免总时长，只看进展；慢慢下完不被掐
     cb = PipelineProgressCallback(cast(Any, _Reporter()), _t=cast(Any, lambda s: s))
 
     async def drip_tail():
-        await cb(950, 1000, "bytes")
-        while True:
+        current = 950
+        await cb(current, 1000, "bytes")
+        while current < 1000:
             await asyncio.sleep(0.05)
+            current += 2
+            await cb(current, 1000, "bytes")
+        return "done"
 
     async def main():
-        start = time.monotonic()
-        with pytest.raises(DownloadStallError, match="滴速"):
-            await run_with_stall_watchdog(
-                drip_tail, tmp_path, cb, stall_timeout=60, poll_interval=0.05,
-                rate_window=0.3, min_rate_bytes=100 * 1024,
-                near_complete_max_seconds=0.3,
-            )
-        assert time.monotonic() - start < 5
+        result = await run_with_stall_watchdog(
+            drip_tail, tmp_path, cb, stall_timeout=60, poll_interval=0.05,
+            rate_window=0.3, min_rate_bytes=100 * 1024,
+            near_complete_max_seconds=0.3,
+        )
+        assert result == "done"
 
     asyncio.run(main())
 

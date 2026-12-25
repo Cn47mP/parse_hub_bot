@@ -169,7 +169,7 @@ async def run_with_stall_watchdog[T](
     min_rate_bytes: float = DOWNLOAD_MIN_RATE_BYTES,
     max_total_bytes: int = MAX_DOWNLOAD_TOTAL_BYTES,
     near_complete_max_remaining: int = DOWNLOAD_RATE_NEAR_COMPLETE_MAX_REMAINING,
-    near_complete_max_seconds: float = DOWNLOAD_RATE_NEAR_COMPLETE_MAX_SECONDS,
+    near_complete_max_seconds: float = 0.0,  # 兼容旧参数，已不设豁免总时长（C6）
 ) -> T:
     """跑下载协程，stall_timeout 秒无进展则取消并抛 DownloadStallError。
 
@@ -194,7 +194,6 @@ async def run_with_stall_watchdog[T](
     task = asyncio.ensure_future(action())
     # 吞吐采样：(时刻, 分配字节, 回调累计字节)
     samples: list[tuple[float, int, int]] = [(started_at, snapshot[2], 0)]
-    near_complete_since: float | None = None
     last_cb_generation = progress_cb.progress_generation if progress_cb else 0
     last_cb_cumulative = 0
     last_cb_growth_at = started_at
@@ -223,7 +222,6 @@ async def run_with_stall_watchdog[T](
                 if progress_cb.progress_generation != last_cb_generation:
                     # 换文件/重试重置：旧文件的 near-complete 豁免不带过来
                     last_cb_generation = progress_cb.progress_generation
-                    near_complete_since = None
             # 总量熔断：max(逻辑, 分配) 与下载后校验同口径（C7），
             # 预分配稀疏文件逻辑大小即最终大小，不等下载完成
             if max(current[1], current[2]) > max_total_bytes:
@@ -256,7 +254,6 @@ async def run_with_stall_watchdog[T](
                     cb_cumulative - base_cb if cb_fresh else current[2] - base_alloc
                 )
                 if delta / elapsed >= min_rate_bytes:
-                    near_complete_since = None
                     continue
                 remaining = cb_total - cb_current if cb_total > 0 else None
                 near_complete = (
@@ -266,10 +263,10 @@ async def run_with_stall_watchdog[T](
                     and remaining <= near_complete_max_remaining
                 )
                 if near_complete:
-                    if near_complete_since is None:
-                        near_complete_since = now
-                    if now - near_complete_since <= near_complete_max_seconds:
-                        continue
+                    # 近完成豁免不设总时长上限（审查复核 C6）：剩余
+                    # ≤10MB 滴速尾段掐掉重试从头下永远下不完；只看
+                    # 进展——真挂死由 60s 无进展看门狗兜底。
+                    continue
                 await _cancel_and_reap(task)
                 raise DownloadStallError(
                     f"下载 {rate_window:.0f}s 平均速率 {delta / elapsed / 1024:.0f}KB/s"
