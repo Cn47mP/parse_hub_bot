@@ -186,6 +186,8 @@ class BotSettings(BaseSettings):
         out: list[int] = []
         for i in items:
             n = int(i)  # type: ignore[arg-type]
+            if n <= 0:
+                raise ValueError(f"ALLOWED_USERS 含非法 ID: {n}（用户 ID 为正数）")
             if n not in out:
                 out.append(n)
         return out
@@ -202,12 +204,16 @@ class BotSettings(BaseSettings):
             raise ValueError("API_ID 必须是纯数字")
         return text
 
-    @field_validator("language")
+    @field_validator("language", mode="before")
     @classmethod
-    def language_init(cls, v: str) -> str:
-        if v not in SUPPORTED_LANGUAGES:
+    def language_init(cls, v: object) -> str:
+        # 大小写/下划线/简写归一（A12）：zh_CN、ZH-HANS、zh 都认
+        text = str(v).strip().lower().replace("_", "-")
+        aliases = {"zh": "zh-hans", "zh-cn": "zh-hans", "zh-tw": "zh-hant", "en": "en-us", "ja": "ja-jp", "ko": "ko-kr"}
+        text = aliases.get(text, text)
+        if text not in SUPPORTED_LANGUAGES:
             raise ValueError(f"LANGUAGE 不支持: {v!r}, 支持: {sorted(SUPPORTED_LANGUAGES)}")
-        return v
+        return text
 
     @field_validator("data_path", "download_dir", mode="before")
     @classmethod
@@ -249,3 +255,20 @@ ws = WatchdogSettings()
 # 改白名单只需编辑 .env 的 ALLOWED_USERS 并重启服务，无需改代码；
 # 注释或删除该行即关闭白名单（不作限制）。
 ALLOWED_PARSE_USERS: list[int] = list(bs.allowed_users)
+
+
+def allowed_users_empty_line_configured() -> bool:
+    """ALLOWED_USERS 行生效但为空（A2）：与注释掉区分，启动告警用。"""
+    import os
+
+    if "ALLOWED_USERS" in os.environ:
+        return not os.environ["ALLOWED_USERS"].strip().strip(",")
+    env_file = PROJECT_ROOT / ".env"
+    try:
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("ALLOWED_USERS="):
+                return not stripped.split("=", 1)[1].strip().strip(",").strip("'\"")
+    except OSError:
+        pass
+    return False

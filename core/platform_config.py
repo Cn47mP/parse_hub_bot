@@ -184,11 +184,39 @@ class PlatformsConfig(BaseModel):
 
     @classmethod
     def load_config(cls, file: Path) -> "PlatformsConfig":
+        # 启动降级（E2）：未知键/坏条目告警跳过继续跑，不因旧配置
+        # 残留键起不来；导入路径 parse_text 仍整份严格拒绝。
         try:
             return cls.read_file(file)
         except PlatformConfigError as e:
-            logger.error(str(e))
-            raise SystemExit(1) from e
+            logger.warning(f"platform_config.yaml 有误，降级加载: {e}")
+            try:
+                data = safe_load(file.read_text(encoding="utf-8")) if file.exists() else None
+            except Exception:
+                return cls()
+            if not isinstance(data, dict):
+                return cls()
+            cleaned = {k: v for k, v in data.items() if k in _TOP_LEVEL_KEYS}
+            raw_platforms = cleaned.get("platforms")
+            if isinstance(raw_platforms, dict):
+                kept = {}
+                for name, pdata in raw_platforms.items():
+                    if name not in KNOWN_PLATFORM_IDS or not isinstance(pdata, dict):
+                        logger.warning(f"跳过未知/坏平台配置: {name}")
+                        continue
+                    known = {k: v for k, v in pdata.items() if k in Platform.model_fields}
+                    try:
+                        Platform(**known)
+                    except ValidationError as ve:
+                        logger.warning(f"跳过坏平台配置 [{name}]: {_validation_error_text(ve)}")
+                        continue
+                    kept[name] = known
+                cleaned["platforms"] = kept
+            try:
+                return cls.from_data(cleaned)
+            except PlatformConfigError as e2:
+                logger.warning(f"platform_config.yaml 降级仍失败，用空配置: {e2}")
+                return cls()
 
     @classmethod
     def read_file(cls, file: Path) -> "PlatformsConfig":
@@ -292,7 +320,7 @@ class PlatformsConfig(BaseModel):
         （此前 tmp 默认 0644 会把手工收紧的 0600 放宽）。
         """
         text = safe_dump(self.to_data(), allow_unicode=True, sort_keys=False)
-        original_mode = stat.S_IMODE(file.stat().st_mode) if file.exists() else 0o600
+        original_mode = min(stat.S_IMODE(file.stat().st_mode), 0o600) if file.exists() else 0o600  # A13 强制 ≤0600
         tmp = file.with_name(f"{file.name}.tmp")
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(tmp, flags, 0o600)

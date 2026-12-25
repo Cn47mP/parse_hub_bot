@@ -154,7 +154,15 @@ class Bot(Client):
             if self.cfg.allowed_users:
                 logger.info(f"白名单已启用: {len(self.cfg.allowed_users)} 人（管理员默认放行）")
             else:
-                logger.info("未配置白名单: 不限制用户")
+                from core.config import allowed_users_empty_line_configured
+
+                if allowed_users_empty_line_configured():
+                    logger.warning(
+                        "⚠️ ALLOWED_USERS 行生效但为空：白名单未启用、所有人可用。"
+                        "要启用请填 ID，要关闭请注释该行。"
+                    )
+                else:
+                    logger.info("未配置白名单: 不限制用户")
             logger.info("初始化数据库...")
             await init_db()
             logger.success("数据库初始化完成")
