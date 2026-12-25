@@ -151,7 +151,7 @@ def test_redirect_to_foreign_host_rejected_before_cookie(monkeypatch: pytest.Mon
     monkeypatch.setattr(ForkXhsParser, "get_raw_url", fake_raw)
     monkeypatch.setattr(ForkXhsParser, "parse", fake_parse)
 
-    async def no_short(parser_cls: Any, url: str, proxy: Any) -> None:
+    async def no_short(parser_cls: Any, url: str, proxy: Any, cookie: Any = None) -> None:
         return None
 
     monkeypatch.setattr("parsers.hub._resolve_short_link", no_short)
@@ -174,7 +174,7 @@ def test_redirect_to_legit_host_injects_cookie(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(ForkXhsParser, "get_raw_url", fake_raw)
     monkeypatch.setattr(ForkXhsParser, "parse", fake_parse)
-    async def no_short(parser_cls: Any, url: str, proxy: Any) -> None:
+    async def no_short(parser_cls: Any, url: str, proxy: Any, cookie: Any = None) -> None:
         return None
 
     monkeypatch.setattr("parsers.hub._resolve_short_link", no_short)
@@ -494,3 +494,13 @@ def test_watchdog_env_preset_and_grace_floor(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv("WD_RECONNECT_GRACE_SECONDS", "0")
     with pytest.raises(ValidationError):
         WatchdogSettings()
+
+
+def test_unwrap_xhs_login_redirect():
+    from parsers.hub import _unwrap_login_redirect
+
+    u = ("https://www.rednote.com/website-login/error?redirectPath="
+         "http%3A%2F%2Fwww.rednote.com%2Fexplore%2Fabc%3Fxsec_token%3Dxyz")
+    assert _unwrap_login_redirect(u) == "http://www.rednote.com/explore/abc?xsec_token=xyz"
+    assert _unwrap_login_redirect("https://www.xiaohongshu.com/explore/abc") == \
+        "https://www.xiaohongshu.com/explore/abc"

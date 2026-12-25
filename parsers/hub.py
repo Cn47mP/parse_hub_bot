@@ -28,7 +28,7 @@ host 表）一律不选——先补表再放行，不默认信任。
 from __future__ import annotations
 
 from typing import cast
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit, urlunsplit
 
 from parsehub import ParseHub
 from parsehub.errors import ParseError, UnknownPlatform
@@ -75,7 +75,19 @@ def _normalize_url(url: str) -> str:
 _SHORT_HOSTS = {"b23.tv", "xhslink.com", "xhslink.cn", "douc.cc", "v.douyin.com"}
 
 
-async def _resolve_short_link(parser_cls: type[BaseParser], url: str, proxy: str | None) -> str | None:
+def _unwrap_login_redirect(url: str) -> str:
+    """小红书短链展开跳登录页时，redirectPath 里藏着原笔记链接。"""
+    parts = urlsplit(url)
+    if "/login" in parts.path or "/website-login/" in parts.path:
+        target = parse_qs(parts.query).get("redirectPath", [""])[0]
+        if target:
+            return unquote(target)
+    return url
+
+
+async def _resolve_short_link(
+    parser_cls: type[BaseParser], url: str, proxy: str | None, cookie: str | dict | None = None
+) -> str | None:
     """短链逐跳校验（A8）：手工跟重定向，每跳先验 host 再请求下一跳，
     中间跳不落到内网/任意主机。非短链返回 None 走上游 get_raw_url。"""
     host = (urlsplit(url).hostname or "").lower()
@@ -92,13 +104,21 @@ async def _resolve_short_link(parser_cls: type[BaseParser], url: str, proxy: str
         for _ in range(6):
             if not _parser_host_allowed(parser_cls, current):
                 raise ParseError("链接无效: 重定向到不支持的主机")
+            headers = {"User-Agent": "Mozilla/5.0"}
+            # 已验 host 在平台白名单内才带 cookie（小红书短链展开
+            # 不带 cookie 会跳登录页）；短链域名本身不带。
+            if cookie and (urlsplit(current).hostname or "").lower() not in _SHORT_HOSTS:
+                if isinstance(cookie, dict):
+                    headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookie.items())
+                elif isinstance(cookie, str) and "=" in cookie:
+                    headers["Cookie"] = cookie
             try:
-                resp = await client.get(current, headers={"User-Agent": "Mozilla/5.0"})
+                resp = await client.get(current, headers=headers)
             except Exception:
                 return None  # 逐跳解析失败回退上游 get_raw_url
             location = resp.headers.get("location")
             if resp.status_code not in (301, 302, 303, 307, 308) or not location:
-                return current
+                return _unwrap_login_redirect(current)
             current = urljoin(current, location)
     raise ParseError("链接无效: 重定向次数过多")
 
@@ -131,9 +151,10 @@ class ForkParseHub(ParseHub):
         url = _normalize_url(url)
         parser = parser_cls(proxy=proxy)
         try:
-            raw_url = await _resolve_short_link(parser_cls, url, proxy)
+            raw_url = await _resolve_short_link(parser_cls, url, proxy, cookie)
             if raw_url is None:
                 raw_url = await parser.get_raw_url(url, clean_all=False)
+            raw_url = _unwrap_login_redirect(raw_url)
             if not _parser_host_allowed(parser_cls, raw_url):
                 raise ParseError("链接无效: 重定向到不支持的主机")
             parser.cookie = SecretCookie(cookie)
