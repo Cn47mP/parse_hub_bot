@@ -174,6 +174,10 @@ def test_redirect_to_legit_host_injects_cookie(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(ForkXhsParser, "get_raw_url", fake_raw)
     monkeypatch.setattr(ForkXhsParser, "parse", fake_parse)
+    async def no_short(parser_cls: Any, url: str, proxy: Any) -> None:
+        return None
+
+    monkeypatch.setattr("parsers.hub._resolve_short_link", no_short)
     result = asyncio.run(ForkParseHub().parse("https://xhslink.com/o/abc", cookie="a=b"))
     assert result == "ok"
     assert seen == {"url": "https://www.xiaohongshu.com/explore/abc", "cookie": {"a": "b"}}
