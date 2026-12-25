@@ -103,7 +103,7 @@ def test_probe_parse_video_fields_and_fps_fallback() -> None:
         ("mp3", "", 2, True),  # 2026-12-25 用户改定：只按自己客户端
         ("mp3", "", 1, True),
         ("mp3", "", 6, False),
-        ("aac", "HE-AAC", 2, False),
+        ("aac", "HE-AAC", 2, True),
         ("opus", "", 2, False),
     ],
 )

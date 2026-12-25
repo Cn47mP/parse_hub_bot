@@ -568,15 +568,16 @@ async def _detect_hw_encoder_uncached() -> str | None:
 def audio_can_copy(result: ProbeResult) -> bool:
     """音轨能否 -c:a copy 进自动播放 mp4（不重编码）。
 
-    白名单：AAC-LC ≤2 声道、MP3 ≤2 声道（用户 2026-12-25 改定：
-    只按自己客户端为准，MP3 样本实测自动播放有声，不管其他客户端）。
-    HE-AAC/多声道/杜比/Opus 等重编码；AAC profile 探不到保守重编码。
+    白名单：AAC（LC/HE-AAC/HE-AACv2）≤2 声道、MP3 ≤2 声道
+    （用户 2026-12-25 改定：只按自己客户端为准，MP3 与 HE-AACv2
+    样本均实测自动播放有声，不管其他客户端）。
+    多声道/杜比/Opus 等重编码；AAC profile 探不到保守重编码。
     """
     if not (0 < result.audio_channels <= 2):
         return False
     if result.audio_codec == "mp3":
         return True
-    return result.audio_codec == "aac" and result.audio_profile == "LC"
+    return result.audio_codec == "aac" and result.audio_profile in ("LC", "HE-AAC", "HE-AACv2")
 
 
 def audio_reencode_args(result: ProbeResult) -> list[str]:

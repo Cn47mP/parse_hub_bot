@@ -166,8 +166,8 @@ def test_dash_probe_parallel() -> None:
     [
         ("aac", "LC", 2, True),
         ("aac", "LC", 1, True),
-        ("aac", "HE-AAC", 2, False),  # SBR 部分客户端无声，必须重编码
-        ("aac", "HE-AACv2", 2, False),
+        ("aac", "HE-AAC", 2, True),  # 用户客户端实测自动播放有声（2026-12-25）
+        ("aac", "HE-AACv2", 2, True),
         ("aac", "LC", 6, False),  # 多声道回退重编码降混
         ("aac", "", 2, False),  # profile 探不到保守重编码
         ("opus", "", 2, False),
