@@ -389,7 +389,7 @@ class PlatformsConfig(BaseModel):
         if not (pc := self.get(platform_id)):
             pc = Platform()
         if pc.disable_parser_proxy:
-            return None
+            return "direct" if platform_id == "pixiv" else None  # E13 面板直连生效
 
         if platform_proxy := pc.roll_parser_proxy():
             return platform_proxy
@@ -405,7 +405,7 @@ class PlatformsConfig(BaseModel):
         if not (pc := self.get(platform_id)):
             pc = Platform()
         if pc.disable_downloader_proxy:
-            return None
+            return "direct" if platform_id == "pixiv" else None
 
         if platform_proxy := pc.roll_downloader_proxy():
             return platform_proxy

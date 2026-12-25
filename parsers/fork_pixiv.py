@@ -202,7 +202,7 @@ class PixivImageParseResult(ImageParseResult):
             callback=callback,
             callback_args=callback_args,
             callback_kwargs=callback_kwargs,
-            proxy=proxy or _pixiv_proxy(),
+            proxy=(None if proxy == "direct" else proxy or _pixiv_proxy()),
             headers=_download_headers(headers),
             connections=connections,
             concurrency=concurrency,
@@ -243,7 +243,7 @@ class PixivUgoiraParseResult(ImageParseResult):
             await self._download_zip(
                 ref.url,
                 zip_path,
-                proxy=proxy or _pixiv_proxy(),
+                proxy=(None if proxy == "direct" else proxy or _pixiv_proxy()),
                 headers=_download_headers(headers),
                 callback=callback,
                 callback_args=callback_args,
@@ -488,7 +488,7 @@ class ForkPixivParser(BaseParser):
             cookies["PHPSESSID"] = phpsessid
         # 解析阶段的代理：调用方（platform_config）给了就用它，
         # 否则用 PIXIV_PROXY 配置的 WARP 出口，与下载阶段一致。
-        proxy = self.proxy or _pixiv_proxy()
+        proxy = None if self.proxy == "direct" else self.proxy or _pixiv_proxy()
         try:
             async with httpx.AsyncClient(proxy=proxy, timeout=30, headers=headers, cookies=cookies) as client:
                 response = await client.get(f"https://www.pixiv.net{path}")
