@@ -50,6 +50,18 @@ def classify_lane(parse_result: object) -> Lane:
     return Lane.IMAGE
 
 
+def media_priority(parse_result: object) -> int:
+    """下载/发送优先级档位（小者先）：单图 0、多图 1、含视频/音乐 2。
+
+    单图作品插到多图前面（2026-12-26 用户要求）；非视频整体仍
+    插到视频前面。正在运行/发送的任务不打断。
+    """
+    media = to_list(getattr(parse_result, "media", None))
+    if any(isinstance(m, (VideoRef, MusicRef)) for m in media):
+        return 2
+    return 0 if len(media) <= 1 else 1
+
+
 def url_parse_priority(url: str) -> bool:
     """解析前按链接形态判断是否非视频优先：文章/图文/笔记类插队。
 
@@ -91,13 +103,14 @@ class _PriorityGate:
     def idle(self) -> bool:
         return self._in_use == 0 and not self._waiters
 
-    async def acquire(self, *, priority: bool = False) -> None:
+    async def acquire(self, *, priority: bool | int = False) -> None:
         if self._in_use < self._limit and not self._waiters:
             self._in_use += 1
             return
         self._seq += 1
         fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        entry = (0 if priority else 1, self._seq, fut)
+        rank = priority if isinstance(priority, int) and not isinstance(priority, bool) else (1 if priority else 2)
+        entry = (rank, self._seq, fut)
         self._waiters.append(entry)
         try:
             await fut
@@ -165,19 +178,19 @@ class _LaneSemaphores:
             gate = getattr(self, f"_{name}_gate")
         return gate
 
-    async def acquire_parse(self, *, priority: bool = False) -> None:
+    async def acquire_parse(self, *, priority: bool | int = False) -> None:
         await self._gate("parse").acquire(priority=priority)
 
     def release_parse(self) -> None:
         self._gate("parse").release()
 
-    async def acquire_download(self, *, priority: bool = False) -> None:
+    async def acquire_download(self, *, priority: bool | int = False) -> None:
         await self._gate("download").acquire(priority=priority)
 
     def release_download(self) -> None:
         self._gate("download").release()
 
-    async def acquire_backlog(self, *, priority: bool = False) -> None:
+    async def acquire_backlog(self, *, priority: bool | int = False) -> None:
         """下载存量名额：下载前占、进处理道后放，防已下载堆积填磁盘。"""
         await self._gate("backlog").acquire(priority=priority)
 
@@ -223,7 +236,7 @@ _send_gates: dict[int, _PriorityGate] = {}
 
 
 @asynccontextmanager
-async def send_lock(chat_id: int | None, *, priority: bool = False) -> AsyncIterator[None]:
+async def send_lock(chat_id: int | None, *, priority: bool | int = False) -> AsyncIterator[None]:
     """同一聊天的发送锁；无 chat_id 时用 0 号锁兜底串行。
 
     priority=True（非视频内容）插到等待发送的视频前面；

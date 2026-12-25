@@ -33,7 +33,7 @@ from parsers.fork_xhs import ForkXhsVideoParseResult
 from services import ParseService
 from services.cache import parse_cache
 from services.covers import prefetch_covers
-from services.lanes import Lane, classify_lane, lanes, url_parse_priority
+from services.lanes import Lane, classify_lane, lanes, media_priority, url_parse_priority
 from services.media import ProcessedMedia, is_tiny_non_media, process_media_files, process_slideshow_only
 from services.media import progress as fmt_progress
 from utils.download_guard import MAX_DOWNLOAD_TOTAL_BYTES, DownloadTooLargeError
@@ -1010,7 +1010,7 @@ class ParsePipeline:
         # 存量名额先占：已下载等进道的总量封顶，防批量大视频填磁盘；
         # 进处理道后在 _process_step 释放，失败路径这里释放。
         # 非视频内容下载插队：文章配图/相册/笔记不等视频下载名额
-        priority = classify_lane(parse_result) is Lane.IMAGE
+        priority = media_priority(parse_result)
         await lanes.acquire_backlog(priority=priority)
         self._backlog_held = True
         try:
