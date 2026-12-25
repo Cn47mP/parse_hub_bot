@@ -92,9 +92,11 @@ def _needs_normalize(path: Path, probe) -> bool:
     """
     if probe.video_codec != "h264":
         return True
-    if not probe.audio_codec or probe.audio_codec != "aac":
+    if probe.video_pix_fmt and probe.video_pix_fmt not in {"yuv420p", "yuvj420p"}:
         return True
-    if probe.audio_channels > 2:
+    from utils.media_probe import audio_can_copy
+
+    if not probe.audio_codec or not audio_can_copy(probe):
         return True
     if "mp4" not in {t.strip() for t in probe.format_name.split(",")}:
         return True

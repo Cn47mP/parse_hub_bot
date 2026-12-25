@@ -285,7 +285,12 @@ async def process_media_files(
     video_semaphore = asyncio.Semaphore(2)
 
     async def process_one(media_file: AnyMediaFile) -> ProcessedMedia:
-        semaphore = video_semaphore if isinstance(media_file, VideoFile) else image_semaphore
+        # 起 ffmpeg 的实况/动图走视频路，不与转码抢图片名额（C19）
+        semaphore = (
+            video_semaphore
+            if type(media_file).__name__ in {"VideoFile", "LivePhotoFile", "AniFile"}
+            else image_semaphore
+        )
         async with semaphore:
             logger.debug(f"处理文件: {media_file.path}")
             path = Path(media_file.path)

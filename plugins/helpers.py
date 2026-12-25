@@ -347,7 +347,8 @@ def _is_decorative_image(width: int, height: int) -> bool:
     """
     if max(width, height) < 200:
         return True
-    return width >= 600 and height <= 220
+    # 分隔横幅收紧（C21）：600×220 正常宽图不误删
+    return width >= 900 and height <= 200 and width / max(height, 1) >= 4.5
 
 
 _PROBE_MAX_BYTES = 128 * 1024
