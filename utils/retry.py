@@ -53,10 +53,19 @@ def http_status_code(e: BaseException) -> int | None:
         for value in (
             getattr(exc, "status_code", None),
             getattr(getattr(exc, "response", None), "status_code", None),
-            getattr(exc, "status", None),
         ):
             if isinstance(value, int) and 100 <= value <= 599:
                 return value
+        # 裸 .status 只认 HTTP 客户端异常（aiohttp 等），普通异常的
+        # .status 可能是业务状态码，误认会把可重试判成 4xx（C9）。
+        value = getattr(exc, "status", None)
+        module = type(exc).__module__
+        if (
+            isinstance(value, int)
+            and 100 <= value <= 599
+            and module.split(".")[0] in ("aiohttp", "httpx", "requests")
+        ):
+            return value
     return None
 
 
@@ -139,7 +148,7 @@ def is_retryable_error(e: BaseException) -> bool:
     status = http_status_code(e)
     if status is not None:
         return status in (408, 425, 429) or status >= 500
-    if any(marker in str(e) for marker in _DETERMINISTIC_MESSAGE_MARKERS):
+    if any(marker in str(e)[:80] for marker in _DETERMINISTIC_MESSAGE_MARKERS):
         return False
     return True
 
@@ -153,6 +162,7 @@ async def retry_async[T](
     jitter: float = 0.0,
     retryable: Callable[[Exception], bool] | None = None,
     on_retry: Callable[[int, Exception], None] | None = None,
+    max_retry_after: float = MAX_RETRY_AFTER_SECONDS,
 ) -> T:
     """执行 action，失败按退避重试；最后一次失败原样抛出。
 
@@ -181,6 +191,8 @@ async def retry_async[T](
             else:
                 wait = delay * backoff ** (attempt - 1)
             retry_after = extract_retry_after(e)
+            if retry_after is not None:
+                retry_after = min(retry_after, max_retry_after)
             if retry_after is not None:
                 wait = retry_after
             if jitter > 0 and wait > 0:

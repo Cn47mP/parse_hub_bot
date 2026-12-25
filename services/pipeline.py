@@ -1195,15 +1195,24 @@ class ParsePipeline:
         """
 
         async def attempt() -> T:
-            if timeout is not None:
+            if timeout is None:
+                return await action()
+            started = time.monotonic()
+            try:
                 return await asyncio.wait_for(action(), timeout=timeout)
-            return await action()
+            except TimeoutError:
+                if time.monotonic() - started >= timeout * 0.9:
+                    # 本步总超时：再跑一遍大概率同样超时且白占名额。
+                    # 标记区分内层连接超时（可步内重试，C9）。
+                    err = TimeoutError(f"[{stage}] 超时 (>{timeout}s)")
+                    err.step_timeout = True  # type: ignore[attr-defined]
+                    raise err from None
+                raise
 
         def retryable(error: Exception) -> bool:
             if isinstance(error, DownloadStallError):
                 return True
-            if isinstance(error, TimeoutError) and timeout is not None:
-                # 本步总超时：再跑一遍大概率同样超时且白占名额
+            if getattr(error, "step_timeout", False):
                 return False
             return is_retryable_error(error)
 
@@ -1223,6 +1232,9 @@ class ParsePipeline:
                 jitter=0.5,
                 retryable=retryable,
                 on_retry=on_retry,
+                # Retry-After 退避期间占着解析/下载名额：步内最多等
+                # 30s，更长的交给队列层退避（C9）。
+                max_retry_after=30.0,
             )
             succeeded = True
             return result

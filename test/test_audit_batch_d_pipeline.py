@@ -369,6 +369,12 @@ def test_is_retryable_error_classification():
     assert is_retryable_error(ValueError("非图片内容")) is False
     assert is_retryable_error(ConnectionError("reset")) is True
     assert is_retryable_error(RuntimeError("unknown")) is True
+    # C9: 普通异常的业务 .status 不当 HTTP 状态码误分类
+    biz = RuntimeError("biz")
+    biz.status = 404  # type: ignore[attr-defined]
+    assert is_retryable_error(biz) is True
+    # C9: 确定性文案只认开头附近，正文深处出现不误杀
+    assert is_retryable_error(ValueError("x" * 100 + "非图片内容")) is True
 
 
 def test_retry_async_jitter_and_retry_after(monkeypatch):

@@ -32,7 +32,12 @@ from repo.settings import ParseMode
 from services import ParseService, SettingsService, UserService
 from services.cache import parse_cache
 from services.lanes import send_lock, url_parse_priority
-from services.parser import canonicalize_short_link, extract_url_candidates, is_blacklisted_url
+from services.parser import (
+    canonicalize_short_link,
+    extract_url_candidates,
+    is_blacklisted_url,
+    reset_permanent_failure,
+)
 from utils.helpers import with_request_id
 from utils.rate_limit import ParseRateLimitExceeded, parse_rate_limit
 
@@ -233,6 +238,9 @@ async def handle_parse(req: ParseRequest) -> bool:
 
     各步骤见 plugins/parse/parse_flow.py。
     """
+    # 每轮执行清永久失败标记：singleflight 接手重跑/递归重入不继承
+    # 上一轮的标记误判（审查复核 A20）。
+    reset_permanent_failure()
     options = ParseOptions.from_mode(req.mode, bypass_cache=req.bypass_cache)
     logger.info(f"收到解析请求: url={req.url}, chat_id={req.chat_id}, msg_id={req.msg.id}, mode={req.mode}")
     if req.bypass_cache:
