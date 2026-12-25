@@ -26,7 +26,7 @@ os.environ.setdefault("API_ID", "123456")
 os.environ.setdefault("API_HASH", "pixiv-test-hash")
 
 from parsehub import ParseHub
-from parsehub.types import ImageParseResult, ParseError, RichTextParseResult
+from parsehub.types import ContentUnavailableError, ImageParseResult, ParseError, RichTextParseResult
 from parsehub.types.media_file import AniFile
 
 import parsers.fork_pixiv as fork_pixiv
@@ -396,7 +396,7 @@ def test_fetch_ajax_error_without_cookie_hints_login(monkeypatch):
     monkeypatch.setattr(fork_pixiv.httpx, "AsyncClient", _FakeClient)
     _FakeClient.response = _FakeResponse(200, {"error": True, "message": "该作品可能包含不适合所有年龄段的内容", "body": {}})
 
-    with pytest.raises(ParseError, match="未配置 Pixiv 登录 cookie"):
+    with pytest.raises(ContentUnavailableError, match="未配置 Pixiv 登录 cookie"):
         asyncio.run(ForkPixivParser()._fetch_ajax("/ajax/illust/100000000"))
 
 
@@ -405,7 +405,7 @@ def test_fetch_ajax_error_with_cookie_hints_setting(monkeypatch):
     monkeypatch.setattr(fork_pixiv.httpx, "AsyncClient", _FakeClient)
     _FakeClient.response = _FakeResponse(200, {"error": True, "message": "该作品可能包含不适合所有年龄段的内容", "body": {}})
 
-    with pytest.raises(ParseError, match="开启 R-18 显示"):
+    with pytest.raises(ContentUnavailableError, match="开启 R-18 显示"):
         asyncio.run(ForkPixivParser()._fetch_ajax("/ajax/illust/100000000"))
 
 
@@ -495,3 +495,15 @@ def test_parse_novel_empty_rejected(monkeypatch):
 )
 def test_novel_markup_to_markdown(markup: str, expected: str):
     assert novel_markup_to_markdown(markup) == expected
+
+
+def test_fetch_ajax_403_retryable_not_login_gate(monkeypatch):
+    # E3: 403 含糊（出口被挡/登录门禁）给重试，不判永久
+    from services.parser import is_permanent_failure
+
+    monkeypatch.setattr(fork_pixiv, "_pixiv_phpsessid", lambda: "12345_fakehash")
+    monkeypatch.setattr(fork_pixiv.httpx, "AsyncClient", _FakeClient)
+    _FakeClient.response = _FakeResponse(403, {})
+    with pytest.raises(ParseError) as exc_info:
+        asyncio.run(ForkPixivParser()._fetch_ajax("/ajax/illust/100000000"))
+    assert not is_permanent_failure(exc_info.value)

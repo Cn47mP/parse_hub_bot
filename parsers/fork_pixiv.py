@@ -48,7 +48,6 @@ from parsehub.errors import (
     ContentUnavailableError,
     DownloadError,
     InvalidUrlError,
-    LoginRequiredError,
     ParseError,
 )
 from parsehub.parsers.base import BaseParser
@@ -496,12 +495,11 @@ class ForkPixivParser(BaseParser):
         except httpx.HTTPError as e:
             raise ParseError(f"Pixiv 接口请求失败: {type(e).__name__}") from e
         if response.status_code != 200:
-            # 按状态码分类（批次 E #4）：404/410 不存在永久、
-            # 403 登录门禁、429/5xx 可重试（普通 ParseError）。
+            # 按状态码分类：404/410 不存在永久；403 含糊（出口被挡/
+            # 登录门禁分不清）给重试机会，不锁死（审查复核 E3）；
+            # 429/5xx 可重试。
             if response.status_code in (404, 410):
                 raise ContentUnavailableError(f"Pixiv 作品不存在: HTTP {response.status_code}")
-            if response.status_code == 403:
-                raise LoginRequiredError("Pixiv 作品需要登录查看")
             raise ParseError(f"Pixiv 接口返回 HTTP {response.status_code}")
         try:
             data = response.json()
@@ -510,8 +508,10 @@ class ForkPixivParser(BaseParser):
         if not isinstance(data, dict):
             raise ParseError("Pixiv 接口返回数据异常")
         if data.get("error"):
+            # ajax error = 不存在/已删/R-18 门禁，重试同结果，判永久
+            # 不白重试三轮（审查复核 E3）。
             message = str(data.get("message") or "").strip()
-            raise ParseError(self._ajax_error_message(message))
+            raise ContentUnavailableError(self._ajax_error_message(message))
         return data.get("body")
 
     def _ajax_error_message(self, message: str) -> str:

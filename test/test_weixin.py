@@ -26,3 +26,21 @@ def test_collect_photos_prefers_original_and_unescapes():
 
 def test_fork_weixin_matches_mp_links():
     assert ForkWeixinParser.match("https://mp.weixin.qq.com/s/abc123")
+
+
+def test_weixin_verify_page_retryable_not_permanent(monkeypatch):
+    # E4: 验证页可重试，真删除空正文才永久
+    import asyncio
+
+    import pytest
+    from parsehub.types import ParseError
+
+    from services.parser import is_permanent_failure
+
+    async def fake_fetch(self, url):
+        return "<html>环境异常，完成验证后即可继续访问</html>"
+
+    monkeypatch.setattr(ForkWeixinParser, "_fetch_html", fake_fetch)
+    with pytest.raises(ParseError) as exc_info:
+        asyncio.run(ForkWeixinParser()._do_parse("https://mp.weixin.qq.com/s/abc"))
+    assert not is_permanent_failure(exc_info.value)

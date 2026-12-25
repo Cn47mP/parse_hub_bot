@@ -46,6 +46,22 @@ def collect_photos_original(data: dict[str, Any]) -> list[str]:
     return urls
 
 
+# 微信验证/风控页标记：命中算可重试（出口恢复后能过），与真删除
+# 的空正文永久失败区分（审查复核 E4）。
+_VERIFY_MARKERS = (
+    "环境异常",
+    "完成验证后即可继续访问",
+    "请输入验证码",
+    "安全验证",
+    "访问过于频繁",
+    "wappoc_appmsgcaptcha",
+)
+
+
+def _is_verify_page(html: str) -> bool:
+    return any(marker in html for marker in _VERIFY_MARKERS)
+
+
 class ForkWeixinParser(WXParser, register=False):
     """register=False：不进 parsehub 全局 registry，由 ForkParseHub 显式优先选用。"""
 
@@ -91,6 +107,8 @@ class ForkWeixinParser(WXParser, register=False):
 
     async def _do_parse(self, raw_url: str) -> AnyParseResult:
         html = await self._fetch_html(raw_url)
+        if _is_verify_page(html):
+            raise ParseError("微信页面触发验证（环境异常），稍后重试")
         data = _load_payload(html)
         raw_type = data.get("item_show_type")
         try:
