@@ -325,6 +325,17 @@ def test_richtext_skip_download_not_killed_by_empty_validation():
     assert pipe._should_skip_download(cast(Any, parse_result)) is True
 
 
+def test_no_media_parse_result_skips_download_text_only():
+    # 推特直播回放卡片/纯文本帖：解析成功但 media 为空。此前仍进
+    # 下载，空 download 被校验判失败，队列 1/5/15min 重试三轮。
+    pipe = _pipeline()
+    parse_result = SimpleNamespace(type=PostType.MULTIMEDIA, media=[])
+    assert pipe._should_skip_download(cast(Any, parse_result)) is True
+    # 补图重试重新解析无媒体不能假装补齐：不跳过，照常失败结算
+    pipe_partial = _pipeline(only_media_indices=[1])
+    assert pipe_partial._should_skip_download(cast(Any, parse_result)) is False
+
+
 def test_download_step_empty_media_fails_and_cleans(tmp_path, monkeypatch):
     out = tmp_path / "out"
     out.mkdir()

@@ -924,8 +924,14 @@ class ParsePipeline:
             logger.debug("富文本跳过下载")
             return True
         media_count = len(to_list(parse_result.media))
-        if parse_result.type == PostType.RICHTEXT and media_count == 0:
-            # 文章非富文本模式但无配图：只发文本，不下载
+        if media_count == 0 and self._only_media_indices is None:
+            # 解析结果本身无媒体（纯文本帖、文章无配图、平台只给
+            # 卡片链接等）：只发文本，不进下载。否则下载层返回空
+            # media 被校验判失败，队列按瞬时错误 1/5/15min 重试，
+            # 每轮结果都一样（2026-12-26 推特直播回放卡片实测）。
+            # 补图重试（only_media_indices）除外：那是已有图集缺
+            # 图待补，重新解析无媒体不能假装补齐发文本结算。
+            logger.debug("解析结果无媒体, 跳过下载只发文本")
             return True
         if self._skip_download_threshold and media_count > self._skip_download_threshold:
             logger.debug(f"媒体数量({media_count})大于设定值({self._skip_download_threshold}), 跳过下载")
