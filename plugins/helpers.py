@@ -30,7 +30,7 @@ from pyrogram.types import (
 from i18n import t_
 from log import logger
 from repo.settings import SettingsConfig
-from utils.converter import clean_article_html
+from utils.converter import clean_article_html, convert_markdown_tables_to_pre
 from utils.ph import Telegraph
 
 logger = logger.bind(name="Helpers")
@@ -594,8 +594,8 @@ async def create_richtext_telegraph(cli: Client, parse_result: RichTextParseResu
     logger.debug(f"富文本转 Telegraph: platform={parse_result.platform}, md_len={len(parse_result.markdown_content)}")
     # 与 TG 富文本路径一致：小图标/分隔图不进 Telegraph 页面
     filtered = await filter_rich_markdown_images(parse_result.markdown_content)
-    md = replace_url(parse_result.platform, filtered)
-    html = clean_article_html(markdown(md))
+    md = convert_markdown_tables_to_pre(replace_url(parse_result.platform, filtered))
+    html = clean_article_html(markdown(md, extensions=["fenced_code"]))
     return await create_telegraph_page(html, cli, parse_result)
 
 
