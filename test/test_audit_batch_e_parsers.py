@@ -454,6 +454,35 @@ def test_douyin_select_excludes_bytevc2():
     assert select_video_entry(vd5)["play_addr"]["url_list"] == ["https://x/play"]
 
 
+def test_douyin_web_gate_serializes_and_paces(monkeypatch):
+    import time
+
+    import parsers.fork_douyin as fd
+
+    monkeypatch.setattr(fd, "_WEB_FETCH_MIN_INTERVAL", 0.05)
+    monkeypatch.setattr(fd, "_web_fetch_last_started", 0.0)
+    active = 0
+    max_active = 0
+    starts: list[float] = []
+
+    async def one():
+        nonlocal active, max_active
+        async with fd._douyin_web_gate():
+            starts.append(time.monotonic())
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.01)
+            active -= 1
+
+    async def run():
+        await asyncio.gather(*(one() for _ in range(4)))
+
+    asyncio.run(run())
+    assert max_active == 1
+    assert len(starts) == 4
+    assert all(b - a >= 0.04 for a, b in zip(starts, starts[1:], strict=False))
+
+
 def test_douyin_quality_caps():
     from parsers.fork_douyin import select_video_entry, video_quality_context
 

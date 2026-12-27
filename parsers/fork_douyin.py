@@ -28,9 +28,11 @@ parse_video_info 内部读哪些字段（cover.url_list[-1]、play_addr 宽高�
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
-from contextlib import contextmanager
+import time
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,6 +65,27 @@ from utils.helpers import to_list
 from utils.url_safety import host_matches_suffixes, is_public_http_url, safe_media_ext
 
 logger = logger.bind(name="ForkDouyin")
+
+
+# 网页端详情接口限速：批量解析时 8 个 worker 并发打网页端，
+# 前 ~9 条成功后整批 HTTP 444（Access Denied），回退移动端后
+# 档位只剩 ByteVC2/低分辨率（2026-12-27 生产实测 40 条一批）。
+# 网页端请求进程内串行 + 两次开始至少间隔 1s，保住网页端
+# H.264 高清档；移动端回退不受此限速影响。
+_WEB_FETCH_MIN_INTERVAL = 1.0
+_web_fetch_lock = asyncio.Lock()
+_web_fetch_last_started = 0.0
+
+
+@asynccontextmanager
+async def _douyin_web_gate():
+    global _web_fetch_last_started
+    async with _web_fetch_lock:
+        wait = _web_fetch_last_started + _WEB_FETCH_MIN_INTERVAL - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _web_fetch_last_started = time.monotonic()
+        yield
 
 
 # zjcdn 节点从生产机连上不回 HTTP、下载挂死占名额（2026-12-19 实测），
@@ -787,7 +810,8 @@ class ForkDouyinParser(DouyinParser, register=False):
 
         async def fetch_web() -> ForkDouyinApiResult:
             web_crawler = DouyinWebCrawler(proxy=self.proxy, cookie=web_cookie)
-            response = await web_crawler.parse(raw_url)
+            async with _douyin_web_gate():
+                response = await web_crawler.parse(raw_url)
             return ForkDouyinApiResult.parse(response)
 
         async def fetch_mobile() -> ForkDouyinApiResult:
