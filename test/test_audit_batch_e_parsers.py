@@ -409,6 +409,51 @@ def test_douyin_select_prefers_h264_same_resolution():
     assert select_video_entry(vd2)["play_addr"]["url_list"] == ["https://x/hevc"]  # 最高档只有HEVC仍取最高
 
 
+def test_douyin_select_excludes_bytevc2():
+    from parsers.fork_douyin import select_video_entry, video_quality_context
+
+    def entry(url, w, h, size=1, **kw):
+        return {"play_addr": {"url_list": [url], "width": w, "height": h, "data_size": size}, **kw}
+
+    # 移动端实测形态：bit_rate 全是 ByteVC2（is_h265=2），可播地址只在
+    # play_addr_h264/play_addr_265 里；同分辨率选 h264，不选 ByteVC2。
+    vd = {
+        "bit_rate": [
+            entry("https://x/bvc2-720", 720, 1280, 900, gear_name="720_1_2", is_h265=2, is_bytevc1=2),
+            entry("https://x/bvc2-540", 576, 1024, 500, gear_name="540_1_2", is_h265=2, is_bytevc1=2),
+        ],
+        "play_addr_h264": {"url_list": ["https://x/h264-720"], "width": 720, "height": 1280, "data_size": 1900},
+        "play_addr_265": {"url_list": ["https://x/hevc-540"], "width": 576, "height": 1024, "data_size": 800},
+    }
+    assert select_video_entry(vd)["play_addr"]["url_list"] == ["https://x/h264-720"]
+
+    # h264 合成档分辨率更低时，最高可播档（HEVC）优先于更高分辨率 ByteVC2。
+    vd2 = {
+        "bit_rate": [entry("https://x/bvc2-720", 720, 1280, gear_name="720_1_2", is_h265=2, is_bytevc1=2)],
+        "play_addr_h264": {"url_list": ["https://x/h264-540"], "width": 576, "height": 1024, "data_size": 2500},
+        "play_addr_265": {"url_list": ["https://x/hevc-720"], "width": 720, "height": 1280, "data_size": 1700},
+    }
+    assert select_video_entry(vd2)["play_addr"]["url_list"] == ["https://x/hevc-720"]
+    # 画质档 cap 同样作用于合成档，且不回落 ByteVC2。
+    with video_quality_context("normal"):
+        assert select_video_entry(vd2)["play_addr"]["url_list"] == ["https://x/hevc-720"]
+
+    # bit_rate 内有可播档时也排除更高分辨率 ByteVC2。
+    vd3 = {"bit_rate": [
+        entry("https://x/bvc2-1080", 1080, 1920, gear_name="1080_1_2", is_h265=2, is_bytevc1=2),
+        entry("https://x/hevc-720", 720, 1280, gear_name="720_1_1", is_h265=1, is_bytevc1=1),
+    ]}
+    assert select_video_entry(vd3)["play_addr"]["url_list"] == ["https://x/hevc-720"]
+
+    # 全部候选都是 ByteVC2 时保留兜底（下游未知编码守卫拦发送）。
+    vd4 = {"bit_rate": [entry("https://x/bvc2", 720, 1280, is_h265=2, is_bytevc1=2)]}
+    assert select_video_entry(vd4)["play_addr"]["url_list"] == ["https://x/bvc2"]
+
+    # bit_rate 空、只有顶层 play_addr：仍可选（批次 E #7 旧行为）。
+    vd5 = {"bit_rate": [], "play_addr": {"url_list": ["https://x/play"], "width": 720, "height": 1280}}
+    assert select_video_entry(vd5)["play_addr"]["url_list"] == ["https://x/play"]
+
+
 def test_douyin_quality_caps():
     from parsers.fork_douyin import select_video_entry, video_quality_context
 

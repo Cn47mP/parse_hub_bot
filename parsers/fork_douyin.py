@@ -151,15 +151,81 @@ def _is_hevc_entry(entry: dict) -> bool:
     return bool(entry.get("is_h265") or entry.get("is_bytevc1"))
 
 
+def _is_bytevc2_entry(entry: dict) -> bool:
+    """ByteVC2 档：is_h265/is_bytevc1=2（0=H.264，1=ByteVC1/HEVC）。
+
+    ByteVC2 是字节自研的类 H.266 编码（mp4 codec_tag=bvc2），
+    生产机 ffmpeg 与 Telegram 都解不了：下载下来只有音频能播、
+    画面停在封面一帧（2026-12-27 生产实测一批）。移动端接口的
+    bit_rate 列表常只有 ByteVC2 档，但同一响应里 play_addr_h264 /
+    play_addr_265 还留着可播地址，必须把它们纳入候选。
+    """
+    return _safe_int(entry.get("is_h265")) >= 2 or _safe_int(entry.get("is_bytevc1")) >= 2
+
+
+def _synthetic_entries(video_data: dict) -> list[dict]:
+    """bit_rate 之外的可播地址合成候选档：play_addr_h264 / play_addr_265，
+    以及（前两者缺失时）顶层 play_addr。"""
+    entries: list[dict] = []
+    for key, is_h265 in (("play_addr_h264", 0), ("play_addr_265", 1)):
+        pa = video_data.get(key)
+        if isinstance(pa, dict) and _url_list(pa.get("url_list")):
+            entries.append(
+                {
+                    "gear_name": key,
+                    "is_h265": is_h265,
+                    "is_bytevc1": is_h265,
+                    "quality_type": None,
+                    "bit_rate": 0,
+                    "play_addr": pa,
+                }
+            )
+    if not entries:
+        pa = video_data.get("play_addr")
+        if isinstance(pa, dict) and _url_list(pa.get("url_list")):
+            # 顶层 play_addr 的编码看 video 级 is_h265/is_bytevc1；
+            # 标成 ByteVC2 时同样会被下面的可播过滤排除。
+            entries.append(
+                {
+                    "gear_name": "play_addr",
+                    "is_h265": _safe_int(video_data.get("is_h265")),
+                    "is_bytevc1": _safe_int(video_data.get("is_bytevc1")),
+                    "quality_type": None,
+                    "bit_rate": 0,
+                    "play_addr": pa,
+                }
+            )
+    return entries
+
+
 def select_video_entry(video_data: dict) -> dict | None:
     """最高分辨率优先；同分辨率优先 H.264（免转码），再比体积/码率。
 
     上游只按像素×体积×码率排序、不看编码，同档常选到 HEVC，
     下游只能整段转码（2026-12-25 生产实测一批 HEVC 排队转码）。
     最高档只有 HEVC 时仍取最高档（全分辨率优先），照常转码。
+    ByteVC2 档（is_h265/is_bytevc1=2）解不了、发出去只有音频，
+    有任何可播候选（bit_rate 内的 H.264/HEVC 档，或合成的
+    play_addr_h264/play_addr_265）时一律排除，哪怕分辨率更低；
+    全部候选都是 ByteVC2 时才保留（无可播地址时的最后兜底，
+    下游未知编码守卫会拦下而不是静默发送）。
     """
     entries = [e for e in (video_data.get("bit_rate") or []) if isinstance(e, dict)]
     entries = [e for e in entries if _url_list((e.get("play_addr") or {}).get("url_list"))]
+    seen = {
+        (e.get("play_addr") or {}).get("url_key")
+        or _url_list((e.get("play_addr") or {}).get("url_list"))[0]
+        for e in entries
+    }
+    for synthetic in _synthetic_entries(video_data):
+        pa = synthetic["play_addr"]
+        key = pa.get("url_key") or _url_list(pa.get("url_list"))[0]
+        if key not in seen:
+            entries.append(synthetic)
+            seen.add(key)
+    playable = [e for e in entries if not _is_bytevc2_entry(e)]
+    if playable:
+        entries = playable
     if not entries:
         return None
 
@@ -230,29 +296,12 @@ class ForkDouyinApiResult(DouyinApiResult):
     @classmethod
     def _parse_video(cls, data: dict, desc: str) -> Self:
         video_data = data.get("video") if isinstance(data, dict) else None
-        if isinstance(video_data, dict) and not video_data.get("bit_rate"):
-            # bit_rate 空时上游 _p_bit_rates 下标崩；play_addr 有
-            # url_list 就直接用（批次 E #7）
-            play_addr = video_data.get("play_addr")
-            urls = _url_list(play_addr.get("url_list")) if isinstance(play_addr, dict) else []
-            if urls:
-                cover = video_data.get("cover")
-                thumb_list = _url_list(cover.get("url_list")) if isinstance(cover, dict) else []
-                ordered = reorder_download_urls(urls)
-                return cls(
-                    type=DouyinMediaType.VIDEO,
-                    desc=desc,
-                    video=VideoRef(
-                        url=ordered[0],
-                        backup_urls=ordered[1:],
-                        thumb_url=thumb_list[-1] if thumb_list else None,
-                        width=_safe_int(play_addr.get("width")),
-                        height=_safe_int(play_addr.get("height")),
-                        duration=_safe_int(video_data.get("duration")),
-                    ),
-                )
-            raise ContentUnavailableError("未获取到视频数据")
+        # bit_rate 空时上游 _p_bit_rates 下标崩（批次 E #7）；
+        # select_video_entry 会把 play_addr_h264/play_addr_265/顶层
+        # play_addr 合成为候选，空 bit_rate 也走同一条选流。
         entry = select_video_entry(video_data) if isinstance(video_data, dict) else None
+        if entry is None and isinstance(video_data, dict) and not video_data.get("bit_rate"):
+            raise ContentUnavailableError("未获取到视频数据")
         if entry is not None:
             pa = entry.get("play_addr") or {}
             urls = reorder_download_urls(_url_list(pa.get("url_list")))
