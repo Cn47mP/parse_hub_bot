@@ -140,6 +140,18 @@ class VideoProcessor:
         vcodec = probe.video_codec
         acodec = probe.audio_codec
 
+        # 未知编码（如抖音 ByteVC2，codec_tag=bvc2、ffprobe 无
+        # codec_name）：ffmpeg 解不了、Telegram 也播不了。此前走
+        # 转码失败回退原文件静默发送，用户收到只有音频+封面一帧，
+        # 还被记成完成、重发被去重跳过（2026-12-27 生产实测）。
+        # 这里直接抛错走队列重试：重解析可能拿到可播档；重试耗尽
+        # 明确失败，也好过发一个播不了的视频。
+        if probe.has_video and (not vcodec or vcodec == "unknown" or probe.video_codec_tag == "bvc2"):
+            raise ValueError(
+                f"视频编码无法解码: codec={vcodec!r} tag={probe.video_codec_tag!r} "
+                f"path={file_path.name}"
+            )
+
         # autoplay_safe_transcode 关闭时完全退回旧行为：仅容器非 mp4 时 remux 换壳
         if not self.autoplay_safe_transcode:
             self.logger("autoplay_safe_transcode 已关闭，退回旧行为（仅 remux 换壳）")
@@ -269,8 +281,12 @@ class VideoProcessor:
         except OSError:
             return False
         out_probe = await probe_file(out)
-        if out_probe.video_codec and out_probe.video_codec != "h264":
-            self.logger(f"转码产物编码不合格: {out_probe.video_codec}")
+        if out_probe.video_codec != "h264":
+            # 空/未知编码同样不合格：产物没有可播视频轨不能算成功。
+            self.logger(
+                f"转码产物编码不合格: codec={out_probe.video_codec!r} "
+                f"tag={out_probe.video_codec_tag!r}"
+            )
             return False
         if out_probe.video_pix_fmt and out_probe.video_pix_fmt not in _AUTOPLAY_PIX_FMTS:
             self.logger(f"转码产物 pix_fmt 不合格: {out_probe.video_pix_fmt}")

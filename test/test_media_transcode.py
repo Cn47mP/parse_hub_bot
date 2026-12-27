@@ -297,6 +297,17 @@ def test_process_video_non_h264_transcodes(tmp_path: Path) -> None:
     assert MediaProcessingUnit.is_faststart(out) is True
 
 
+def test_process_video_unknown_codec_raises(tmp_path: Path) -> None:
+    """未知编码（ByteVC2/bvc2）：抛错走重试，不静默发送只有音频的原文件。"""
+    src = _make_video(tmp_path / "v.mp4")
+    # 把 avc1 codec tag 改成 bvc2，模拟抖音 ByteVC2 流：
+    # ffprobe 无 codec_name、tag=bvc2，ffmpeg 无解码器。
+    patched = tmp_path / "bvc2.mp4"
+    patched.write_bytes(src.read_bytes().replace(b"avc1", b"bvc2"))
+    with pytest.raises(ValueError, match="无法解码"):
+        asyncio.run(_mpu(tmp_path).process_video(patched))
+
+
 def test_process_video_transcode_skipped_when_off(tmp_path: Path) -> None:
     """autoplay_safe_transcode=False：退回旧行为，只 remux 换壳，不转码。"""
     video = _make_video(tmp_path / "v.mp4", faststart=False)

@@ -98,6 +98,9 @@ class ProbeResult:
     format_name: str = ""
     duration: float | None = None
     video_codec: str = ""
+    # codec_tag_string（如 avc1/hvc1/bvc2）：未知编码 ffprobe 不给
+    # codec_name，靠 tag 才能认出 ByteVC2 这类解不了的流。
+    video_codec_tag: str = ""
     video_profile: str = ""
     video_pix_fmt: str = ""
     video_height: int = 0
@@ -195,6 +198,7 @@ def _parse_probe_json(raw: str) -> ProbeResult:
             # 命令层统一 -map 0:V:0 排除封面轨（审查复核 C5），探测层同口径。
             result.has_video = True
             result.video_codec = str(stream.get("codec_name") or "").lower()
+            result.video_codec_tag = str(stream.get("codec_tag_string") or "").lower()
             result.video_profile = str(stream.get("profile") or "")
             result.video_pix_fmt = str(stream.get("pix_fmt") or "").lower()
             result.video_height = _safe_int(stream.get("height"))
