@@ -97,6 +97,56 @@ def test_submit_persists_pending_and_record_result_deletes(monkeypatch: Any) -> 
     assert asyncio.run(_pending_urls(maker)) == [urls[2]]
 
 
+def test_clear_done_for_reset_deletes_db_rows(monkeypatch: Any) -> None:
+    """/jxjx 重置清已完成记录：内存+DB 全文案变体都删，其他链接保留。
+
+    ParseQueueDone 是复合主键无 id 列，此前按 .id 删行必失败、
+    只清内存（2026-12-27 生产日志实测）。
+    """
+    from db.models.queue import ParseQueueDone
+
+    maker = _install_memory_db(monkeypatch)
+    q = _started_queue()
+    msg = FakeMsg()
+    url = "https://example.com/a?xsec_token=tok1"
+    other = "https://example.com/b"
+
+    async def seed() -> None:
+        async with maker() as session:
+            session.add_all(
+                [
+                    ParseQueueDone(
+                        user_id=777, chat_id=1001, mode="preview", url=url, custom_content=""
+                    ),
+                    ParseQueueDone(
+                        user_id=777,
+                        chat_id=1001,
+                        mode="preview",
+                        url="https://example.com/a?xsec_token=tok2",
+                        custom_content="文案",
+                    ),
+                    ParseQueueDone(
+                        user_id=777, chat_id=1001, mode="preview", url=other, custom_content=""
+                    ),
+                ]
+            )
+            await session.commit()
+
+    asyncio.run(seed())
+    q._add_done(done_key(_req(msg, url)))
+    asyncio.run(q._clear_done_for_reset(_req(msg, url, bypass_cache=True)))
+
+    async def remaining() -> list[str]:
+        from sqlalchemy import select
+
+        async with maker() as session:
+            rows = await session.execute(select(ParseQueueDone.url))
+            return list(rows.scalars())
+
+    assert asyncio.run(remaining()) == [other]
+    assert done_key(_req(msg, url)) not in q._done_urls
+
+
 def test_clear_pending_deletes_rows(monkeypatch: Any) -> None:
     maker = _install_memory_db(monkeypatch)
     q = _started_queue()

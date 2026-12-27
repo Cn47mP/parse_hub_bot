@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, tuple_, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from core import bs
@@ -328,17 +328,30 @@ class ParseQueue:
         try:
             async with get_session() as session:
                 async with session.begin():
+                    # ParseQueueDone 是复合主键、无 id 列，按
+                    # (url, custom_content) 主键余部删行。
                     rows = await session.execute(
-                        select(ParseQueueDone.id, ParseQueueDone.url).where(
+                        select(ParseQueueDone.url, ParseQueueDone.custom_content).where(
                             ParseQueueDone.user_id == user_id,
                             ParseQueueDone.chat_id == chat_id,
                             ParseQueueDone.mode == mode,
                         )
                     )
-                    ids = [i for i, url in rows if normalize_done_url(url) == norm_url]
-                    if ids:
+                    keys = [
+                        (url, custom)
+                        for url, custom in rows
+                        if normalize_done_url(url) == norm_url
+                    ]
+                    if keys:
                         await session.execute(
-                            delete(ParseQueueDone).where(ParseQueueDone.id.in_(ids))
+                            delete(ParseQueueDone).where(
+                                ParseQueueDone.user_id == user_id,
+                                ParseQueueDone.chat_id == chat_id,
+                                ParseQueueDone.mode == mode,
+                                tuple_(
+                                    ParseQueueDone.url, ParseQueueDone.custom_content
+                                ).in_(keys),
+                            )
                         )
         except Exception as e:
             logger.warning(f"/jxjx 清已完成记录落库失败(内存已清): url={req.url}, error={e}")
