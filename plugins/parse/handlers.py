@@ -36,6 +36,7 @@ from services.parser import (
     canonicalize_short_link,
     extract_url_candidates,
     is_blacklisted_url,
+    message_text_for_link_extraction,
     reset_permanent_failure,
 )
 from utils.helpers import with_request_id
@@ -156,14 +157,19 @@ async def parse(cli: Client, msg: Message) -> None:
             case "zip":
                 mode = ParseMode.ZIP
 
-        text = " ".join(msg.command[1:]) if msg.command[1:] else ""
-        if not text and msg.reply_to_message:
-            text = msg.reply_to_message.text or msg.reply_to_message.caption or ""
+        # 超链接（text_link）的真实 URL 只在实体里：命令参数、被回复
+        # 消息、普通消息都把实体 URL 补进文本再提取，否则整条被丢。
+        if msg.command[1:]:
+            text = message_text_for_link_extraction(msg)
+        elif msg.reply_to_message:
+            text = message_text_for_link_extraction(msg.reply_to_message)
+        else:
+            text = ""
         if not text:
             await MessageSender(cli, msg, config).text(format_label(_t("请加上链接或回复一条消息")))
             return
     else:
-        text = msg.text or msg.caption or ""
+        text = message_text_for_link_extraction(msg)
 
     urls, only_blacklisted = _extract_parse_urls(text)
     if not urls:

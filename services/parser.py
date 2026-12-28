@@ -24,8 +24,9 @@ fork 优先：这里的每一处修正都是对上游 parsehub 缺陷的修复�
 
 import asyncio
 import re
+from collections.abc import Iterable
 from contextvars import ContextVar
-from typing import Self
+from typing import Any, Self
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from parsehub import Platform
@@ -142,6 +143,72 @@ def extract_url_candidates(text: str) -> list[str]:
             if normalized and normalized not in candidates:
                 candidates.append(normalized)
     return candidates
+
+
+def message_text_with_entity_urls(
+    text: str | None, entities: Iterable[Any] | None
+) -> str:
+    """把 Telegram 超链接（text_link）实体里的真实 URL 补进可见文本。
+
+    这类消息可见文本只有“Pixiv”之类的锚文本，URL 只在实体里；
+    入口只看 text/caption 会整条静默丢弃（2026-12-28 实测）。
+    按实体结束位置插入，保住与正文链接的相对顺序；实体
+    offset/length 是 UTF-16 code unit 数，按 UTF-16 切分。
+    """
+    base = text or ""
+    links: list[tuple[int | None, str]] = []
+    for entity in entities or []:
+        url = getattr(entity, "url", None)
+        if not url:
+            continue
+        entity_type = getattr(entity, "type", None)
+        type_name = str(getattr(entity_type, "value", entity_type)).lower()
+        if type_name not in ("text_link", "messageentitytype.text_link"):
+            continue
+        offset = getattr(entity, "offset", None)
+        length = getattr(entity, "length", None)
+        end = (
+            offset + length
+            if isinstance(offset, int) and isinstance(length, int)
+            else None
+        )
+        links.append((end, str(url)))
+    if not links:
+        return base
+
+    encoded = base.encode("utf-16-le", "surrogatepass")
+    appended: list[str] = []
+    # 从后往前插入，前面的实体位置不受影响；位置无效的拼到末尾。
+    for end, url in sorted(
+        links, key=lambda item: item[0] if item[0] is not None else -1, reverse=True
+    ):
+        if end is None or end < 0 or end * 2 > len(encoded):
+            appended.append(url)
+            continue
+        pos = end * 2
+        encoded = (
+            encoded[:pos]
+            + f" {url} ".encode("utf-16-le", "surrogatepass")
+            + encoded[pos:]
+        )
+    result = encoded.decode("utf-16-le", "surrogatepass")
+    if appended:
+        result = " ".join([result, *reversed(appended)]).strip()
+    return result
+
+
+def message_text_for_link_extraction(message: Any) -> str:
+    """取消息正文/caption 并补上超链接实体 URL，供各解析入口共用。"""
+    if message is None:
+        return ""
+    caption = getattr(message, "caption", None)
+    if caption:
+        return message_text_with_entity_urls(
+            caption, getattr(message, "caption_entities", None)
+        )
+    return message_text_with_entity_urls(
+        getattr(message, "text", None), getattr(message, "entities", None)
+    )
 
 
 def extract_ascii_url(text: str) -> str:

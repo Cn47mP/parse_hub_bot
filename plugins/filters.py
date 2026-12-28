@@ -6,6 +6,7 @@ from pyrogram.types import InlineQuery, Message, MessageOriginChannel, User
 from db.session import get_session
 from plugins.context import get_config_target
 from services import ChannelSettingsTarget, ParseService, SettingsService
+from services.parser import message_text_for_link_extraction
 
 
 def platform_filter(use_config: bool = False) -> filters.Filter:
@@ -22,7 +23,9 @@ def platform_filter(use_config: bool = False) -> filters.Filter:
         t: str | None = None
         match update:
             case Message():
-                t = update.caption or update.text
+                # 超链接（text_link）的真实 URL 只在实体里，必须一并看，
+                # 否则锚文本是“Pixiv”之类的消息会被静默丢弃。
+                t = message_text_for_link_extraction(update)
             case InlineQuery():
                 t = update.query
 
@@ -78,7 +81,11 @@ async def _allow_channel_auto_forward_parse_filter(_: Any, cli: Client, update: 
     except Exception:
         return True
 
-    if not (platform := ParseService().get_platform_or_none(update.text)):
+    if not (
+        platform := ParseService().get_platform_or_none(
+            message_text_for_link_extraction(update)
+        )
+    ):
         return False
 
     async with get_session() as session:

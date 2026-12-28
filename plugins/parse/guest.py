@@ -36,6 +36,7 @@ from plugins.parse.sender_core import flood_retry
 from repo.settings import SettingsConfig
 from services import ParseService, SettingsService, UserService
 from services.cache import CacheEntry, parse_cache, persistent_cache
+from services.parser import message_text_for_link_extraction
 from services.pipeline import ParsePipeline, PipelineResult, StatusReporter
 from utils.helpers import to_list, with_request_id
 from utils.rate_limit import ParseRateLimitExceeded, parse_rate_limiter
@@ -181,12 +182,13 @@ def _has_link(message: Message | None) -> bool:
 
 
 def _resolve_query(cli: Client, message: Message) -> str | None:
-    query = message.text or message.caption or ""
+    # 超链接（text_link）的真实 URL 只在实体里，补进文本再识别。
+    query = message_text_for_link_extraction(message)
     if ParseService().get_platform_or_none(query) is not None:
         return query
     if _mentions_me(cli, message):
         reply = message.reply_to_message
-        query = (reply.text or reply.caption or "") if reply else ""
+        query = message_text_for_link_extraction(reply) if reply else ""
         if ParseService().get_platform_or_none(query) is not None:
             return query
     return None
