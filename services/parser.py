@@ -64,6 +64,12 @@ _SHORT_LINK_RE = re.compile(
     r"^(?:https?://)?(?P<host>(?:www\.)?b23\.tv|bili2233\.cn|v\.douyin\.com)/(?P<code>[A-Za-z0-9_-]+)",
     re.I,
 )
+# 微信公众号短链 /s/<22 位 token>：token 长度恒定 22，超出部分是
+# 下一条分享文案的数字（如抖音「9.28」）无分隔粘连，裁掉。
+_WEIXIN_SHORT_RE = re.compile(
+    r"^(?:https?://)?mp\.weixin\.qq\.com/s/(?P<code>[A-Za-z0-9_-]{22})(?P<rest>[^\s]*)$",
+    re.I,
+)
 _TRAILING_PUNCT = ")]}\'\"，。；：、,.!?！？;:"
 
 
@@ -72,8 +78,15 @@ def canonicalize_short_link(url: str) -> str:
     inline/guest/admin 等所有入口共用，批次 E #6）。
 
     b23.tv/bili2233.cn code 固定 7 位按 7 位截断；裸域名与 www.
-    前缀也认。抖音短链保留尾斜杠形态。
+    前缀也认。抖音短链保留尾斜杠形态。微信公众号短链 token 固定
+    22 位，22 位之后的粘连噪声裁掉，正常 query/fragment 保留；
+    /s?__biz=... 长链形态不匹配、不动。
     """
+    wx = _WEIXIN_SHORT_RE.match(url.strip())
+    if wx:
+        rest = wx.group("rest")
+        keep = rest if rest.startswith(("?", "#")) else ""
+        return f"https://mp.weixin.qq.com/s/{wx.group('code')}{keep}"
     m = _SHORT_LINK_RE.match(url.strip())
     if not m:
         return url

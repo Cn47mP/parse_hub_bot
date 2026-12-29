@@ -133,6 +133,14 @@ def test_entry_cleaning_short_links_blacklist_first_recognizable() -> None:
     assert extract_url_candidates("HTTPS://V.DOUYIN.COM/AbCdEf/2.87") == [
         "https://v.douyin.com/AbCdEf/"
     ]
+    # 微信短链后无分隔粘连下一条抖音的分享数字，两条都要干净提取
+    assert extract_url_candidates(
+        "https://mp.weixin.qq.com/s/Aa1Bb2Cc3Dd4Ee5Ff6Gg7H9.28"
+        "https://v.douyin.com/AbCdEf/"
+    ) == [
+        "https://mp.weixin.qq.com/s/Aa1Bb2Cc3Dd4Ee5Ff6Gg7H",
+        "https://v.douyin.com/AbCdEf/",
+    ]
     assert is_blacklisted_url("http://m.weibo.cn/%63lient/version).")
     svc = ParseService()
     picked = svc._pick_url("https://example.com/x http://m.weibo.cn/client/version https://b23.tv/Aa1Bb2C")

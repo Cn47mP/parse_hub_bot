@@ -500,6 +500,24 @@ def test_handle_parse_request_passthrough(env: dict, monkeypatch: pytest.MonkeyP
         # b23 code 固定 7 位，文案数字粘连码尾（8 位）按 7 位截断
         ("https://b23.tv/Dd3Ee4F5", "https://b23.tv/Dd3Ee4F"),
         ("https://www.douyin.com/video/123", "https://www.douyin.com/video/123"),
+        # 微信公众号短链 token 固定 22 位，下一条抖音分享数字粘连码尾按 22 位截断
+        (
+            "https://mp.weixin.qq.com/s/Aa1Bb2Cc3Dd4Ee5Ff6Gg7H9.28",
+            "https://mp.weixin.qq.com/s/Aa1Bb2Cc3Dd4Ee5Ff6Gg7H",
+        ),
+        (
+            "https://mp.weixin.qq.com/s/Aa1Bb2Cc3Dd4Ee5Ff6Gg7H",
+            "https://mp.weixin.qq.com/s/Aa1Bb2Cc3Dd4Ee5Ff6Gg7H",
+        ),
+        # 正常 query 保留；/s?__biz= 长链形态不动
+        (
+            "https://mp.weixin.qq.com/s/Aa1Bb2Cc3Dd4Ee5Ff6Gg7H?scene=1",
+            "https://mp.weixin.qq.com/s/Aa1Bb2Cc3Dd4Ee5Ff6Gg7H?scene=1",
+        ),
+        (
+            "https://mp.weixin.qq.com/s?__biz=MzA4MjQxNjQzMA==&mid=1&idx=1&sn=abc",
+            "https://mp.weixin.qq.com/s?__biz=MzA4MjQxNjQzMA==&mid=1&idx=1&sn=abc",
+        ),
         ("not-a-url", "not-a-url"),
     ],
 )
