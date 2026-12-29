@@ -517,6 +517,79 @@ def test_dash_failure_falls_back_to_mp4(monkeypatch):
     assert result.media.url == "https://example.com/video720.mp4"
 
 
+# --- WARP 出口连接失败：回退直连（配了平台代理/非连接错误不回退） ----------
+
+
+def _patch_warp(monkeypatch):
+    monkeypatch.setattr(
+        "parsers.fork_pixiv._pixiv_proxy", lambda: "socks5://127.0.0.1:40000"
+    )
+    monkeypatch.setattr("parsers.fork_bilibili._bili_sessdata", lambda: None)
+
+
+def test_warp_proxy_error_falls_back_to_direct(monkeypatch):
+    import httpx
+
+    _patch_bili_api(monkeypatch, n_pages=1, dash=None)
+    _patch_warp(monkeypatch)
+    seen = []
+
+    async def flaky_info(self, url):
+        seen.append(self.proxy)
+        if self.proxy:
+            raise httpx.ProxyError("Proxy Server could not connect: Connection refused.")
+        return _view_json(1)
+
+    monkeypatch.setattr(ForkBiliAPI, "get_video_info", flaky_info)
+
+    result = asyncio.run(
+        ForkBiliParse().bili_api_parse("https://www.bilibili.com/video/BV1Test12345?p=1")
+    )
+
+    assert seen == ["socks5://127.0.0.1:40000", None]  # 先 WARP、失败后直连
+    assert result.media.url == "https://example.com/video720.mp4"
+
+
+def test_configured_proxy_error_does_not_fall_back(monkeypatch):
+    import httpx
+
+    _patch_bili_api(monkeypatch, n_pages=1, dash=None)
+    _patch_warp(monkeypatch)
+    seen = []
+
+    async def dead_info(self, url):
+        seen.append(self.proxy)
+        raise httpx.ProxyError("Proxy Server could not connect: Connection refused.")
+
+    monkeypatch.setattr(ForkBiliAPI, "get_video_info", dead_info)
+    parser = ForkBiliParse()
+    parser.proxy = "socks5://127.0.0.1:1080"  # 平台级配置代理：以配置为准
+
+    with pytest.raises(httpx.ProxyError):
+        asyncio.run(parser.bili_api_parse("https://www.bilibili.com/video/BV1Test12345?p=1"))
+    assert seen == ["socks5://127.0.0.1:1080"]  # 不擅自直连绕过配置代理
+
+
+def test_warp_risk_control_error_does_not_fall_back(monkeypatch):
+    from parsehub.types import ParseError
+
+    _patch_bili_api(monkeypatch, n_pages=1, dash=None)
+    _patch_warp(monkeypatch)
+    seen = []
+
+    async def risk_info(self, url):
+        seen.append(self.proxy)
+        raise ParseError("被风控拦截: 哔哩哔哩安全风控")
+
+    monkeypatch.setattr(ForkBiliAPI, "get_video_info", risk_info)
+
+    with pytest.raises(ParseError, match="风控"):
+        asyncio.run(
+            ForkBiliParse().bili_api_parse("https://www.bilibili.com/video/BV1Test12345?p=1")
+        )
+    assert seen == ["socks5://127.0.0.1:40000"]  # 非连接层错误不回退直连
+
+
 def test_dash_success_returns_dash_ref(monkeypatch):
     _patch_bili_api(monkeypatch, n_pages=3, dash=_dash_playurl())
     monkeypatch.setattr("parsers.fork_bilibili._bili_sessdata", lambda: "sess-xyz")

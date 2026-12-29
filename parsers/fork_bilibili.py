@@ -956,14 +956,31 @@ class ForkBiliParse(BiliParse, register=False):
         return None
 
     async def bili_api_parse(self, url: str) -> BiliVideoParseResult | ImageParseResult:
-        # API 经 WARP（与短链展开同一出口）：生产机直连 api.bilibili.com
-        # 2026-12-23 实测连接超时/9.9s，WARP 约 0.5-1.7s；探流大小也
-        # 随之走 WARP。配了平台级代理时以配置为准。
-        proxy = self.proxy
-        if not proxy:
-            from parsers.fork_pixiv import _pixiv_proxy
+        # API 优先经 WARP（与短链展开同一出口）：生产机直连
+        # api.bilibili.com 2026-12-23 实测连接超时/9.9s，WARP 约
+        # 0.5-1.7s；探流大小也随之走 WARP。配了平台级代理时以配置
+        # 为准，不擅自直连绕过。WARP 出口间歇 connection refused
+        # （2026-12-29 实测探活 5 次 2 次失败、直连 API 1-2s 正常）
+        # 时，WARP 默认出口这一路回退直连再试一次；风控/内容不可用
+        # 等非连接层错误不回退。
+        if self.proxy:
+            return await self._bili_api_parse_via(url, self.proxy)
+        from parsers.fork_pixiv import _pixiv_proxy
 
-            proxy = _pixiv_proxy()
+        proxy = _pixiv_proxy()
+        if not proxy:
+            return await self._bili_api_parse_via(url, None)
+        try:
+            return await self._bili_api_parse_via(url, proxy)
+        except (httpx.ProxyError, httpx.ConnectError) as e:
+            logger.warning(
+                f"B站 API 经 WARP 连接失败，回退直连: {type(e).__name__}: {redact_text(str(e))}"
+            )
+            return await self._bili_api_parse_via(url, None)
+
+    async def _bili_api_parse_via(
+        self, url: str, proxy: str | None
+    ) -> BiliVideoParseResult | ImageParseResult:
         async with ForkBiliAPI(proxy=proxy) as bili:
             video_info = await bili.get_video_info(url)
             if not isinstance(video_info, dict):
